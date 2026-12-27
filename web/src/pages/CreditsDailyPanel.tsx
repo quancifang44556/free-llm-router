@@ -80,10 +80,7 @@ export function CreditsDailyPanel() {
                 if (v === 'today') setDate(today)
                 else if (v === 'yesterday') setDate(yesterday)
               }}
-              options={[
-                ...QUICK_DATES.map((q) => ({ value: q.value, label: q.label })),
-                { value: 'custom', label: '指定日期' },
-              ]}
+              options={QUICK_DATES.map((q) => ({ value: q.value as 'today' | 'yesterday', label: q.label }))}
             />
             <div className="flex items-center gap-1">
               <Button

@@ -58,7 +58,7 @@
 
 ### SQLite 原生索引与真实扣分账本
 - **原生索引表 `request_logs`**：取代传统 200 条整块 JSON 覆写，单行 `INSERT` 保留最近 **10,000 条**日志，按 `(realm, time)`、`(realm, model, time)`、`(realm, uid, time)` 建立索引，支持 `/admin/logs` 秒级多维筛选与分页。
-- **真实积分账本 `credit_snapshots`**：自动沉淀余额快照，通过 `/admin/credits/analytics` 精确区分每号「真实扣分（`burned`）」与「签到增分（`gained`）」，并按模型实测计算 **每 100M Token 消耗积分**。
+- **真实积分账本 `credit_snapshots` + `credit_usage_daily`**：自动沉淀余额快照，通过 `/admin/credits/analytics` 精确区分每号「真实扣分（`burned`）」与「签到增分（`gained`）」，并按模型实测计算 **每 100M Token 消耗积分**。自 `v2.3.22` 起，每笔请求上游返回的真实扣费 `usage.credit`（兼容 `usage.credits`）会落进 `request_logs.credit` 并自动累加进按 UTC+8 自然日聚合的 `credit_usage_daily` 表（保留 30 天），可通过 `GET /admin/credits/daily?date=YYYY-MM-DD` 查询**某一天消耗了多少积分，并按模型或按账号分组**，同时对照余额快照的消耗/入账/净变动（签到加分不会抵消对话扣分）。面板位置：**「用量」页 →「积分消耗」标签**（支持今天/昨天/任意日期切换）。
 - **生产级 SQLite PRAGMA 调优**：Node 运行时自动启用 `WAL`、`synchronous=NORMAL`、`busy_timeout=5000`、`cache_size=16MB`、`temp_store=MEMORY`。
 
 ---
@@ -195,7 +195,7 @@ npm run deploy
 
 ## SQLite 索引日志与积分账本
 
-- **统一存储表结构（`src/store/db.ts`）**：`accounts`、`credentials`（AES-GCM 加密落盘）、`sessions`、`task_progress`、`login_sessions`、`request_logs`（万条索引日志表）与 `credit_snapshots`（30 天积分快照账本）。
+- **统一存储表结构（`src/store/db.ts`）**：`accounts`、`credentials`（AES-GCM 加密落盘）、`sessions`、`task_progress`、`login_sessions`、`request_logs`（万条索引日志表）、`credit_snapshots`（30 天积分快照账本）与 `credit_usage_daily`（30 天按日×模型×账号积分累计表）。
 - **日志多维筛选与分页接口**：
   ```http
   GET /admin/logs?realm=cn&limit=100&offset=0&model=glm-5.4&status=error&q=6004

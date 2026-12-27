@@ -58,7 +58,7 @@ Smart Routing · Cooldown & Failover · 11-128 Rescue & 6004 Fallback · SQLite 
 
 ### SQLite Native Indexing & Credit Ledger
 - **Indexed `request_logs` Table**: Replaces legacy 200-entry JSON blob rewrites with single-row `INSERT`s supporting up to **10,000 logs**, indexed by `(realm, time)`, `(realm, model, time)`, and `(realm, uid, time)` for fast multi-dimensional filtering & pagination via `/admin/logs`.
-- **Real Credit Ledger (`credit_snapshots`)**: Automatically records balance snapshots and exposes `/admin/credits/analytics` to compute exact credits burned vs. earned (check-in rewards) per account plus empirical **credits per 100M tokens** per model.
+- **Real Credit Ledger (`credit_snapshots` + `credit_usage_daily`)**: Automatically records balance snapshots and exposes `/admin/credits/analytics` to compute exact credits burned vs. earned (check-in rewards) per account plus empirical **credits per 100M tokens** per model. Starting in v2.3.22, per-request `usage.credit` (and `usage.credits`) is persisted to `request_logs` and aggregated by UTC+8 calendar day (`credit_usage_daily`, 30-day retention) and exposed at `GET /admin/credits/daily?date=YYYY-MM-DD` for **daily credit spend grouped by model or by account**, alongside snapshot-observed burn/gain/net so check-in rewards never cancel out pure inference spend. Visible in the panel under **Usage → Credit Usage (积分消耗)**.
 - **Production SQLite Pragmas**: Node runtime automatically enables `WAL`, `synchronous=NORMAL`, `busy_timeout=5000`, `cache_size=16MB`, and `temp_store=MEMORY`.
 
 ---
@@ -192,7 +192,7 @@ Point any OpenAI- or Anthropic-compatible client (Claude Code, OpenCode, Codex C
 
 ## SQLite Storage & Observability
 
-- **Unified Schema (`src/store/db.ts`)**: `accounts`, `credentials` (AES-GCM encrypted), `sessions`, `task_progress`, `login_sessions`, `request_logs` (10,000-row indexed table), and `credit_snapshots` (30-day credit delta ledger).
+- **Unified Schema (`src/store/db.ts`)**: `accounts`, `credentials` (AES-GCM encrypted), `sessions`, `task_progress`, `login_sessions`, `request_logs` (10,000-row indexed table), `credit_snapshots` (30-day credit delta ledger), and `credit_usage_daily` (30-day per-day × model × account credit totals).
 - **Log Filtering & Pagination**:
   ```http
   GET /admin/logs?realm=cn&limit=100&offset=0&model=glm-5.4&status=error&q=6004
