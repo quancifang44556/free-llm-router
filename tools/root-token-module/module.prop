@@ -1,0 +1,6 @@
+id=flr_wb_token
+name=WorkBuddy 设备令牌守护 (Root省电版)
+version=v1.0.0
+versionCode=1
+author=酷安 @Enki_Ng
+description=纯Root后台生成国内完整版X-Device-Token并定时推送网关，内置WebUI面板，高保活低功耗。作者：酷安 @Enki_Ng

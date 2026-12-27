@@ -1,0 +1,1595 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, viewport-fit=cover" />
+  <meta name="color-scheme" content="light" />
+  <title>WorkBuddy 设备令牌守护</title>
+  <style>
+    :root {
+      --primary: #0071E3;
+      --bg: #F5F5F7;
+      --card: #FFFFFF;
+      --text: #1D1D1F;
+      --text-2: #6E6E73;
+      --text-3: #86868B;
+      --border: rgba(0, 0, 0, 0.06);
+      --border-strong: rgba(0, 0, 0, 0.12);
+      --fill: rgba(0, 0, 0, 0.04);
+      --green: #30D158;
+      --green-text: #1F7A38;
+      --green-bg: rgba(48, 209, 88, 0.12);
+      --red: #FF453A;
+      --red-text: #D93025;
+      --red-bg: rgba(255, 69, 58, 0.1);
+      --orange: #FF9F0A;
+      --orange-text: #B25E00;
+      --orange-bg: rgba(255, 159, 10, 0.13);
+      --radius: 16px;
+      --ease: cubic-bezier(0.22, 1, 0.36, 1);
+    }
+
+    * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+
+    html, body {
+      margin: 0;
+      padding: 0;
+      width: 100%;
+      max-width: 100%;
+      min-height: 100vh;
+      background: var(--bg);
+      color: var(--text);
+      font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Helvetica Neue", "Microsoft YaHei", system-ui, sans-serif;
+      font-size: 14px;
+      line-height: 1.5;
+      -webkit-font-smoothing: antialiased;
+      text-rendering: optimizeLegibility;
+    }
+
+    button, input { font: inherit; color: inherit; }
+    button { cursor: pointer; touch-action: manipulation; }
+    button:disabled { cursor: not-allowed; opacity: 0.55; }
+
+    .page {
+      width: 100%;
+      max-width: 680px;
+      margin: 0 auto;
+      padding: calc(20px + env(safe-area-inset-top, 0px)) 14px calc(36px + env(safe-area-inset-bottom, 0px));
+    }
+
+    .stack { display: flex; flex-direction: column; gap: 12px; min-width: 0; }
+    .min-w-0 { min-width: 0; }
+    .break-anywhere { overflow-wrap: anywhere; word-break: break-word; }
+
+    /* Header */
+    .hero {
+      padding: 4px 2px 2px;
+    }
+    .hero-top {
+      display: flex;
+      align-items: flex-start;
+      justify-content: space-between;
+      gap: 10px;
+      min-width: 0;
+    }
+    .title-wrap { flex: 1 1 auto; min-width: 0; }
+    .title {
+      margin: 0;
+      font-size: 24px;
+      line-height: 1.18;
+      font-weight: 700;
+      letter-spacing: -0.025em;
+      font-optical-sizing: auto;
+    }
+    .subtitle {
+      margin: 6px 0 0;
+      font-size: 12.5px;
+      color: var(--text-2);
+      letter-spacing: 0.01em;
+    }
+    .author-line {
+      margin-top: 8px;
+      font-size: 11.5px;
+      color: var(--text-2);
+      line-height: 1.45;
+      overflow-wrap: anywhere;
+    }
+    .author-line strong { color: var(--text); font-weight: 600; }
+
+    .badge {
+      flex: 0 0 auto;
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 5px 10px;
+      border-radius: 999px;
+      font-size: 12px;
+      font-weight: 600;
+      white-space: nowrap;
+      background: rgba(0, 0, 0, 0.06);
+      color: #515154;
+      border: 1px solid rgba(0, 0, 0, 0.04);
+    }
+    .badge.running { background: var(--green-bg); color: var(--green-text); border-color: rgba(48, 209, 88, 0.2); }
+    .badge.stopped { background: rgba(0, 0, 0, 0.06); color: #636366; }
+    .dot {
+      width: 6px;
+      height: 6px;
+      border-radius: 50%;
+      background: #8E8E93;
+      flex: 0 0 auto;
+    }
+    .badge.running .dot { background: var(--green); box-shadow: 0 0 0 3px rgba(48, 209, 88, 0.18); }
+
+    /* Cards */
+    .card {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      box-shadow: 0 1px 2px rgba(0, 0, 0, 0.025);
+      padding: 16px;
+      min-width: 0;
+      max-width: 100%;
+    }
+    .card-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      margin-bottom: 12px;
+      min-width: 0;
+    }
+    .card-title {
+      margin: 0;
+      font-size: 15px;
+      font-weight: 600;
+      letter-spacing: -0.01em;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      min-width: 0;
+    }
+    .card-title svg { color: var(--text-2); flex: 0 0 auto; }
+    .card-sub {
+      margin: -6px 0 12px;
+      font-size: 12px;
+      color: var(--text-2);
+    }
+
+    /* Alert banner */
+    .alert {
+      border-radius: 14px;
+      padding: 12px 14px;
+      border: 1px solid transparent;
+      min-width: 0;
+    }
+    .alert-warn { background: #FFF8EB; border-color: rgba(255, 159, 10, 0.28); }
+    .alert-info { background: #F0F7FF; border-color: rgba(0, 113, 227, 0.18); }
+    .alert-title {
+      display: flex;
+      align-items: center;
+      gap: 7px;
+      font-weight: 600;
+      font-size: 13px;
+      color: var(--text);
+      margin-bottom: 4px;
+    }
+    .alert-warn .alert-title { color: var(--orange-text); }
+    .alert p { margin: 0; font-size: 12px; color: #4B4B4F; line-height: 1.55; overflow-wrap: anywhere; }
+    .alert-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; }
+
+    /* Bento grid */
+    .bento {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 10px;
+      min-width: 0;
+    }
+    .bento-card {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 13px;
+      min-width: 0;
+      box-shadow: 0 1px 2px rgba(0, 0, 0, 0.02);
+      display: flex;
+      flex-direction: column;
+      justify-content: space-between;
+      gap: 8px;
+    }
+    .bento-label {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      font-size: 12px;
+      font-weight: 500;
+      color: var(--text-2);
+      min-width: 0;
+    }
+    .signal {
+      width: 6px;
+      height: 6px;
+      border-radius: 50%;
+      background: #C7C7CC;
+      flex: 0 0 auto;
+    }
+    .signal.ok { background: var(--green); }
+    .signal.err { background: var(--red); }
+    .signal.warn { background: var(--orange); }
+
+    .kpi {
+      font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", "PingFang SC", "Helvetica Neue", system-ui, sans-serif;
+      font-variant-numeric: tabular-nums;
+      font-feature-settings: "tnum" 1;
+      font-size: 20px;
+      font-weight: 600;
+      letter-spacing: -0.02em;
+      line-height: 1.22;
+      color: var(--text);
+      overflow-wrap: anywhere;
+      word-break: break-word;
+      min-width: 0;
+    }
+    .kpi.text-kpi { font-size: 15.5px; line-height: 1.32; letter-spacing: -0.01em; }
+    .kpi.err-text { color: var(--red-text); }
+    .kpi-unit { font-size: 12px; font-weight: 500; color: var(--text-2); margin-left: 3px; letter-spacing: 0; }
+
+    .bento-note {
+      font-size: 11px;
+      line-height: 1.45;
+      color: var(--text-2);
+      overflow-wrap: anywhere;
+      word-break: break-word;
+    }
+    .bento-note strong { color: var(--text); font-weight: 600; }
+    .meta-inline {
+      font-variant-numeric: tabular-nums;
+      font-feature-settings: "tnum" 1;
+    }
+
+    /* Form */
+    .field { margin-bottom: 14px; min-width: 0; }
+    .field:last-child { margin-bottom: 0; }
+    .label-row {
+      display: flex;
+      align-items: baseline;
+      justify-content: space-between;
+      gap: 8px;
+      margin-bottom: 6px;
+    }
+    .label { font-size: 13px; font-weight: 600; color: var(--text); }
+    .label-hint { font-size: 11px; color: var(--text-3); text-align: right; overflow-wrap: anywhere; }
+
+    .input-wrap {
+      position: relative;
+      display: flex;
+      align-items: center;
+      min-width: 0;
+    }
+    .input {
+      width: 100%;
+      min-width: 0;
+      height: 44px;
+      padding: 0 13px;
+      border-radius: 11px;
+      border: 1px solid var(--border-strong);
+      background: #FBFBFD;
+      font-size: 14px;
+      color: var(--text);
+      outline: none;
+      transition: border-color 160ms var(--ease), box-shadow 160ms var(--ease), background 160ms var(--ease);
+    }
+    .input::placeholder { color: #A1A1A6; }
+    .input:focus {
+      background: #FFFFFF;
+      border-color: rgba(0, 113, 227, 0.55);
+      box-shadow: 0 0 0 3.5px rgba(0, 113, 227, 0.12);
+    }
+    .input.mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 13px; }
+    .input.has-eye { padding-right: 46px; }
+
+    .eye-btn {
+      position: absolute;
+      right: 4px;
+      top: 50%;
+      transform: translateY(-50%);
+      width: 36px;
+      height: 36px;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      border: none;
+      background: transparent;
+      color: var(--text-2);
+      border-radius: 9px;
+      transition: background 150ms var(--ease);
+    }
+    .eye-btn:active { background: var(--fill); }
+
+    .chips {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+      margin-top: 7px;
+      min-width: 0;
+    }
+    .chip {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      max-width: 100%;
+      padding: 4px 9px;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      background: #F7F7F9;
+      color: #4B4B4F;
+      font-size: 11px;
+      line-height: 1.35;
+      text-align: left;
+      overflow-wrap: anywhere;
+      transition: transform 120ms ease, background 150ms ease;
+    }
+    .chip:active { transform: scale(0.98); background: #EFEFF2; }
+    .chip.mono-chip { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 10.5px; }
+
+    .field-help { margin: 6px 0 0; font-size: 11.5px; color: var(--text-2); line-height: 1.5; overflow-wrap: anywhere; }
+
+    /* Switch row */
+    .switch-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 12px 0 2px;
+      border-top: 1px solid var(--border);
+      margin-top: 4px;
+      min-width: 0;
+    }
+    .switch-text { flex: 1 1 auto; min-width: 0; }
+    .switch-title { font-size: 13.5px; font-weight: 600; }
+    .switch-desc { font-size: 11.5px; color: var(--text-2); margin-top: 2px; line-height: 1.45; }
+
+    .switch {
+      position: relative;
+      width: 48px;
+      height: 28px;
+      flex: 0 0 auto;
+    }
+    .switch input {
+      position: absolute;
+      inset: 0;
+      opacity: 0;
+      width: 100%;
+      height: 100%;
+      margin: 0;
+      cursor: pointer;
+      z-index: 2;
+    }
+    .switch-track {
+      position: absolute;
+      inset: 0;
+      border-radius: 999px;
+      background: #E5E5EA;
+      transition: background 200ms var(--ease);
+    }
+    .switch-track::after {
+      content: "";
+      position: absolute;
+      top: 2px;
+      left: 2px;
+      width: 24px;
+      height: 24px;
+      border-radius: 50%;
+      background: #FFFFFF;
+      box-shadow: 0 2px 5px rgba(0, 0, 0, 0.18), 0 0.5px 1.5px rgba(0, 0, 0, 0.1);
+      transition: transform 220ms var(--ease);
+    }
+    .switch input:checked + .switch-track { background: #34C759; }
+    .switch input:checked + .switch-track::after { transform: translateX(20px); }
+
+    /* Buttons */
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
+      min-width: 0;
+      border-radius: 11px;
+      font-size: 13.5px;
+      font-weight: 600;
+      line-height: 1.2;
+      white-space: nowrap;
+      border: 1px solid var(--border-strong);
+      background: #FFFFFF;
+      color: var(--text);
+      box-shadow: 0 1px 1.5px rgba(0, 0, 0, 0.03);
+      transition: transform 120ms ease, background 160ms ease, opacity 160ms ease;
+    }
+    .btn:active:not(:disabled) { transform: scale(0.98); background: #F2F2F5; }
+    .btn-md { height: 40px; padding: 0 13px; }
+    .btn-sm { height: 32px; padding: 0 10px; font-size: 12px; border-radius: 9px; font-weight: 500; }
+    .btn-block { width: 100%; }
+
+    .btn-primary {
+      height: 46px;
+      padding: 0 16px;
+      font-size: 15px;
+      font-weight: 600;
+      letter-spacing: 0.01em;
+      color: #FFFFFF;
+      background: var(--primary);
+      border-color: transparent;
+      box-shadow: 0 2px 6px rgba(0, 113, 227, 0.2);
+    }
+    .btn-primary:active:not(:disabled) { background: var(--primary); filter: brightness(0.92); }
+
+    .btn-grid-3 {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 8px;
+      margin-top: 10px;
+    }
+    .btn-grid-3 .btn { padding: 0 6px; font-size: 13px; }
+    .btn-row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      margin-top: 10px;
+    }
+
+    .spinner {
+      width: 14px;
+      height: 14px;
+      flex: 0 0 auto;
+      animation: spin 0.85s linear infinite;
+    }
+    @keyframes spin { to { transform: rotate(360deg); } }
+
+    /* Details */
+    details.card { padding: 0; overflow: hidden; }
+    details.card summary {
+      list-style: none;
+      cursor: pointer;
+      padding: 14px 16px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      font-size: 14px;
+      font-weight: 600;
+      user-select: none;
+      min-width: 0;
+    }
+    details.card summary::-webkit-details-marker { display: none; }
+    details.card summary:active { background: #FAFAFC; }
+    .summary-left { display: flex; align-items: center; gap: 8px; min-width: 0; overflow-wrap: anywhere; }
+    .summary-left svg { color: var(--text-2); flex: 0 0 auto; }
+    .chevron {
+      flex: 0 0 auto;
+      color: var(--text-3);
+      transition: transform 220ms var(--ease);
+    }
+    details[open] .chevron { transform: rotate(180deg); }
+    .details-body {
+      padding: 0 16px 16px;
+      border-top: 1px solid var(--border);
+      font-size: 12.5px;
+      line-height: 1.65;
+      color: #3A3A3C;
+      min-width: 0;
+    }
+    .details-body h4 {
+      margin: 14px 0 6px;
+      font-size: 13px;
+      font-weight: 600;
+      color: var(--text);
+    }
+    .details-body p { margin: 6px 0; overflow-wrap: anywhere; }
+    .details-body ul, .details-body ol {
+      margin: 6px 0;
+      padding-left: 20px;
+    }
+    .details-body li { margin: 4px 0; overflow-wrap: anywhere; }
+    .details-body code {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 11.5px;
+      background: var(--fill);
+      padding: 1px 5px;
+      border-radius: 5px;
+      color: #1D1D1F;
+      overflow-wrap: anywhere;
+      word-break: break-word;
+    }
+    .code-box {
+      margin: 8px 0;
+      padding: 10px 12px;
+      border-radius: 10px;
+      background: #F6F6F8;
+      border: 1px solid var(--border);
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 11px;
+      line-height: 1.6;
+      color: #2C2C2E;
+      white-space: pre-wrap;
+      overflow-wrap: anywhere;
+      word-break: break-all;
+      max-width: 100%;
+    }
+
+    /* Logs */
+    .log-box {
+      margin: 0;
+      padding: 12px;
+      border-radius: 11px;
+      background: #F7F7F9;
+      border: 1px solid var(--border);
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 11px;
+      line-height: 1.6;
+      color: #3A3A3C;
+      white-space: pre-wrap;
+      overflow-wrap: anywhere;
+      word-break: break-all;
+      max-height: 280px;
+      overflow-y: auto;
+      max-width: 100%;
+      min-width: 0;
+      -webkit-overflow-scrolling: touch;
+    }
+    .log-box::-webkit-scrollbar { width: 0; height: 0; }
+
+    /* Manual command box */
+    .manual-item { margin-top: 10px; min-width: 0; }
+    .manual-label { font-size: 12px; font-weight: 600; margin-bottom: 5px; color: var(--text); }
+    .manual-cmd {
+      padding: 9px 11px;
+      border-radius: 10px;
+      background: #F6F6F8;
+      border: 1px solid var(--border);
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 11px;
+      line-height: 1.55;
+      white-space: pre-wrap;
+      overflow-wrap: anywhere;
+      word-break: break-all;
+      color: #2C2C2E;
+    }
+    .manual-bar {
+      display: flex;
+      justify-content: flex-end;
+      margin-top: 6px;
+    }
+
+    .footer {
+      text-align: center;
+      padding: 6px 8px 2px;
+      font-size: 11.5px;
+      color: var(--text-2);
+      line-height: 1.6;
+      overflow-wrap: anywhere;
+    }
+
+    /* HUD Toast */
+    .hud-toast {
+      position: fixed;
+      top: calc(14px + env(safe-area-inset-top, 0px));
+      left: 50%;
+      transform: translateX(-50%) translateY(-16px) scale(0.96);
+      z-index: 9999;
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      max-width: calc(100vw - 28px);
+      padding: 10px 16px;
+      border-radius: 999px;
+      background: rgba(29, 29, 31, 0.86);
+      backdrop-filter: blur(20px) saturate(180%);
+      -webkit-backdrop-filter: blur(20px) saturate(180%);
+      color: #FFFFFF;
+      font-size: 13px;
+      font-weight: 500;
+      line-height: 1.35;
+      box-shadow: 0 8px 28px rgba(0, 0, 0, 0.18), inset 0 0.5px 0 rgba(255, 255, 255, 0.16);
+      opacity: 0;
+      pointer-events: none;
+      transition: opacity 220ms var(--ease), transform 260ms var(--ease);
+    }
+    .hud-toast.show {
+      opacity: 1;
+      transform: translateX(-50%) translateY(0) scale(1);
+    }
+    .hud-dot {
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      background: #0A84FF;
+      flex: 0 0 auto;
+    }
+    .hud-toast.success .hud-dot { background: var(--green); }
+    .hud-toast.error .hud-dot { background: var(--red); }
+    .hud-msg { min-width: 0; overflow-wrap: anywhere; word-break: break-word; }
+
+    [hidden] { display: none !important; }
+
+    @media (min-width: 600px) {
+      .page { padding-left: 24px; padding-right: 24px; padding-top: 32px; }
+      .bento { gap: 12px; }
+      .title { font-size: 28px; }
+      .kpi { font-size: 23px; }
+      .kpi.text-kpi { font-size: 17px; }
+    }
+
+    @media (prefers-reduced-motion: reduce) {
+      *, *::before, *::after {
+        transition-duration: 0.01ms !important;
+        animation-duration: 0.01ms !important;
+        transform: none !important;
+      }
+      .hud-toast, .hud-toast.show { transform: translateX(-50%) !important; }
+    }
+  </style>
+</head>
+<body>
+  <div id="hudToast" class="hud-toast" role="status" aria-live="polite">
+    <span class="hud-dot" aria-hidden="true"></span>
+    <span id="hudMsg" class="hud-msg"></span>
+  </div>
+
+  <main class="page">
+    <div class="stack">
+      <!-- Header -->
+      <header class="hero">
+        <div class="hero-top">
+          <div class="title-wrap">
+            <h1 class="title">WorkBuddy 设备令牌守护</h1>
+            <p class="subtitle">Root 省电守护 · 按需唤醒用完即退 · 零常驻占用</p>
+          </div>
+          <span id="runBadge" class="badge stopped">
+            <span class="dot" aria-hidden="true"></span>
+            <span id="runBadgeText">未连接</span>
+          </span>
+        </div>
+        <div class="author-line">
+          作者：<strong>酷安 @Enki_Ng</strong> · 基于 MIT License 开源 · 支持 KernelSU / Magisk
+        </div>
+      </header>
+
+      <!-- Non-KSU Environment Banner -->
+      <section id="nonKsuBanner" class="alert alert-warn" hidden>
+        <div class="alert-title">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10.29 3.86 1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>
+          <span>请在 KernelSU / KSU 管理器中打开本 WebUI</span>
+        </div>
+        <p>
+          当前未检测到 <code>window.ksu</code> 桥接环境。KernelSU / KernelSU Next / SukiSU Ultra 用户请进入管理器的「模块」页，点击本模块的「WebUI」按钮打开；Magisk / APatch 用户可在下方使用「手动命令」或 MT 管理器操作。
+        </p>
+        <div class="alert-actions">
+          <button type="button" id="btnMockPreview" class="btn btn-sm">开启离线预览演示</button>
+          <button type="button" id="btnScrollManual" class="btn btn-sm">查看手动命令</button>
+        </div>
+      </section>
+
+      <!-- Mock Preview Banner -->
+      <section id="mockBanner" class="alert alert-info" hidden>
+        <div class="alert-title">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><line x1="12" y1="16" x2="12" y2="12"/><line x1="12" y1="8" x2="12.01" y2="8"/></svg>
+          <span>离线预览模式（当前展示模拟数据）</span>
+        </div>
+        <p>此模式下按钮仅演示交互与界面反馈，不会修改手机上的真实配置或守护进程。</p>
+      </section>
+
+      <!-- Bento Status Grid -->
+      <section class="bento" aria-label="运行状态概览">
+        <div class="bento-card">
+          <div class="bento-label">
+            <span id="sigWb" class="signal"></span>
+            <span>官方 WorkBuddy</span>
+          </div>
+          <div>
+            <div id="kpiWb" class="kpi text-kpi">检测中…</div>
+            <div class="bento-note" style="margin-top:6px;">
+              <strong>只需安装官方 WorkBuddy</strong>，无需打开也无需登录（不可卸载或冻结包）。
+            </div>
+          </div>
+        </div>
+
+        <div class="bento-card">
+          <div class="bento-label">
+            <span id="sigDaemon" class="signal"></span>
+            <span>守护状态</span>
+          </div>
+          <div>
+            <div id="kpiDaemon" class="kpi text-kpi">--</div>
+            <div class="bento-note" style="margin-top:6px;">
+              <span id="kpiPid" class="meta-inline">PID --</span> · <span id="kpiAutostart">自启状态未知</span>
+            </div>
+          </div>
+        </div>
+
+        <div class="bento-card">
+          <div class="bento-label">
+            <span id="sigGen" class="signal"></span>
+            <span>最近生成</span>
+          </div>
+          <div>
+            <div id="kpiGen" class="kpi text-kpi break-anywhere">暂无记录</div>
+            <div id="noteGen" class="bento-note" title="">尚未触发令牌生成</div>
+          </div>
+        </div>
+
+        <div class="bento-card">
+          <div class="bento-label">
+            <span id="sigPush" class="signal"></span>
+            <span>最近推送与下次倒计时</span>
+          </div>
+          <div>
+            <div class="kpi">
+              <span id="kpiCountdown">--</span><span class="kpi-unit">秒后刷新</span>
+            </div>
+            <div class="bento-note" style="margin-top:4px;">
+              成功：<span id="kpiLastOk" class="meta-inline">--</span>
+              <div id="notePush" class="break-anywhere" style="margin-top:2px;" title="">等待首次推送</div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Configuration Card -->
+      <section class="card" aria-labelledby="cfgTitle">
+        <div class="card-head">
+          <h2 id="cfgTitle" class="card-title">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06A1.65 1.65 0 0 0 4.68 15a1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06A1.65 1.65 0 0 0 9 4.68a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06A1.65 1.65 0 0 0 19.4 9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+            <span>网关与守护配置</span>
+          </h2>
+          <button type="button" id="btnRefreshStatus" data-cmd-btn="refresh" class="btn btn-sm">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="23 4 23 10 17 10"/><polyline points="1 20 1 14 7 14"/><path d="M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15"/></svg>
+            <span>刷新状态</span>
+          </button>
+        </div>
+
+        <div class="field">
+          <div class="label-row">
+            <label class="label" for="gwInput">网关地址</label>
+            <span id="gwSavedHint" class="label-hint">未读取</span>
+          </div>
+          <input id="gwInput" class="input mono" type="text" inputmode="url" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" placeholder="http://127.0.0.1:11451" />
+          <div class="chips" aria-label="常用网关地址示例">
+            <button type="button" class="chip mono-chip" data-fill-gw="http://127.0.0.1:11451" title="本机 chroot / proot 网关">本机 chroot: http://127.0.0.1:11451</button>
+            <button type="button" class="chip mono-chip" data-fill-gw="http://192.168.1.100:11451" title="电脑局域网网关（请改为电脑实际内网 IP）">电脑局域网: http://192.168.x.x:11451</button>
+            <button type="button" class="chip mono-chip" data-fill-gw="https://your-domain.com" title="公网 HTTPS 域名">公网域名: https://your-domain.com</button>
+          </div>
+          <p class="field-help">
+            支持本机 chroot（<code>127.0.0.1:11451</code>）、同一 Wi-Fi 下电脑局域网地址或远程 HTTPS 域名。不要填写子密钥接口路径，末尾 <code>/</code> 可带可不带。
+          </p>
+        </div>
+
+        <div class="field">
+          <div class="label-row">
+            <label class="label" for="keyInput">网关 API_KEY（主密钥）</label>
+            <span id="keyStateHint" class="label-hint">读取中…</span>
+          </div>
+          <div class="input-wrap">
+            <input id="keyInput" class="input has-eye mono" type="password" autocomplete="new-password" autocorrect="off" autocapitalize="off" spellcheck="false" placeholder="输入网关 .env 中的 API_KEY 主密钥" />
+            <button type="button" id="btnToggleKey" class="eye-btn" aria-label="显示或隐藏 API_KEY" title="显示 / 隐藏密钥">
+              <svg id="eyeIconShow" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>
+              <svg id="eyeIconHide" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" hidden><path d="M17.94 17.94A10.07 10.07 0 0 1 12 20c-7 0-11-8-11-8a18.45 18.45 0 0 1 5.06-5.94M9.9 4.24A9.12 9.12 0 0 1 12 4c7 0 11 8 11 8a18.5 18.5 0 0 1-2.16 3.19m-6.72-1.07a3 3 0 1 1-4.24-4.24"/><line x1="1" y1="1" x2="23" y2="23"/></svg>
+            </button>
+          </div>
+          <p class="field-help">对应网关 <code>.env</code> 中的 <code>API_KEY</code> 主密钥（管理接口只认主密钥，不接受面板子密钥）。密钥仅保存在本机 Root 私有目录，绝不明文回显。</p>
+        </div>
+
+        <div class="field">
+          <div class="label-row">
+            <label class="label" for="intervalInput">刷新间隔（秒）</label>
+            <span class="label-hint">范围 60 – 1800 秒，默认 180</span>
+          </div>
+          <input id="intervalInput" class="input" type="number" min="60" max="1800" step="1" value="180" inputmode="numeric" />
+          <div class="chips" aria-label="快捷刷新间隔">
+            <button type="button" class="chip" data-fill-interval="120">120 秒</button>
+            <button type="button" class="chip" data-fill-interval="180">180 秒（推荐）</button>
+            <button type="button" class="chip" data-fill-interval="300">300 秒</button>
+            <button type="button" class="chip" data-fill-interval="600">600 秒（更省电）</button>
+          </div>
+        </div>
+
+        <div class="switch-row">
+          <div class="switch-text">
+            <div class="switch-title">开机自启与后台持续守护</div>
+            <div class="switch-desc">开启后设备开机自动拉起守护循环，按设定间隔持续刷票并推送至网关。</div>
+          </div>
+          <label class="switch" aria-label="开机自启与后台持续守护">
+            <input type="checkbox" id="enabledSwitch" checked />
+            <span class="switch-track"></span>
+          </label>
+        </div>
+
+        <div style="margin-top:16px;">
+          <button type="button" id="btnRunNow" data-cmd-btn="run_now" class="btn btn-primary btn-block">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="5 3 19 12 5 21 5 3"/></svg>
+            <span>立即生成并推送一次</span>
+          </button>
+
+          <div class="btn-grid-3">
+            <button type="button" id="btnSaveConfig" data-cmd-btn="save" class="btn btn-md">保存配置</button>
+            <button type="button" id="btnStart" data-cmd-btn="start" class="btn btn-md">启动守护</button>
+            <button type="button" id="btnStop" data-cmd-btn="stop" class="btn btn-md">停止守护</button>
+          </div>
+
+          <div class="btn-row">
+            <button type="button" id="btnRestart" data-cmd-btn="restart" class="btn btn-sm">重启守护进程</button>
+            <button type="button" id="btnCopyCurrentCmd" class="btn btn-sm">复制配置命令</button>
+          </div>
+        </div>
+      </section>
+
+      <!-- Manual Command Helper (especially useful for Magisk / APatch / MT Manager) -->
+      <section id="manualCard" class="card" hidden aria-labelledby="manualTitle">
+        <div class="card-head" style="margin-bottom:8px;">
+          <h2 id="manualTitle" class="card-title">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg>
+            <span>手动命令助手（Magisk / APatch / adb）</span>
+          </h2>
+        </div>
+        <p class="card-sub" style="margin-bottom:6px;">在 root 终端（如 MT 管理器终端、Termux <code>su</code> 或电脑 <code>adb shell</code>）中执行以下命令，参数随上方表单实时更新（密钥不回填明文）：</p>
+        <div class="manual-item">
+          <div class="manual-label">应用当前表单配置</div>
+          <div id="manualCmdConfig" class="manual-cmd"></div>
+          <div class="manual-bar"><button type="button" class="btn btn-sm" data-copy-target="manualCmdConfig">复制</button></div>
+        </div>
+        <div class="manual-item">
+          <div class="manual-label">立即生成并推送一次</div>
+          <div id="manualCmdRun" class="manual-cmd"></div>
+          <div class="manual-bar"><button type="button" class="btn btn-sm" data-copy-target="manualCmdRun">复制</button></div>
+        </div>
+        <div class="manual-item">
+          <div class="manual-label">启动 / 停止 / 查看日志</div>
+          <div id="manualCmdSvc" class="manual-cmd"></div>
+          <div class="manual-bar"><button type="button" class="btn btn-sm" data-copy-target="manualCmdSvc">复制</button></div>
+        </div>
+      </section>
+
+      <!-- Runtime Logs -->
+      <section class="card" aria-labelledby="logTitle">
+        <div class="card-head">
+          <h2 id="logTitle" class="card-title">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="16" y1="13" x2="8" y2="13"/><line x1="16" y1="17" x2="8" y2="17"/></svg>
+            <span>运行日志（最近 40 行 · 已脱敏）</span>
+          </h2>
+          <button type="button" id="btnRefreshLogs" data-cmd-btn="logs" class="btn btn-sm">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="23 4 23 10 17 10"/><polyline points="1 20 1 14 7 14"/><path d="M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15"/></svg>
+            <span>刷新日志</span>
+          </button>
+        </div>
+        <pre id="logContent" class="log-box">尚未加载日志</pre>
+      </section>
+
+      <!-- Explanation 1: Official WorkBuddy & Login -->
+      <details class="card">
+        <summary>
+          <span class="summary-left">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><path d="M9.09 9a3 3 0 0 1 5.83 1c0 2-3 3-3 3"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>
+            <span>官方 WorkBuddy 要打开或登录吗？</span>
+          </span>
+          <svg class="chevron" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="6 9 12 15 18 9"/></svg>
+        </summary>
+        <div class="details-body">
+          <p><strong>结论：只需手机安装官方 WorkBuddy，不需要打开、不需要在 WorkBuddy 里登录，Token 助手与本模块也全部不需要登录。</strong></p>
+          <ul>
+            <li><strong>为什么不用登录？</strong>设备令牌（<code>v3:...</code>）来自官方 WorkBuddy 内置的国内图灵盾库（<code>libturingbase.so</code>），是对<strong>设备级指纹</strong>的签名，与具体账号的 OAuth 登录态无关。模块只是借用官方安装包里的原生库在本机计算签名。</li>
+            <li><strong>唯一包安装要求：</strong>官方包 <code>com.tencent.workbuddy.app</code> 必须处于正常安装状态。<strong>不可卸载</strong>，也<strong>不要用冰箱 / 小黑屋 / 系统设置冻结（停用）它</strong>——冻结后 PackageManager 可能取不到 <code>sourceDir</code>（<code>base.apk</code> 路径），导致无法加载原生库。</li>
+            <li><strong>已失效账号的补救（重要）：</strong>若网关面板里的国内版账号此前已经触发 <code>12153</code>（refresh token revoked）被吊销，推送设备令牌只能防止后续再被吊销，无法复活已失效的 <code>refreshToken</code>。请在确认本模块首次推送成功后，前往网关管理面板对该账号<strong>微信扫码重登一次</strong>。</li>
+          </ul>
+        </div>
+      </details>
+
+      <!-- Explanation 2: Server API Contract -->
+      <details class="card">
+        <summary>
+          <span class="summary-left">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="16 18 22 12 16 6"/><polyline points="8 6 2 12 8 18"/></svg>
+            <span>接入服务端原理（供其它项目参考）</span>
+          </span>
+          <svg class="chevron" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="6 9 12 15 18 9"/></svg>
+        </summary>
+        <div class="details-body">
+          <p>任何能读取或生成 <code>v3:</code> 令牌的端（Android 助手、Root 模块、脚本）都可以通过以下标准 HTTP 契约推给 <code>free-llm-router</code> 网关：</p>
+
+          <h4>1. 接口路径</h4>
+          <ul>
+            <li><strong>全局内存推送（本模块默认）：</strong><code>PUT {网关地址}/admin/device-token</code></li>
+            <li><strong>按号推送（可选）：</strong><code>PUT {网关地址}/admin/accounts/{uid}/device-token</code>（<code>{uid}</code> 需做 URL 编码）</li>
+          </ul>
+
+          <h4>2. 请求头与 JSON Body</h4>
+          <ul>
+            <li><code>Authorization: Bearer &lt;网关的 API_KEY&gt;</code> —— 必须是网关 <code>.env</code> 中的主密钥 <code>API_KEY</code>，子密钥无权访问 <code>/admin/*</code>。</li>
+            <li><code>Content-Type: application/json</code></li>
+            <li>Body 示例：<code>{"token":"v3:xxxxx...","ttl_seconds":900}</code>（<code>token</code> 为 1–4096 字节可见 ASCII；<code>ttl_seconds</code> 范围 0–86400，0 表示不硬过期，建议 900 秒）。</li>
+          </ul>
+
+          <h4>3. 成功响应（HTTP 200）</h4>
+          <div class="code-box">{"ok":true,"status":{"ready":true,"mode":"push","source":"push","tokenPrefix":"v3:","tokenLen":1234}}</div>
+          <p>出于安全设计，服务端响应<strong>绝不回显完整 token</strong>，只返回脱敏前缀 <code>tokenPrefix</code> 与长度 <code>tokenLen</code>。推送的令牌仅驻留网关内存、不落盘，网关重启后需重新推送（守护模块周期推送天然覆盖此场景）。</p>
+
+          <h4>4. curl 快速测试示例</h4>
+          <div id="curlExample" class="code-box">curl -X PUT "http://127.0.0.1:11451/admin/device-token" -H "Authorization: Bearer YOUR_API_KEY" -H "Content-Type: application/json" -d '{"token":"v3:YOUR_TOKEN","ttl_seconds":900}'</div>
+          <div class="btn-row" style="margin-top:4px; margin-bottom:10px;">
+            <button type="button" class="btn btn-sm" data-copy-target="curlExample">复制 curl 示例</button>
+          </div>
+
+          <h4>5. 网关 5 层令牌优先级（高 → 低）</h4>
+          <ol>
+            <li><strong>按号推送</strong>（<code>PUT /admin/accounts/{uid}/device-token</code>）</li>
+            <li><code>DEVICE_TOKEN_FILE</code> <strong>文件热读</strong>（如 wine 定时刷票文件）</li>
+            <li><strong>全局内存推送</strong>（<code>PUT /admin/device-token</code> 或内置自动供给器写入）</li>
+            <li><strong>账号凭据自带</strong> <code>deviceToken</code> 字段</li>
+            <li><strong>环境变量静态</strong> <code>DEVICE_TOKEN</code></li>
+          </ol>
+          <p><strong>常见踩坑提醒（供其它开发者参考）：</strong>若网关同时配置了 <code>DEVICE_TOKEN_FILE</code>（且文件内有有效令牌），优先级第 2 层会盖住第 3 层手机/模块的内存推送，表现为模块显示推送 200 但网关实际用的是文件里的令牌！此外，一旦存在按号推送且没有全局推送，未单独推送的账号不会回落到第 5 层静态 <code>DEVICE_TOKEN</code>。</p>
+        </div>
+      </details>
+
+      <!-- Explanation 3: Power & Safety -->
+      <details class="card">
+        <summary>
+          <span class="summary-left">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><polyline points="9 12 11 14 15 10"/></svg>
+            <span>省电保活与防变砖原理</span>
+          </span>
+          <svg class="chevron" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="6 9 12 15 18 9"/></svg>
+        </summary>
+        <div class="details-body">
+          <h4>为什么 Root 守护比普通 APK 更省电、更稳？</h4>
+          <ul>
+            <li><strong>零国产 ROM 限制：</strong>Root 原生进程不受 MIUI / 澎湃 / ColorOS / OriginOS 等自启动权限拦截、后台一键清理或省电策略强杀影响。</li>
+            <li><strong>免疫 Doze 与待机桶：</strong>不受 Android Doze 深度休眠限制与 App Standby Buckets 应用冻结约束，定时唤醒准时可靠。</li>
+            <li><strong>零 Java 常驻内存：</strong>平时只有极轻量的 Root shell 循环分段 sleep（不占用 Java 堆内存、无前台服务通知、无 WebView 界面）；每 180 秒（可调）才唤醒一次内嵌的 21 KB 隐藏工作组件刷票并推送，完成后几秒内立即自杀退出，刷票结果与 token 绝不落盘留存。</li>
+          </ul>
+          <h4>安全边界（防变砖承诺）</h4>
+          <ul>
+            <li>模块声明 <code>SKIPMOUNT=true</code>，不挂载、不修改 <code>/system</code> 分区任何文件。</li>
+            <li>不修改全局 SELinux 模式（保持 Enforcing），不注入或 Hook 任何系统进程与官方 App 进程。</li>
+            <li>卸载只需在 KernelSU / Magisk 模块页点击卸载并重启，所有文件独立位于 <code>/data/adb/modules/flr_wb_token</code> 与配置目录 <code>/data/adb/flr_wb_token</code>。</li>
+          </ul>
+        </div>
+      </details>
+
+      <footer class="footer">
+        WorkBuddy 设备令牌守护 · 作者：酷安 @Enki_Ng<br />
+        基于 MIT License 开源 · 支持 KernelSU / KernelSU Next / SukiSU Ultra / Magisk / APatch
+      </footer>
+    </div>
+  </main>
+
+  <script>
+    (function () {
+      'use strict';
+
+      var CTL = '/data/adb/modules/flr_wb_token/bin/ctl.sh';
+      var isKSU = typeof window.ksu !== 'undefined' && typeof window.ksu.exec === 'function';
+      var mockMode = false;
+      var isBusy = false;
+      var lastStatus = null;
+      var statusFetchedAt = 0;
+      var gwDirty = false;
+      var intervalDirty = false;
+      var enabledDirty = false;
+      var toastTimer = null;
+
+      var $ = function (id) { return document.getElementById(id); };
+
+      var SVG_SPINNER = '<svg class="spinner" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true"><path d="M21 12a9 9 0 1 1-6.22-8.56"/></svg>';
+
+      function showToast(msg, type) {
+        var toast = $('hudToast');
+        $('hudMsg').textContent = String(msg || '');
+        toast.classList.remove('success', 'error', 'show');
+        if (type === 'success' || type === 'error') toast.classList.add(type);
+        // Force reflow so consecutive identical toasts animate smoothly
+        void toast.offsetWidth;
+        toast.classList.add('show');
+        if (toastTimer) clearTimeout(toastTimer);
+        toastTimer = setTimeout(function () {
+          toast.classList.remove('show');
+        }, type === 'error' ? 3600 : 2400);
+      }
+
+      function utf8ToBase64(str) {
+        return btoa(unescape(encodeURIComponent(str)));
+      }
+
+      /**
+       * 仅返回纯 Base64 字符串（严格白名单校验字符集），
+       * 空字符串或保留原文时返回 "-"，不含任何 shell 元字符，绝不产生命令注入。
+       */
+      function toSafeB64Arg(value) {
+        if (value === '' || value == null) return '-';
+        var b64 = utf8ToBase64(String(value));
+        if (!/^[A-Za-z0-9+/=]+$/.test(b64)) {
+          throw new Error('参数编码校验失败');
+        }
+        return b64;
+      }
+
+      function ksuExec(cmd, timeoutMs) {
+        var timeout = typeof timeoutMs === 'number' && timeoutMs > 0 ? timeoutMs : 15000;
+        return new Promise(function (resolve, reject) {
+          if (typeof window.ksu === 'undefined' || typeof window.ksu.exec !== 'function') {
+            reject(new Error('请在 KernelSU / KSU 管理器中打开本 WebUI（当前无 window.ksu）'));
+            return;
+          }
+
+          var cbName = '__flrKsuCb_' + Date.now() + '_' + Math.random().toString(36).slice(2, 10);
+          var settled = false;
+
+          var cleanup = function () {
+            clearTimeout(timer);
+            try { delete window[cbName]; } catch (e) { window[cbName] = undefined; }
+          };
+
+          var timer = setTimeout(function () {
+            if (settled) return;
+            settled = true;
+            cleanup();
+            reject(new Error('执行超时（' + Math.round(timeout / 1000) + ' 秒未返回）'));
+          }, timeout);
+
+          window[cbName] = function (errno, stdout, stderr) {
+            if (settled) return;
+            settled = true;
+            cleanup();
+            var out = typeof stdout === 'string' ? stdout : (stdout == null ? '' : String(stdout));
+            var err = typeof stderr === 'string' ? stderr : (stderr == null ? '' : String(stderr));
+            var code = Number(errno);
+            if (code === 0) {
+              resolve({ errno: code, stdout: out, stderr: err });
+            } else {
+              var msg = (err || out || ('退出码 ' + code)).trim();
+              var e = new Error(msg.slice(0, 220) || ('命令失败（' + code + '）'));
+              e.errno = code;
+              e.stdout = out;
+              e.stderr = err;
+              reject(e);
+            }
+          };
+
+          try {
+            window.ksu.exec(cmd, JSON.stringify({}), cbName);
+          } catch (e) {
+            if (!settled) {
+              settled = true;
+              cleanup();
+              reject(new Error('ksu.exec 调用异常：' + (e && e.message ? e.message : String(e))));
+            }
+          }
+        });
+      }
+
+      function extractJson(text) {
+        if (!text) throw new Error('脚本未返回任何输出');
+        var trimmed = String(text).trim();
+        var first = trimmed.indexOf('{');
+        var last = trimmed.lastIndexOf('}');
+        if (first === -1 || last === -1 || last <= first) {
+          throw new Error('返回内容非 JSON：' + trimmed.slice(0, 120));
+        }
+        return JSON.parse(trimmed.slice(first, last + 1));
+      }
+
+      function formatHMS(ms) {
+        if (!ms || typeof ms !== 'number' || ms <= 0) return '--';
+        var d = new Date(ms);
+        if (isNaN(d.getTime())) return '--';
+        var hh = String(d.getHours()).padStart(2, '0');
+        var mm = String(d.getMinutes()).padStart(2, '0');
+        var ss = String(d.getSeconds()).padStart(2, '0');
+        return hh + ':' + mm + ':' + ss;
+      }
+
+      function setSignal(id, state) {
+        var el = $(id);
+        el.className = 'signal' + (state ? ' ' + state : '');
+      }
+
+      function copyText(text, okMsg) {
+        var done = function () { showToast(okMsg || '已复制到剪贴板', 'success'); };
+        if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+          navigator.clipboard.writeText(text).then(done, function () { fallbackCopy(text, done); });
+        } else {
+          fallbackCopy(text, done);
+        }
+      }
+
+      function fallbackCopy(text, done) {
+        try {
+          var ta = document.createElement('textarea');
+          ta.value = text;
+          ta.setAttribute('readonly', '');
+          ta.style.position = 'fixed';
+          ta.style.top = '-9999px';
+          ta.style.opacity = '0';
+          document.body.appendChild(ta);
+          ta.select();
+          var ok = document.execCommand('copy');
+          document.body.removeChild(ta);
+          if (ok) done();
+          else showToast('自动复制失败，请长按文本手动复制', 'error');
+        } catch (e) {
+          showToast('复制失败，请长按文本手动复制', 'error');
+        }
+      }
+
+      function setBusy(activeKey) {
+        isBusy = !!activeKey;
+        var btns = document.querySelectorAll('[data-cmd-btn]');
+        for (var i = 0; i < btns.length; i++) {
+          var btn = btns[i];
+          if (!btn.dataset.origHtml) btn.dataset.origHtml = btn.innerHTML;
+          btn.disabled = isBusy;
+          if (isBusy && btn.getAttribute('data-cmd-btn') === activeKey) {
+            btn.innerHTML = SVG_SPINNER + '<span>处理中</span>';
+          } else {
+            btn.innerHTML = btn.dataset.origHtml;
+          }
+        }
+      }
+
+      function runGuarded(actionKey, fn) {
+        if (isBusy) {
+          showToast('请等待当前操作完成', 'info');
+          return Promise.resolve();
+        }
+        setBusy(actionKey);
+        return Promise.resolve()
+          .then(fn)
+          .catch(function (err) {
+            showToast(err && err.message ? err.message : String(err), 'error');
+          })
+          .then(function () {
+            setBusy(null);
+            updateManualCommands();
+          });
+      }
+
+      function readFormConfig() {
+        var gw = $('gwInput').value.trim();
+        if (!gw && (!lastStatus || !lastStatus.gatewaySet)) {
+          gw = 'http://127.0.0.1:11451';
+        }
+        if (gw) {
+          if (!/^https?:\/\//i.test(gw)) {
+            throw new Error('网关地址需以 http:// 或 https:// 开头');
+          }
+        }
+
+        var intervalRaw = Number($('intervalInput').value);
+        if (!isFinite(intervalRaw) || Math.floor(intervalRaw) !== intervalRaw || intervalRaw < 60 || intervalRaw > 1800) {
+          throw new Error('刷新间隔必须是 60 到 1800 之间的整数秒');
+        }
+
+        var key = $('keyInput').value; // 不 trim 内部，但去掉首尾误粘贴空格更安全
+        key = key.trim();
+        if (!key && lastStatus && !lastStatus.keySet) {
+          throw new Error('首次使用请填写网关 API_KEY 主密钥');
+        }
+
+        return {
+          gw: gw,
+          key: key,
+          interval: intervalRaw,
+          enabled: $('enabledSwitch').checked ? 1 : 0
+        };
+      }
+
+      function buildConfigCommand() {
+        var cfg = readFormConfig();
+        var gwB64 = cfg.gw ? toSafeB64Arg(cfg.gw) : '-';
+        var keyB64 = cfg.key ? toSafeB64Arg(cfg.key) : '-';
+        return CTL + ' config set --gw-b64 ' + gwB64 + ' --key-b64 ' + keyB64 + ' --interval ' + cfg.interval + ' --enabled ' + cfg.enabled;
+      }
+
+      function updateManualCommands() {
+        try {
+          var cfgCmd = buildConfigCommand();
+          $('manualCmdConfig').textContent = 'su -c "' + cfgCmd + '"';
+        } catch (e) {
+          $('manualCmdConfig').textContent = '（请先完善上方网关与 API_KEY 或检查间隔范围）';
+        }
+        $('manualCmdRun').textContent = 'su -c "' + CTL + ' run_now"\nsu -c "' + CTL + ' status"';
+        $('manualCmdSvc').textContent = 'su -c "' + CTL + ' start"\nsu -c "' + CTL + ' stop"\nsu -c "' + CTL + ' logs"';
+      }
+
+      function renderStatus(s) {
+        lastStatus = s;
+        statusFetchedAt = Date.now();
+
+        // Header badge
+        var running = !!s.running;
+        var badge = $('runBadge');
+        badge.className = 'badge ' + (running ? 'running' : 'stopped');
+        $('runBadgeText').textContent = running ? '运行中' : '已停止';
+
+        // WorkBuddy card
+        if (s.wbInstalled) {
+          setSignal('sigWb', 'ok');
+          $('kpiWb').textContent = '已安装' + (s.wbVersion ? ' v' + s.wbVersion : '');
+          $('kpiWb').className = 'kpi text-kpi';
+        } else {
+          setSignal('sigWb', 'err');
+          $('kpiWb').textContent = '未安装';
+          $('kpiWb').className = 'kpi text-kpi err-text';
+        }
+
+        // Daemon card
+        setSignal('sigDaemon', running ? 'ok' : 'warn');
+        $('kpiDaemon').textContent = running ? '运行中' : '已停止';
+        var pidNum = Number(s.pid);
+        $('kpiPid').textContent = running && isFinite(pidNum) && pidNum > 0 ? ('PID ' + Math.floor(pidNum)) : 'PID --';
+        $('kpiAutostart').textContent = s.enabled ? '已开启自启' : '未开自启';
+
+        // Last generation card
+        var genText = s.lastGenSummary ? String(s.lastGenSummary) : '';
+        if (genText) {
+          var looksOk = /成功|v3:/.test(genText);
+          setSignal('sigGen', looksOk ? 'ok' : 'warn');
+          $('kpiGen').textContent = genText;
+        } else {
+          setSignal('sigGen', '');
+          $('kpiGen').textContent = '暂无记录';
+        }
+        var lastRun = formatHMS(Number(s.lastRunAt));
+        $('noteGen').textContent = lastRun !== '--' ? ('最近运行 ' + lastRun) : '尚未触发令牌生成';
+        $('noteGen').title = genText;
+
+        // Last push & countdown
+        var pushText = s.lastPushSummary ? String(s.lastPushSummary) : '';
+        setSignal('sigPush', pushText ? (/成功|200/.test(pushText) ? 'ok' : 'err') : '');
+        $('kpiLastOk').textContent = formatHMS(Number(s.lastSuccessAt));
+        $('notePush').textContent = pushText || '等待首次推送';
+        $('notePush').title = pushText;
+
+        // Config fields (avoid overwriting active typing)
+        var masked = s.gatewayMasked ? String(s.gatewayMasked) : '';
+        $('gwSavedHint').textContent = s.gatewaySet ? ('已保存：' + masked) : '尚未保存网关';
+        $('gwSavedHint').title = masked;
+        if (!gwDirty) {
+          if (masked && masked.indexOf('*') === -1) {
+            $('gwInput').value = masked;
+          } else if (!s.gatewaySet) {
+            $('gwInput').value = 'http://127.0.0.1:11451';
+          }
+          $('gwInput').placeholder = masked ? ('当前：' + masked + '（留空不改）') : 'http://127.0.0.1:11451';
+        }
+
+        $('keyStateHint').textContent = s.keySet ? '密钥已配置' : '未配置密钥';
+        $('keyInput').placeholder = s.keySet ? '已保存（留空则不修改）' : '输入网关 .env 中的 API_KEY 主密钥';
+
+        var sec = Number(s.intervalSec);
+        if (!intervalDirty && isFinite(sec) && sec >= 60 && sec <= 1800) {
+          $('intervalInput').value = Math.floor(sec);
+        }
+        if (!enabledDirty) {
+          $('enabledSwitch').checked = !!s.enabled;
+        }
+
+        updateCountdown();
+        updateManualCommands();
+      }
+
+      function updateCountdown() {
+        if (!lastStatus || !lastStatus.running) {
+          $('kpiCountdown').textContent = '--';
+          return;
+        }
+        var base = typeof lastStatus.nextRunInSec === 'number' ? lastStatus.nextRunInSec : lastStatus.intervalSec;
+        if (typeof base !== 'number' || !isFinite(base)) {
+          $('kpiCountdown').textContent = '--';
+          return;
+        }
+        var elapsedSec = Math.floor((Date.now() - statusFetchedAt) / 1000);
+        var left = Math.max(0, Math.floor(base) - elapsedSec);
+        $('kpiCountdown').textContent = String(left);
+      }
+
+      function mockStatusData() {
+        var now = Date.now();
+        return {
+          running: true,
+          pid: 12846,
+          enabled: true,
+          wbInstalled: true,
+          wbVersion: '2.15.0',
+          intervalSec: Number($('intervalInput').value) || 180,
+          gatewaySet: true,
+          keySet: true,
+          gatewayMasked: $('gwInput').value || 'http://127.0.0.1:11451',
+          lastRunAt: now - 60000,
+          lastSuccessAt: now - 60000,
+          lastGenSummary: '成功（1500 字符，前缀 v3:）',
+          lastPushSummary: '推送成功（HTTP 200）',
+          nextRunInSec: 120,
+          mode: 'root-daemon'
+        };
+      }
+
+      function fetchStatus(silent) {
+        if (mockMode) {
+          renderStatus(mockStatusData());
+          return Promise.resolve();
+        }
+        return ksuExec(CTL + ' status', 12000)
+          .then(function (res) {
+            var data = extractJson(res.stdout);
+            renderStatus(data);
+          })
+          .catch(function (err) {
+            if (!silent) showToast('读取状态失败：' + err.message, 'error');
+            else $('runBadgeText').textContent = '读取失败';
+          });
+      }
+
+      function fetchLogs(silent) {
+        if (mockMode) {
+          var now = new Date().toTimeString().slice(0, 8);
+          $('logContent').textContent = [
+            '[' + now + '] [demo] 离线预览模式：以下为模拟日志输出',
+            '[' + now + '] [info] 守护循环运行正常 interval=180s',
+            '[' + now + '] [info] 令牌生成成功 len=1500 prefix=v3:',
+            '[' + now + '] [info] 推送网关成功 HTTP 200（token 正文已脱敏）'
+          ].join('\n');
+          return Promise.resolve();
+        }
+        return ksuExec(CTL + ' logs', 12000)
+          .then(function (res) {
+            var out = (res.stdout || '').replace(/\s+$/, '');
+            $('logContent').textContent = out || '暂无运行日志（守护启动后会自动记录）';
+          })
+          .catch(function (err) {
+            if (!silent) showToast('读取日志失败：' + err.message, 'error');
+          });
+      }
+
+      // Event bindings
+      $('gwInput').addEventListener('input', function () {
+        gwDirty = true;
+        updateManualCommands();
+      });
+      $('intervalInput').addEventListener('input', function () {
+        intervalDirty = true;
+        updateManualCommands();
+      });
+      $('keyInput').addEventListener('input', updateManualCommands);
+      $('enabledSwitch').addEventListener('change', function () {
+        enabledDirty = true;
+        updateManualCommands();
+      });
+
+      var chipsGw = document.querySelectorAll('[data-fill-gw]');
+      for (var i = 0; i < chipsGw.length; i++) {
+        chipsGw[i].addEventListener('click', function () {
+          $('gwInput').value = this.getAttribute('data-fill-gw');
+          gwDirty = true;
+          updateManualCommands();
+          showToast('已填入示例地址，局域网/域名请改成实际地址', 'info');
+        });
+      }
+
+      var chipsInt = document.querySelectorAll('[data-fill-interval]');
+      for (var j = 0; j < chipsInt.length; j++) {
+        chipsInt[j].addEventListener('click', function () {
+          $('intervalInput').value = this.getAttribute('data-fill-interval');
+          intervalDirty = true;
+          updateManualCommands();
+        });
+      }
+
+      $('btnToggleKey').addEventListener('click', function () {
+        var input = $('keyInput');
+        var show = input.type === 'password';
+        input.type = show ? 'text' : 'password';
+        $('eyeIconShow').hidden = show;
+        $('eyeIconHide').hidden = !show;
+      });
+
+      var copyBtns = document.querySelectorAll('[data-copy-target]');
+      for (var k = 0; k < copyBtns.length; k++) {
+        copyBtns[k].addEventListener('click', function () {
+          var target = $(this.getAttribute('data-copy-target'));
+          if (target) copyText(target.textContent);
+        });
+      }
+
+      $('btnCopyCurrentCmd').addEventListener('click', function () {
+        try {
+          var cmd = buildConfigCommand();
+          copyText('su -c "' + cmd + '"', '已复制完整配置命令（含当前输入）');
+        } catch (e) {
+          showToast(e.message, 'error');
+        }
+      });
+
+      $('btnMockPreview').addEventListener('click', function () {
+        mockMode = !mockMode;
+        $('mockBanner').hidden = !mockMode;
+        this.textContent = mockMode ? '关闭离线预览演示' : '开启离线预览演示';
+        if (mockMode) {
+          gwDirty = false;
+          intervalDirty = false;
+          enabledDirty = false;
+          renderStatus(mockStatusData());
+          fetchLogs(true);
+          showToast('已进入离线预览模式', 'info');
+        } else {
+          fetchStatus(true);
+          showToast('已退出离线预览模式', 'info');
+        }
+      });
+
+      $('btnScrollManual').addEventListener('click', function () {
+        $('manualCard').hidden = false;
+        updateManualCommands();
+        $('manualCard').scrollIntoView({ behavior: 'smooth', block: 'start' });
+      });
+
+      $('btnRefreshStatus').addEventListener('click', function () {
+        runGuarded('refresh', function () {
+          if (!isKSU && !mockMode) {
+            $('manualCard').hidden = false;
+            showToast('非 KSU 环境：可切换演示预览或使用手动命令', 'info');
+            return;
+          }
+          return fetchStatus(false).then(function () {
+            showToast('状态已刷新', 'success');
+          });
+        });
+      });
+
+      $('btnRefreshLogs').addEventListener('click', function () {
+        runGuarded('logs', function () {
+          if (!isKSU && !mockMode) {
+            $('manualCard').hidden = false;
+            copyText('su -c "' + CTL + ' logs"', '非 KSU 环境：已复制查看日志命令');
+            return;
+          }
+          return fetchLogs(false);
+        });
+      });
+
+      $('btnSaveConfig').addEventListener('click', function () {
+        runGuarded('save', function () {
+          var cmd;
+          try {
+            cmd = buildConfigCommand();
+          } catch (e) {
+            showToast(e.message, 'error');
+            return;
+          }
+          if (!isKSU && !mockMode) {
+            $('manualCard').hidden = false;
+            copyText('su -c "' + cmd + '"', '非 KSU 环境：已复制配置命令，请在 root 终端执行');
+            return;
+          }
+          return ksuExec(cmd, 15000).then(function () {
+            $('keyInput').value = '';
+            gwDirty = false;
+            intervalDirty = false;
+            enabledDirty = false;
+            return Promise.resolve()
+              .then(function () {
+                if (mockMode) {
+                  renderStatus(mockStatusData());
+                  return fetchLogs(true);
+                }
+                return fetchStatus(true).then(function () { return fetchLogs(true); });
+              })
+              .then(function () {
+                showToast('配置已保存（密钥留空时保持原密钥不变）', 'success');
+              });
+          });
+        });
+      });
+
+      function bindDaemonAction(btnId, subCmd, label, extraAfter) {
+        $(btnId).addEventListener('click', function () {
+          runGuarded(subCmd, function () {
+            if (!isKSU && !mockMode) {
+              $('manualCard').hidden = false;
+              copyText('su -c "' + CTL + ' ' + subCmd + '"', '非 KSU 环境：已复制「' + label + '」命令');
+              return;
+            }
+            var pre = extraAfter ? ksuExec(buildConfigCommand(), 15000) : Promise.resolve();
+            return pre.then(function () {
+              return ksuExec(CTL + ' ' + subCmd, subCmd === 'run_now' ? 45000 : 20000);
+            }).then(function (res) {
+              var summary = '';
+              if (subCmd === 'run_now') {
+                try {
+                  var r = extractJson(res.stdout);
+                  if (r.ok === false) {
+                    throw new Error((r.genSummary || '') + ' ' + (r.pushSummary || r.error || '执行失败'));
+                  }
+                  summary = [r.genSummary, r.pushSummary].filter(Boolean).join(' · ');
+                } catch (parseErr) {
+                  if (parseErr instanceof SyntaxError) summary = (res.stdout || '').trim().slice(0, 120);
+                  else if (parseErr.message && parseErr.message.indexOf('返回内容非 JSON') === -1 && parseErr.message.indexOf('脚本未返回') === -1) throw parseErr;
+                  else summary = (res.stdout || '').trim().slice(0, 120) || '已触发执行';
+                }
+              }
+              $('keyInput').value = '';
+              gwDirty = false;
+              intervalDirty = false;
+              enabledDirty = false;
+              if (mockMode) {
+                var ms = mockStatusData();
+                if (subCmd === 'start' || subCmd === 'restart') ms.running = true;
+                if (subCmd === 'stop') { ms.running = false; ms.pid = 0; }
+                renderStatus(ms);
+                if (subCmd === 'run_now') {
+                  ms.lastRunAt = Date.now();
+                  ms.lastSuccessAt = Date.now();
+                  ms.lastPushSummary = '推送成功（HTTP 200）';
+                  ms.lastGenSummary = '成功（1500 字符，前缀 v3:）';
+                  renderStatus(ms);
+                }
+                fetchLogs(true);
+                showToast(subCmd === 'run_now' ? '已立即生成并推送成功' : (label + '成功（预览）'), 'success');
+              } else {
+                if (subCmd === 'run_now') showToast(summary || '已触发一次生成并推送', 'success');
+                else showToast(label + '成功', 'success');
+                return fetchStatus(true).then(function () { return fetchLogs(true); });
+              }
+            });
+          });
+        });
+      }
+
+      bindDaemonAction('btnStart', 'start', '启动守护', true);
+      bindDaemonAction('btnStop', 'stop', '停止守护', false);
+      bindDaemonAction('btnRestart', 'restart', '重启守护', true);
+      bindDaemonAction('btnRunNow', 'run_now', '立即生成并推送', false);
+
+      // Init
+      (function init() {
+        $('nonKsuBanner').hidden = isKSU;
+        $('manualCard').hidden = isKSU;
+        updateManualCommands();
+        updateCountdown();
+
+        if (isKSU) {
+          fetchStatus(true).then(function () {
+            return fetchLogs(true);
+          });
+        } else {
+          renderStatus({
+            running: false,
+            pid: 0,
+            enabled: true,
+            wbInstalled: false,
+            wbVersion: '',
+            intervalSec: 180,
+            gatewaySet: false,
+            keySet: false,
+            gatewayMasked: '',
+            lastRunAt: 0,
+            lastSuccessAt: 0,
+            lastGenSummary: '',
+            lastPushSummary: '',
+            nextRunInSec: 180,
+            mode: 'offline'
+          });
+          $('kpiWb').textContent = '未检测';
+          $('kpiWb').className = 'kpi text-kpi';
+          setSignal('sigWb', '');
+        }
+
+        setInterval(updateCountdown, 1000);
+        setInterval(function () {
+          if (!isBusy && isKSU && document.visibilityState !== 'hidden') {
+            fetchStatus(true);
+          }
+        }, 30000);
+      })();
+    })();
+  </script>
+</body>
+</html>

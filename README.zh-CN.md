@@ -97,6 +97,7 @@
 > - **Windows 本机部署**：安装官方 WorkBuddy 后网关自动探测并每 4 分钟自动刷新，零配置；
 > - **Linux / Docker / ARM64 / 安卓 chroot 部署**：网关本体无需安装官方 WorkBuddy。只需在**任意一台已安装官方 WorkBuddy 的 Windows 电脑**上定时运行本地包自带的 `scripts/device-token/generate.cjs` 远程推送（加 `--push <网关地址> --api-key <主密钥> --ttl 900`，每 3–4 分钟执行一次），或在 VPS 上用 wine 定时写 `DEVICE_TOKEN_FILE` 即可；
 > - **纯安卓手机无电脑场景（免 Root「Token 助手」App，MIT 开源）**：**手机上必须安装官方 WorkBuddy 且不可卸载**（约 62 KB 的小工具在运行时直接调用官方 WorkBuddy 内置的国内完整版图灵盾库 `libturingbase.so`，**官方 WorkBuddy 无需打开、官方 App 内也无需登录，Token 助手本身同样无需登录任何账号**）。从 Releases 下载安装 `free-llm-router-token-helper-v1.0.2.apk`，填入目标网关地址和 `API_KEY` 并开启自动续期（默认每 180 秒刷新推送 `ttl_seconds=900`，产出约 1100–1600 字符完整 `v3:` 令牌）。既可推给同机 chroot 网关（`http://127.0.0.1:11451`），也可推给同一 Wi-Fi 下的电脑局域网 IP（如 `http://192.168.x.x:11451`）或公网远程网关。后台保活采用前台服务 + `AlarmManager` + 开机自启，但**小米 / vivo / OPPO / 华为等国产 ROM 必须在 App 内点按钮开启「忽略电池优化」和系统「自启动」并锁定最近任务卡片，切勿手动强行停止**。若网关里的国内版账号此前已失效/被吊销，首次推送成功后仍需在面板重新微信扫码登录一次。它与 Windows 自动探测 / `generate.cjs` / wine 刷票完全独立、互不影响（注意：若网关配置了 `DEVICE_TOKEN_FILE` 文件刷票，文件热读优先级高于全局推送）。完整源码与技术原理说明供其他开源项目参考：[`tools/android-token-helper/`](./tools/android-token-helper)；
+> - **Root 手机专属（Root 模块版，内置 WebUI，作者：酷安 `@Enki_Ng`，MIT 开源）**：从 Releases 下载 `free-llm-router-token-root-module-v1.0.0.zip`，在 KernelSU / KernelSU Next / SukiSU Ultra（内置 WebUI 图形配置）或 Magisk / APatch（`action.sh` 与手动命令）中刷入。模块内嵌一个 20 KB 无界面工作组件（包名 `com.free.llmrouter.wkroot`，与你的 Token 助手 App 完全独立、互不冲突）：平时只有极轻量 Root shell 分段休眠，按间隔（默认 180 秒可调）唤醒组件刷出国内完整 `v3:` 令牌（约 1490 字符）并 `PUT /admin/device-token` 推给网关，**每次刷完插件立即自杀退出进程（零 Java 内存常驻、无前台通知、无桌面图标）**。Root 自动加 Doze 电池白名单与后台运行权限，**无需手动开自启动、无需忽略电池优化、无需锁后台卡片**；官方 WorkBuddy 依然**只需正常安装（无需打开、无需登录、不可卸载或冻结）**。模块声明 `SKIPMOUNT=true`，零 `/system` 挂载、不改 SELinux 与系统属性。完整源码与供第三方参考的服务端接口契约文档见 [`tools/root-token-module/`](./tools/root-token-module)；
 > - **国际版 `WorkBuddy` 与其余 16 家渠道**：无需安装官方 WorkBuddy，无需此令牌。
 
 ### 方式 A：本地版（无需服务器）
@@ -255,4 +256,4 @@ CN_UPSTREAM_PROXY=http://127.0.0.1:18118
 - 仅接入本人拥有且合法授权的账号。
 - 严禁把同一套带一次性 OAuth `refreshToken` 的账号同时跑在多个开启自动续期的实例上（会互相吊销会话）。
 - 严禁向公开仓库提交 `.env`、`data/router.db`、API 密钥或真实服务器隐私信息。
-- 本项目基于 **[MIT License](./LICENSE)** 开源。网关本体与安卓「Token 助手」（`tools/android-token-helper/`）全部开源，欢迎其他开源项目自由参考、借鉴与二次开发（保留版权与许可证声明即可）。
+- 本项目基于 **[MIT License](./LICENSE)** 开源。网关本体、安卓「Token 助手」（`tools/android-token-helper/`）与 Root 模块版（`tools/root-token-module/`）全部开源，欢迎其他开源项目自由参考、借鉴与二次开发（保留版权与许可证声明即可）。

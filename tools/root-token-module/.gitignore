@@ -1,0 +1,6 @@
+# 本地构建产物与内嵌二进制不提交仓库（源码 + 脚本由 CI/本地脚本离线构建）
+build/
+plugin/worker.apk
+*.jks
+*.keystore
+*.zip
