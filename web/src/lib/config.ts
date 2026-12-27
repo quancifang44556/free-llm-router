@@ -6,7 +6,7 @@ import type { Realm } from './types'
 
 const REALMS: Realm[] = ['cn', 'global']
 
-export type Strategy = 'expiry' | 'roundrobin' | 'random'
+export type Strategy = 'expiry' | 'roundrobin' | 'random' | 'pace' | 'ceiling'
 
 export interface CustomAggregateGroup {
   key: string
@@ -16,6 +16,10 @@ export interface CustomAggregateGroup {
 
 export interface RoutingConfig {
   strategy: Strategy
+  /** `ceiling` 策略的单号消耗占比上限百分比（1–99，默认 80）。 */
+  ceilingPct?: number
+  /** `pace` 策略无明确过期时刻时的默认兜底估算窗口（小时，1–720，默认 24）。 */
+  paceWindowHours?: number
   maxRetries: number
   softCooldownSeconds: number
   autoTaskCron: boolean

@@ -18,6 +18,8 @@ const STRATEGIES: { value: Strategy; label: string; shortLabel: string; hint: st
   { value: 'expiry', label: '临期优先', shortLabel: '临期', hint: '最早过期积分先消耗' },
   { value: 'roundrobin', label: '轮询', shortLabel: '轮询', hint: '按最久未用依次轮换' },
   { value: 'random', label: '均衡', shortLabel: '均衡', hint: '按积分权重均衡分流' },
+  { value: 'pace', label: '速率平滑', shortLabel: '速率', hint: '按剩余小时数均匀消化额度' },
+  { value: 'ceiling', label: '上限保留', shortLabel: '上限', hint: '单号消耗达上限时排后留余量' },
 ]
 
 export function Topbar({
@@ -111,7 +113,7 @@ export function Topbar({
                       : 'text-muted-foreground hover:text-foreground',
                   )}
                 >
-                  {s.label}
+                  {s.shortLabel}
                 </button>
               )
             })}
