@@ -107,6 +107,12 @@ import {
   summarizeCreditDeltas,
   queryModelCreditRates,
   queryModelCostRates,
+  accumulateCreditDaily,
+  queryDailyCredits,
+  utc8DayString,
+  type DailyCreditModelRow,
+  type DailyCreditAccountRow,
+  type DailyCreditDayPoint,
   type RequestLogFilter,
   type RequestLogJson,
   type RequestLogQueryResult,
@@ -3131,6 +3137,39 @@ export class AccountPoolDO extends DurableObject<Env> {
    */
   async appendLog(entry: Record<string, unknown>): Promise<void> {
     insertRequestLog(this.ctx.storage.sql, this.realm, entry)
+    // 同步将上游实测单次扣费积分累加进当日（UTC+8）聚合表，与明细日志裁剪解耦
+    const credit = typeof entry.credit === 'number' && Number.isFinite(entry.credit) ? entry.credit : 0
+    const status = typeof entry.status === 'number' ? entry.status : 200
+    const type = typeof entry.type === 'string' ? entry.type : status >= 400 ? 'error' : 'api'
+    if (credit > 0 && type === 'api' && status >= 200 && status < 300) {
+      try {
+        const t = entry.tokens as { input?: number; output?: number } | undefined
+        accumulateCreditDaily(this.ctx.storage.sql, {
+          realm: this.realm,
+          atMs: typeof entry.time === 'number' && Number.isFinite(entry.time) ? entry.time : Date.now(),
+          model: typeof entry.model === 'string' ? entry.model : 'unknown',
+          uid: typeof entry.uid === 'string' ? entry.uid : '',
+          provider: typeof entry.provider === 'string' ? entry.provider : '',
+          credits: credit,
+          inputTokens: t?.input,
+          outputTokens: t?.output,
+        })
+      } catch (err) {
+        console.error('[credits] 累计当日积分消耗失败：', err instanceof Error ? err.message : String(err))
+      }
+    }
+  }
+
+  /** 查询指定 UTC+8 自然日的真实积分消耗（按模型/按账号 + 余额快照 burn/gained + 近 7 日趋势）。 */
+  async getDailyCredits(sinceMs: number, untilMs: number, trendStartDay: string): Promise<{
+    deltas: CreditDeltaSummary
+    byModel: DailyCreditModelRow[]
+    byAccount: DailyCreditAccountRow[]
+    trend: DailyCreditDayPoint[]
+  }> {
+    const deltas = summarizeCreditDeltas(this.ctx.storage.sql, this.realm, sinceMs, untilMs)
+    const q = queryDailyCredits(this.ctx.storage.sql, this.realm, sinceMs, untilMs, trendStartDay)
+    return { deltas, byModel: q.byModel, byAccount: q.byAccount, trend: q.trend }
   }
 
   /** 读最近请求日志（最新的在前，保持既有调用方兼容）。 */

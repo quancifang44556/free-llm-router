@@ -67,6 +67,54 @@ export interface UsageRow {
   output: number
 }
 
+export interface DailyCreditsModelRow {
+  model: string
+  credits: number
+  requests: number
+  inputTokens: number
+  outputTokens: number
+}
+
+export interface DailyCreditsAccountRow {
+  uid: string
+  credits: number
+  requests: number
+  inputTokens: number
+  outputTokens: number
+  snapshotBurned?: number
+  snapshotGained?: number
+  snapshotNetDelta?: number
+}
+
+export interface DailyCreditsAccountDelta {
+  uid: string
+  provider: string
+  startCredits: number
+  endCredits: number
+  netDelta: number
+  burned: number
+  gained: number
+  samples: number
+}
+
+export interface DailyCreditsSummary {
+  ok: boolean
+  realm: string
+  date: string
+  timezone: string
+  since: number
+  until: number
+  deltas: {
+    accounts: DailyCreditsAccountDelta[]
+    totalBurned: number
+    totalGained: number
+    totalNetDelta: number
+  }
+  byModel: DailyCreditsModelRow[]
+  byAccount: DailyCreditsAccountRow[]
+  trend: Array<{ day: string; credits: number; requests: number }>
+}
+
 export interface Usage {
   total: number
   ok: number

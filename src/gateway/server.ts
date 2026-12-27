@@ -233,6 +233,7 @@ export function recordLog(
     tokens?: { input: number; output: number; total: number }
     stream?: boolean
     error?: string
+    credit?: number
   },
   ctx?: ExecutionContext,
 ): void {
@@ -246,6 +247,9 @@ export function recordLog(
     status: entry.status,
     durationMs: entry.durationMs,
     tokens: entry.tokens ?? { input: 0, output: 0, total: 0 },
+    ...(typeof entry.credit === 'number' && Number.isFinite(entry.credit)
+      ? { credit: entry.credit, creditReported: true }
+      : {}),
     stream: entry.stream ?? false,
     ...(entry.error ? { error: entry.error } : {}),
   }
@@ -2559,6 +2563,8 @@ export async function handleChatCompletions(
               durationMs: Date.now() - startedAt,
               tokens: { input: usage?.input ?? 0, output: usage?.output ?? 0, total: (usage?.input ?? 0) + (usage?.output ?? 0) },
               stream: wantsStream,
+              ...(credit !== undefined ? { credit } : {}),
+              ...(credit !== undefined ? { credit } : {}),
             },
             ctx,
           )
@@ -2783,24 +2789,14 @@ export function streamResponse(
               if (mayHaveUsage(frame.data)) {
                 try {
                   const parsed = JSON.parse(frame.data) as {
-                    usage?: { prompt_tokens?: number; completion_tokens?: number; credit?: number }
+                    usage?: { prompt_tokens?: number; completion_tokens?: number; credit?: number; credits?: number }
                   }
                   const u = parsed.usage
                   if (u !== undefined && typeof u.prompt_tokens === 'number') {
                     usage = { input: u.prompt_tokens, output: u.completion_tokens ?? 0 }
-                    /**
-                     * ⚠️ **`usage.credit` 必须一并带出**（2026-11-07 补）。
-                     *
-                     * 之前只取 token，`credit` 被丢掉 ⇒ `noteSuccess` 的
-                     * `costCredits` 永远是 `undefined` ⇒ **本地积分快照永不扣减**，
-                     * 只能等整点 cron 刷新。后果是「临期额度明明烧完了，
-                     * 面板还显示有 2000+」，进而影响临期优先的排序判断。
-                     *
-                     * 上游在流末尾的 usage 帧里带 `credit`（实测 `0.11` 这类小数）。
-                     * 无该字段就保持 `undefined`（**不编造 0** —— 0 表示免费，语义不同）。
-                     */
-                    if (typeof u.credit === 'number' && Number.isFinite(u.credit)) {
-                      usageCredit = u.credit
+                    const rawC = u.credit ?? u.credits
+                    if (typeof rawC === 'number' && Number.isFinite(rawC)) {
+                      usageCredit = rawC
                     }
                   }
                 } catch {
@@ -3649,6 +3645,7 @@ export async function handleProviderChat(input: {
                       durationMs: Date.now() - startedAt2,
                       tokens: { input: usage?.input ?? 0, output: usage?.output ?? 0, total: (usage?.input ?? 0) + (usage?.output ?? 0) },
                       stream: wantsStream,
+                      ...(credit !== undefined ? { credit } : {}),
                     },
                     ctx,
                   )
@@ -4049,6 +4046,7 @@ export async function handleProviderChat(input: {
                       durationMs: Date.now() - startedAt2,
                       tokens: { input: usage?.input ?? 0, output: usage?.output ?? 0, total: (usage?.input ?? 0) + (usage?.output ?? 0) },
                       stream: wantsStream,
+                      ...(credit !== undefined ? { credit } : {}),
                     },
                     ctx,
                   )
@@ -4478,6 +4476,8 @@ export async function handleProviderChat(input: {
               durationMs: Date.now() - startedAt,
               tokens: { input: usage?.input ?? 0, output: usage?.output ?? 0, total: (usage?.input ?? 0) + (usage?.output ?? 0) },
               stream: wantsStream,
+              ...(credit !== undefined ? { credit } : {}),
+              ...(credit !== undefined ? { credit } : {}),
             },
             ctx,
           )
@@ -4990,8 +4990,8 @@ async function nonStreamingResponse(
   }
 
   hooks.onFirstChunk()
-  const usage = completion.usage as { prompt_tokens?: number; completion_tokens?: number; credit?: unknown } | undefined
-  const rawCredit = usage?.credit
+  const usage = completion.usage as { prompt_tokens?: number; completion_tokens?: number; credit?: unknown; credits?: unknown } | undefined
+  const rawCredit = usage?.credit ?? usage?.credits
   const credit = typeof rawCredit === 'number' && Number.isFinite(rawCredit) ? rawCredit : undefined
   hooks.onFinish?.(
     usage === undefined

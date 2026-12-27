@@ -174,6 +174,25 @@ export function migrate(sql: SqlStorage): void {
   `)
   sql.exec(`CREATE INDEX IF NOT EXISTS idx_csnap_realm_uid_at ON credit_snapshots(realm, uid, at DESC)`)
   sql.exec(`CREATE INDEX IF NOT EXISTS idx_csnap_realm_at ON credit_snapshots(realm, at DESC)`)
+
+  // 按自然日（UTC+8）累计的积分消耗表：按 (day, model, uid) 一行聚合，不受 request_logs 1 万行滚动裁剪影响。
+  // 仅累加上游明确返回的单次扣费 credit（实测扣费），与余额快照 burn/gained 互补、互不被签到入账抵消。
+  sql.exec(`
+    CREATE TABLE IF NOT EXISTS credit_usage_daily (
+      realm         TEXT NOT NULL DEFAULT 'cn',
+      day           TEXT NOT NULL,
+      model         TEXT NOT NULL DEFAULT '',
+      uid           TEXT NOT NULL DEFAULT '',
+      provider      TEXT NOT NULL DEFAULT '',
+      credits       REAL NOT NULL DEFAULT 0,
+      requests      INTEGER NOT NULL DEFAULT 0,
+      input_tokens  INTEGER NOT NULL DEFAULT 0,
+      output_tokens INTEGER NOT NULL DEFAULT 0,
+      updated_at    INTEGER NOT NULL DEFAULT 0,
+      PRIMARY KEY (realm, day, model, uid)
+    )
+  `)
+  sql.exec(`CREATE INDEX IF NOT EXISTS idx_credit_daily_realm_day ON credit_usage_daily(realm, day)`)
 }
 
 // ─────────────────────────── 凭据 ───────────────────────────
@@ -482,6 +501,177 @@ export interface ModelCreditRate {
   outputTokens: number
   totalCredits: number
   creditsPer100MTokens: number
+}
+
+/** 将 epoch 毫秒转换为 UTC+8（北京时间）自然日键 `YYYY-MM-DD`。 */
+export function utc8DayString(atMs: number): string {
+  return new Date(atMs + 8 * 60 * 60 * 1000).toISOString().slice(0, 10)
+}
+
+/** 累加一笔真实扣分记录到当日（UTC+8）积分聚合表（按模型 + 账号维度）。 */
+export function accumulateCreditDaily(
+  sql: SqlStorage,
+  input: {
+    realm: string
+    atMs: number
+    model: string
+    uid: string
+    provider: string
+    credits: number
+    inputTokens?: number
+    outputTokens?: number
+  },
+): void {
+  if (!Number.isFinite(input.credits) || input.credits <= 0) return
+  const day = utc8DayString(input.atMs)
+  sql.exec(
+    `INSERT INTO credit_usage_daily (
+       realm, day, model, uid, provider, credits, requests, input_tokens, output_tokens, updated_at
+     ) VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?, ?)
+     ON CONFLICT(realm, day, model, uid) DO UPDATE SET
+       provider = excluded.provider,
+       credits = ROUND(credits + excluded.credits, 6),
+       requests = requests + 1,
+       input_tokens = input_tokens + excluded.input_tokens,
+       output_tokens = output_tokens + excluded.output_tokens,
+       updated_at = excluded.updated_at`,
+    input.realm,
+    day,
+    input.model || 'unknown',
+    input.uid,
+    input.provider,
+    input.credits,
+    Math.max(0, Math.trunc(input.inputTokens ?? 0)),
+    Math.max(0, Math.trunc(input.outputTokens ?? 0)),
+    Math.trunc(input.atMs),
+  )
+  // 惰性清理 30 天以前的老聚合行（相比当日日期键字符串比较即可，极少触发）
+  if (Math.random() < 0.05) {
+    const cutoffDay = utc8DayString(input.atMs - 30 * 86_400_000)
+    sql.exec('DELETE FROM credit_usage_daily WHERE realm = ? AND day < ?', input.realm, cutoffDay)
+  }
+}
+
+export interface DailyCreditModelRow {
+  model: string
+  credits: number
+  requests: number
+  inputTokens: number
+  outputTokens: number
+}
+
+export interface DailyCreditAccountRow {
+  uid: string
+  credits: number
+  requests: number
+  inputTokens: number
+  outputTokens: number
+}
+
+export interface DailyCreditDayPoint {
+  day: string
+  credits: number
+  requests: number
+}
+
+/**
+ * 查询指定 UTC+8 自然日区间 [sinceMs, untilMs] 内按模型与按账号聚合的真实积分消耗，
+ * 同时返回从 trendStartMs 起至 untilMs 的近 N 日每日消耗趋势。
+ */
+export function queryDailyCredits(
+  sql: SqlStorage,
+  realm: string,
+  sinceMs: number,
+  untilMs: number,
+  trendStartDay: string,
+): {
+  byModel: DailyCreditModelRow[]
+  byAccount: DailyCreditAccountRow[]
+  trend: DailyCreditDayPoint[]
+} {
+  const sinceDay = utc8DayString(sinceMs)
+  const untilDay = utc8DayString(Math.max(sinceMs, untilMs - 1))
+  const dayFilter =
+    sinceDay === untilDay
+      ? `day = '${sinceDay.replace(/'/g, '')}'`
+      : `day >= '${sinceDay.replace(/'/g, '')}' AND day <= '${untilDay.replace(/'/g, '')}'`
+
+  const modelRows = sql
+    .exec<{
+      model: string
+      credits: number | null
+      requests: number | null
+      input_tokens: number | null
+      output_tokens: number | null
+    }>(
+      `SELECT model,
+              SUM(credits) AS credits,
+              SUM(requests) AS requests,
+              SUM(input_tokens) AS input_tokens,
+              SUM(output_tokens) AS output_tokens
+       FROM credit_usage_daily
+       WHERE realm = ? AND ${dayFilter}
+       GROUP BY model
+       ORDER BY credits DESC, requests DESC, model ASC`,
+      realm,
+    )
+    .toArray()
+
+  const accountRows = sql
+    .exec<{
+      uid: string
+      credits: number | null
+      requests: number | null
+      input_tokens: number | null
+      output_tokens: number | null
+    }>(
+      `SELECT uid,
+              SUM(credits) AS credits,
+              SUM(requests) AS requests,
+              SUM(input_tokens) AS input_tokens,
+              SUM(output_tokens) AS output_tokens
+       FROM credit_usage_daily
+       WHERE realm = ? AND ${dayFilter}
+       GROUP BY uid
+       ORDER BY credits DESC, requests DESC, uid ASC`,
+      realm,
+    )
+    .toArray()
+
+  const trendRows = sql
+    .exec<{ day: string; credits: number | null; requests: number | null }>(
+      `SELECT day, SUM(credits) AS credits, SUM(requests) AS requests
+       FROM credit_usage_daily
+       WHERE realm = ? AND day >= ? AND day <= ?
+       GROUP BY day
+       ORDER BY day ASC`,
+      realm,
+      trendStartDay,
+      untilDay,
+    )
+    .toArray()
+
+  return {
+    byModel: modelRows.map((r) => ({
+      model: r.model,
+      credits: roundCredit(Number(r.credits) || 0),
+      requests: Number(r.requests) || 0,
+      inputTokens: Number(r.input_tokens) || 0,
+      outputTokens: Number(r.output_tokens) || 0,
+    })),
+    byAccount: accountRows.map((r) => ({
+      uid: r.uid,
+      credits: roundCredit(Number(r.credits) || 0),
+      requests: Number(r.requests) || 0,
+      inputTokens: Number(r.input_tokens) || 0,
+      outputTokens: Number(r.output_tokens) || 0,
+    })),
+    trend: trendRows.map((r) => ({
+      day: r.day,
+      credits: roundCredit(Number(r.credits) || 0),
+      requests: Number(r.requests) || 0,
+    })),
+  }
 }
 
 const REQUEST_LOG_CORE_KEYS = new Set([

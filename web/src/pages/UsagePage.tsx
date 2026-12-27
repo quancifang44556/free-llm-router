@@ -9,6 +9,7 @@ import { Table, TD, TH, THead, TR } from '@/components/ui/table'
 import { useAccounts, useUsage } from '@/lib/queries'
 import type { UsageRow } from '@/lib/types'
 import { fmtCompact, fmtInt, fmtMs, pct } from '@/lib/utils'
+import { CreditsDailyPanel } from './CreditsDailyPanel'
 
 const RANGES = [
   { value: '1', label: '今日' },
@@ -17,8 +18,10 @@ const RANGES = [
   { value: '0', label: '全部' },
 ] as const
 type RangeValue = (typeof RANGES)[number]['value']
+type ViewMode = 'tokens' | 'credits'
 
 export function UsagePage() {
+  const [view, setView] = useState<ViewMode>(() => (localStorage.getItem('wb_usage_view') as ViewMode) || 'credits')
   const [range, setRange] = useState<RangeValue>(() => (localStorage.getItem('wb_usage_range') as RangeValue) || '7')
   const days = Number(range)
   const usage = useUsage(days)
@@ -46,20 +49,40 @@ export function UsagePage() {
   return (
     <>
       <PageHeader
-        title="用量"
-        description="经网关转发的全部请求。汇总按天保留 90 天，明细保留最近 500 条。"
+        title="用量与积分"
+        description={view === 'credits' ? '按自然日（UTC+8）查看每天消耗了多少积分，支持按模型或按账号分组与余额入账对照。' : '经网关转发的全部请求。汇总按天保留 90 天，明细保留最近 500 条。'}
         actions={
-          <Segmented<RangeValue>
-            value={range}
-            onChange={(v) => {
-              localStorage.setItem('wb_usage_range', v)
-              setRange(v)
-            }}
-            className="h-auto min-h-8 max-w-full flex-wrap"
-            options={[...RANGES]}
-          />
+          <div className="flex max-w-full flex-wrap items-center gap-2">
+            <Segmented<ViewMode>
+              value={view}
+              onChange={(v) => {
+                localStorage.setItem('wb_usage_view', v)
+                setView(v)
+              }}
+              options={[
+                { value: 'credits', label: '积分消耗' },
+                { value: 'tokens', label: 'Token 用量' },
+              ]}
+            />
+            {view === 'tokens' && (
+              <Segmented<RangeValue>
+                value={range}
+                onChange={(v) => {
+                  localStorage.setItem('wb_usage_range', v)
+                  setRange(v)
+                }}
+                className="h-auto min-h-8 max-w-full flex-wrap"
+                options={[...RANGES]}
+              />
+            )}
+          </div>
         }
       />
+
+      {view === 'credits' ? (
+        <CreditsDailyPanel />
+      ) : (
+        <>
 
       <div className="grid grid-cols-2 gap-2.5 sm:gap-3 md:grid-cols-3 lg:grid-cols-6">
         <StatCard
@@ -181,6 +204,8 @@ export function UsagePage() {
           loading={!u}
         />
       </div>
+        </>
+      )}
     </>
   )
 }

@@ -2,7 +2,7 @@ import { keepPreviousData, useMutation, useQuery, useQueryClient } from '@tansta
 import { toast } from 'sonner'
 import { ApiError, api, auth } from './api'
 import { fmtInt } from './utils'
-import type { Account, AccountPin, ApiKey, ApiKeyLimits, LogEntry, PinMode, PoolCounts, Provider, Realm, Usage, UsageRow } from './types'
+import type { Account, AccountPin, ApiKey, ApiKeyLimits, DailyCreditsSummary, LogEntry, PinMode, PoolCounts, Provider, Realm, Usage, UsageRow } from './types'
 
 // 账号按凭据 realm 分片：WorkBuddy 国际版在 global，其余在 cn —— 两边都要查再合并
 const REALMS: Realm[] = ['cn', 'global']
@@ -82,8 +82,127 @@ function mergeRows<K extends string>(key: K, lists: (UsageRow & Record<K, string
   return [...map.values()]
 }
 
-export function useUsage(days: number) {
+export function useDailyCredits(date: string) {
   return useQuery({
+    queryKey: ['credits-daily', date],
+    enabled: /^\d{4}-\d{2}-\d{2}$/.test(date),
+    placeholderData: keepPreviousData,
+    refetchInterval: date === currentCstDate() ? 60_000 : false,
+    queryFn: async (): Promise<DailyCreditsSummary> => {
+      const parts: DailyCreditsSummary[] = []
+      for (const realm of REALMS) {
+        parts.push(await api<DailyCreditsSummary>(`/admin/credits/daily?realm=${realm}&date=${encodeURIComponent(date)}`))
+      }
+      const modelMap = new Map<string, DailyCreditsSummary['byModel'][number]>()
+      for (const p of parts)
+        for (const r of p.byModel) {
+          const hit = modelMap.get(r.model)
+          if (hit) {
+            hit.credits = Math.round((hit.credits + r.credits) * 1e6) / 1e6
+            hit.requests += r.requests
+            hit.inputTokens += r.inputTokens
+            hit.outputTokens += r.outputTokens
+          } else {
+            modelMap.set(r.model, { ...r })
+          }
+        }
+
+      const reqAccMap = new Map<string, DailyCreditsSummary['byAccount'][number]>()
+      for (const p of parts)
+        for (const r of p.byAccount) {
+          const hit = reqAccMap.get(r.uid)
+          if (hit) {
+            hit.credits = Math.round((hit.credits + r.credits) * 1e6) / 1e6
+            hit.requests += r.requests
+            hit.inputTokens += r.inputTokens
+            hit.outputTokens += r.outputTokens
+          } else {
+            reqAccMap.set(r.uid, { ...r })
+          }
+        }
+
+      const deltaMap = new Map<string, DailyCreditsSummary['deltas']['accounts'][number]>()
+      for (const p of parts)
+        for (const d of p.deltas.accounts) {
+          const hit = deltaMap.get(d.uid)
+          if (hit) {
+            hit.burned = Math.round((hit.burned + d.burned) * 1e6) / 1e6
+            hit.gained = Math.round((hit.gained + d.gained) * 1e6) / 1e6
+            hit.netDelta = Math.round((hit.netDelta + d.netDelta) * 1e6) / 1e6
+            hit.endCredits = d.endCredits
+            hit.samples += d.samples
+          } else {
+            deltaMap.set(d.uid, { ...d })
+          }
+        }
+
+      // 按账号表合并「实测扣分」与「快照 burn/gained」，让两边都有数据的账号都能出现
+      const allUids = new Set<string>([...reqAccMap.keys(), ...deltaMap.keys()])
+      const byAccount: DailyCreditsSummary['byAccount'] = []
+      for (const uid of allUids) {
+        const r = reqAccMap.get(uid)
+        const d = deltaMap.get(uid)
+        byAccount.push(
+          r
+            ? { ...r, snapshotBurned: d?.burned ?? 0, snapshotGained: d?.gained ?? 0, snapshotNetDelta: d?.netDelta ?? 0 }
+            : { uid, credits: 0, requests: 0, inputTokens: 0, outputTokens: 0, snapshotBurned: d?.burned ?? 0, snapshotGained: d?.gained ?? 0, snapshotNetDelta: d?.netDelta ?? 0 },
+        )
+      }
+      byAccount.sort((a, b) => b.credits - a.credits || (b.snapshotBurned ?? 0) - (a.snapshotBurned ?? 0))
+
+      const trendMap = new Map<string, { day: string; credits: number; requests: number }>()
+      for (const p of parts)
+        for (const t of p.trend) {
+          const hit = trendMap.get(t.day)
+          if (hit) {
+            hit.credits = Math.round((hit.credits + t.credits) * 1e6) / 1e6
+            hit.requests += t.requests
+          } else {
+            trendMap.set(t.day, { ...t })
+          }
+        }
+      // 补齐近 7 天空白日期，避免折线/柱图日期断层
+      const baseParts = parts[0]
+      const trend: DailyCreditsSummary['trend'] = []
+      if (baseParts) {
+        const startMs = Date.parse(`${date}T00:00:00+08:00`) - 6 * 86_400_000
+        for (let i = 0; i < 7; i++) {
+          const day = new Date(startMs + i * 86_400_000 + 8 * 3_600_000).toISOString().slice(0, 10)
+          trend.push(trendMap.get(day) ?? { day, credits: 0, requests: 0 })
+        }
+      }
+
+      const byModel = [...modelMap.values()].sort((a, b) => b.credits - a.credits || b.requests - a.requests)
+      const totalBurned = Math.round(parts.reduce((s, p) => s + p.deltas.totalBurned, 0) * 1e6) / 1e6
+      const totalGained = Math.round(parts.reduce((s, p) => s + p.deltas.totalGained, 0) * 1e6) / 1e6
+      const totalNetDelta = Math.round(parts.reduce((s, p) => s + p.deltas.totalNetDelta, 0) * 1e6) / 1e6
+
+      return {
+        ok: true,
+        realm: 'all',
+        date: baseParts?.date ?? date,
+        timezone: 'UTC+8',
+        since: baseParts?.since ?? 0,
+        until: baseParts?.until ?? 0,
+        deltas: {
+          accounts: [...deltaMap.values()],
+          totalBurned,
+          totalGained,
+          totalNetDelta,
+        },
+        byModel,
+        byAccount,
+        trend,
+      }
+    },
+  })
+}
+
+export function currentCstDate(offsetDays = 0): string {
+  return new Date(Date.now() + (8 * 3_600_000) + offsetDays * 86_400_000).toISOString().slice(0, 10)
+}
+
+export function useUsage(days: number) {  return useQuery({
     queryKey: ['usage', days],
     placeholderData: keepPreviousData,
     queryFn: async (): Promise<Usage> => {

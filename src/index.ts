@@ -4936,6 +4936,33 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
     return json({ ok: true, realm, days, since: sinceMs, until: untilMs, deltas, modelRates })
   }
 
+  // 按 UTC+8 自然日查询积分消耗：GET /admin/credits/daily?realm=cn&date=YYYY-MM-DD
+  // 同时给出「逐笔请求实测扣分」与「余额快照 burn/gained（含签到入账与净变动）」两个互补口径。
+  if (path === '/admin/credits/daily' && request.method === 'GET') {
+    const realm = url.searchParams.get('realm') ?? 'cn'
+    const rawDate = (url.searchParams.get('date') ?? '').trim()
+    const todayUtc8 = new Date(Date.now() + 8 * 60 * 60 * 1000).toISOString().slice(0, 10)
+    const date = /^\d{4}-\d{2}-\d{2}$/.test(rawDate) ? rawDate : todayUtc8
+    const sinceMs = Date.parse(`${date}T00:00:00+08:00`)
+    if (!Number.isFinite(sinceMs)) {
+      return json({ ok: false, error: 'invalid date, expected YYYY-MM-DD' }, 400)
+    }
+    const dayEndMs = sinceMs + 86_400_000
+    const untilMs = Math.min(dayEndMs, Date.now())
+    const trendStartDay = new Date(sinceMs - 6 * 86_400_000 + 8 * 60 * 60 * 1000).toISOString().slice(0, 10)
+    const pool = env.ACCOUNT_POOL.get(env.ACCOUNT_POOL.idFromName(realm))
+    const res = await pool.getDailyCredits(sinceMs, Math.max(sinceMs, untilMs), trendStartDay)
+    return json({
+      ok: true,
+      realm,
+      date,
+      timezone: 'UTC+8',
+      since: sinceMs,
+      until: untilMs,
+      ...res,
+    })
+  }
+
   // ── 积分包（逐账号余额明细，实时查上游） ──
   if (path === '/admin/packages' && request.method === 'GET') {
     const realm = url.searchParams.get('realm') ?? 'cn'

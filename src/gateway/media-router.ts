@@ -930,6 +930,7 @@ function recordMediaAudit(input: {
         status: input.status,
         durationMs,
         ...(safeError === undefined ? {} : { error: safeError }),
+        ...(typeof input.credit === 'number' && Number.isFinite(input.credit) ? { credit: input.credit } : {}),
       },
       input.ctx,
     )
