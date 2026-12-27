@@ -4397,7 +4397,15 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
     return json({ ok: true, config, stats: getPrivacyRedactStats() })
   }
   if (path === '/admin/config/privacy-redact' && (request.method === 'PUT' || request.method === 'POST')) {
-    const body = (await request.json().catch(() => null)) as PrivacyRedactUpdateInput | null
+    let body: PrivacyRedactUpdateInput | null = null
+    try {
+      body = (await readJsonCapped(request, 256 * 1024)) as PrivacyRedactUpdateInput | null
+    } catch (err) {
+      if (err instanceof BodyTooLargeError) {
+        return json({ ok: false, error: err.message }, 413)
+      }
+      return json({ ok: false, error: '请求体必须是合法 JSON 对象' }, 400)
+    }
     if (body === null || typeof body !== 'object' || Array.isArray(body)) {
       return json({ ok: false, error: '请求体必须是合法 JSON 对象' }, 400)
     }
@@ -4414,11 +4422,23 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
     }
   }
   if (path === '/admin/config/privacy-redact/test' && request.method === 'POST') {
-    const body = (await request.json().catch(() => null)) as {
+    let body: {
       text?: unknown
       useModel?: unknown
       draftConfig?: PrivacyRedactUpdateInput
-    } | null
+    } | null = null
+    try {
+      body = (await readJsonCapped(request, 256 * 1024)) as {
+        text?: unknown
+        useModel?: unknown
+        draftConfig?: PrivacyRedactUpdateInput
+      } | null
+    } catch (err) {
+      if (err instanceof BodyTooLargeError) {
+        return json({ ok: false, error: err.message }, 413)
+      }
+      return json({ ok: false, error: '请提供待预览的 text 字符串' }, 400)
+    }
     if (body === null || typeof body.text !== 'string') {
       return json({ ok: false, error: '请提供待预览的 text 字符串' }, 400)
     }
@@ -4475,9 +4495,20 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
     }
   }
   if (path === '/admin/config/privacy-redact/test-model' && request.method === 'POST') {
-    const body = (await request.json().catch(() => ({}))) as {
+    let body: {
       sampleText?: unknown
       draftConfig?: PrivacyRedactUpdateInput
+    } = {}
+    try {
+      const parsed = await readJsonCapped(request, 256 * 1024)
+      if (parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        body = parsed as { sampleText?: unknown; draftConfig?: PrivacyRedactUpdateInput }
+      }
+    } catch (err) {
+      if (err instanceof BodyTooLargeError) {
+        return json({ ok: false, error: err.message }, 413)
+      }
+      // 允许空体触发默认样本测通
     }
     try {
       const cnPool = env.ACCOUNT_POOL.get(env.ACCOUNT_POOL.idFromName('cn'))
@@ -4513,7 +4544,18 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
     }
   }
   if (path === '/admin/config/privacy-redact/stats/clear' && request.method === 'POST') {
-    const body = (await request.json().catch(() => ({}))) as { clearVault?: unknown }
+    let body: { clearVault?: unknown } = {}
+    try {
+      const parsed = await readJsonCapped(request, 8 * 1024)
+      if (parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        body = parsed as { clearVault?: unknown }
+      }
+    } catch (err) {
+      if (err instanceof BodyTooLargeError) {
+        return json({ ok: false, error: err.message }, 413)
+      }
+      // 允许空体清空统计
+    }
     clearPrivacyRedactStats(body.clearVault === true)
     return json({ ok: true, stats: getPrivacyRedactStats() })
   }

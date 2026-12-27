@@ -843,9 +843,10 @@ let configRuntimeCache:
   | { poolNs: unknown; keyEpoch: string; at: number; value: RuntimePrivacyRedactConfig }
   | undefined
 
-/** 保存配置后立即失效热路径缓存。 */
+/** 保存配置后立即失效热路径配置缓存与推理模型增量检测缓存（确保修改白名单/规则后立即生效）。 */
 export function resetPrivacyRedactConfigCache(): void {
   configRuntimeCache = undefined
+  modelDetectCache.clear()
 }
 
 /**
@@ -1552,7 +1553,12 @@ async function detectModelSpansBatch(
     return { spansByIndex: empty, used: true, degraded: true, error: msg }
   }
 
-  const cachePrefix = `${md.kind}|${md.baseUrl}|${md.model}|${md.minScore}`
+  // 将白名单有序摘要纳入缓存键，确保 allowlist 变化时绝不命中旧模型缓存而漏检
+  const allowlistKey =
+    config.allowlist.length === 0
+      ? ''
+      : stableHash8([...config.allowlist].map((p) => p.trim().toLowerCase()).sort().join('\u0000'))
+  const cachePrefix = `${md.kind}|${md.baseUrl}|${md.model}|${md.minScore}|${allowlistKey}`
 
   const spansByIndex: PrivacySpanMatch[][] = texts.map(() => [])
   const pendingIndexes: number[] = []
@@ -2363,11 +2369,17 @@ export function wrapPrivacyRestoreSseStream(
     putbackDigestLru.set(`${session.providerId}:${placeholder}`, placeholder)
   }
 
+  // 闭包外追踪已锁住 upstream 的 reader：当客户端在流传输中途取消时，必须经由
+  // activeReader.cancel(reason) 释放并取消上游流，直接调 upstream.cancel() 会因流被锁定抛 TypeError。
+  let activeReader: ReadableStreamDefaultReader<Uint8Array> | undefined
+  let streamCancelled = false
+
   return new ReadableStream<Uint8Array>({
     async start(controller) {
       const encoder = new TextEncoder()
       const decoder = new TextDecoder()
       const reader = upstream.getReader()
+      activeReader = reader
       const restorers = new Map<string, StreamingPlaceholderRestorer>()
       const slotMeta = new Map<
         string,
@@ -2394,6 +2406,7 @@ export function wrapPrivacyRestoreSseStream(
       }
 
       const emit = (text: string): void => {
+        if (streamCancelled) return
         controller.enqueue(encoder.encode(text))
       }
 
@@ -2587,8 +2600,9 @@ export function wrapPrivacyRestoreSseStream(
         const rawWholeJsonParts: string[] = []
 
         for (;;) {
+          if (streamCancelled) break
           const { done, value } = await reader.read()
-          if (done) break
+          if (done || streamCancelled) break
           // `{ stream: true }` 严格保证多字节 UTF-8（中文/Emoji）在任意字节边界切分时不乱码
           const chunkText = decoder.decode(value, { stream: true })
           if (isRawWholeJson === undefined) {
@@ -2619,51 +2633,69 @@ export function wrapPrivacyRestoreSseStream(
           }
         }
 
-        const tailDecoded = decoder.decode()
-        if (isRawWholeJson === true) {
-          if (tailDecoded !== '') rawWholeJsonParts.push(tailDecoded)
-          const rawWholeJsonBuf = rawWholeJsonParts.join('')
-          try {
-            const parsed = JSON.parse(rawWholeJsonBuf)
-            const restored = restoreOpenAiJsonObject(parsed, lookup, onRestore)
-            emit(JSON.stringify(restored))
-          } catch {
-            emit(restorePlaceholdersInText(rawWholeJsonBuf, lookup, { onRestore }))
-          }
-        } else {
-          if (tailDecoded !== '') {
-            lineBuf = lineBuf === '' ? tailDecoded : lineBuf + tailDecoded
-          }
-          if (lineBuf !== '') {
-            let start = 0
-            let nl = lineBuf.indexOf('\n', start)
-            while (nl >= 0) {
-              const rawLine = lineBuf.slice(start, nl)
-              handleLine(rawLine.endsWith('\r') ? rawLine.slice(0, -1) : rawLine)
-              start = nl + 1
-              nl = lineBuf.indexOf('\n', start)
+        if (!streamCancelled) {
+          const tailDecoded = decoder.decode()
+          if (isRawWholeJson === true) {
+            if (tailDecoded !== '') rawWholeJsonParts.push(tailDecoded)
+            const rawWholeJsonBuf = rawWholeJsonParts.join('')
+            try {
+              const parsed = JSON.parse(rawWholeJsonBuf)
+              const restored = restoreOpenAiJsonObject(parsed, lookup, onRestore)
+              emit(JSON.stringify(restored))
+            } catch {
+              emit(restorePlaceholdersInText(rawWholeJsonBuf, lookup, { onRestore }))
             }
-            if (start < lineBuf.length) {
-              const rest = lineBuf.slice(start)
-              handleLine(rest.endsWith('\r') ? rest.slice(0, -1) : rest)
+          } else {
+            if (tailDecoded !== '') {
+              lineBuf = lineBuf === '' ? tailDecoded : lineBuf + tailDecoded
             }
+            if (lineBuf !== '') {
+              let start = 0
+              let nl = lineBuf.indexOf('\n', start)
+              while (nl >= 0) {
+                const rawLine = lineBuf.slice(start, nl)
+                handleLine(rawLine.endsWith('\r') ? rawLine.slice(0, -1) : rawLine)
+                start = nl + 1
+                nl = lineBuf.indexOf('\n', start)
+              }
+              if (start < lineBuf.length) {
+                const rest = lineBuf.slice(start)
+                handleLine(rest.endsWith('\r') ? rest.slice(0, -1) : rest)
+              }
+            }
+            flushSlots()
           }
-          flushSlots()
         }
       } catch (err) {
-        controller.error(err)
+        if (!streamCancelled) {
+          controller.error(err)
+        }
         return
       } finally {
+        activeReader = undefined
         try {
           reader.releaseLock()
         } catch {
           // 忽略
         }
       }
-      controller.close()
+      if (!streamCancelled) {
+        try {
+          controller.close()
+        } catch {
+          // 忽略已取消流的重复关闭
+        }
+      }
     },
-    cancel(reason) {
-      return upstream.cancel(reason)
+    async cancel(reason) {
+      streamCancelled = true
+      const reader = activeReader
+      activeReader = undefined
+      if (reader !== undefined) {
+        await reader.cancel(reason).catch(() => undefined)
+        return
+      }
+      await upstream.cancel(reason).catch(() => undefined)
     },
   })
 }

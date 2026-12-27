@@ -1576,3 +1576,127 @@ test('专项：与 #7 ReasoningEchoStripper 顺序兼容（流式与非流式均
     '非流式正文头部的重复思考回显应被剥离且占位符无损还原',
   )
 })
+
+test('专项：wrapPrivacyRestoreSseStream 中途取消不抛 locked 异常且正确向上游传递 cancel', async () => {
+  resetPrivacyRedactRuntimeForTest()
+  const secret = 'sk-proj-CancelMidStreamSecret1234567890'
+  const ph = makeDeterministicPlaceholder('API_KEY', secret, 'cancel-salt')
+  const session = {
+    providerId: 'buddy',
+    model: 'deepseek-v4.1-flash',
+    action: 'mask' as const,
+    keyEpoch: derivePlaceholderSalt('cancel-salt').keyEpoch,
+    placeholderToRaw: new Map([[ph, secret]]),
+    hits: [],
+    hitCount: 1,
+    modelUsed: false,
+    modelDegraded: false,
+  }
+
+  let upstreamCancelReason: unknown = Symbol('not-cancelled')
+  let upstreamCancelled = false
+  const enc = new TextEncoder()
+  const infiniteUpstream = new ReadableStream<Uint8Array>({
+    start(controller) {
+      controller.enqueue(
+        enc.encode(
+          `data: ${JSON.stringify({
+            id: 'cancel-1',
+            choices: [{ index: 0, delta: { content: `首帧:${ph}` }, finish_reason: null }],
+          })}\n\n`,
+        ),
+      )
+      // 保持流处于持续挂起态，模拟长响应中途被客户端取消
+    },
+    cancel(reason) {
+      upstreamCancelled = true
+      upstreamCancelReason = reason
+    },
+  })
+
+  const wrapped = wrapPrivacyRestoreSseStream(infiniteUpstream, session)
+  const reader = wrapped.getReader()
+  const first = await reader.read()
+  assert.equal(first.done, false)
+  assert.ok(new TextDecoder().decode(first.value).includes(secret), '首帧应已正常还原')
+
+  // 客户端中途点击停止：绝不能抛 TypeError: ReadableStream is locked，且必须取消上游流
+  await assert.doesNotReject(() => reader.cancel('client-abort'))
+  assert.equal(upstreamCancelled, true, '必须向上游流传递取消信号')
+  assert.equal(upstreamCancelReason, 'client-abort')
+})
+
+test('专项：语义推理模型缓存纳入 allowlist 且修改白名单或重置配置缓存后绝不漏检', async () => {
+  resetPrivacyRedactRuntimeForTest()
+  let calls = 0
+  const sidecarFetch: typeof fetch = async (_url, init) => {
+    calls += 1
+    const parsed = JSON.parse(String(init?.body)) as { texts: string[] }
+    const results = parsed.texts.map((t) => {
+      const idx = t.indexOf('周望舒')
+      return idx >= 0 ? [{ start: idx, end: idx + 3, label: 'PERSON', score: 0.97 }] : []
+    })
+    return Response.json({ results })
+  }
+
+  const baseDetector = {
+    enabled: true,
+    kind: 'sidecar' as const,
+    baseUrl: 'http://127.0.0.1:8788',
+    model: '',
+    minScore: 0.75,
+    timeoutMs: 3000,
+    onError: 'fail_closed' as const,
+    hasApiKey: false,
+  }
+
+  const body = {
+    model: 'm1',
+    messages: [{ role: 'user', content: '负责人周望舒将出席评审会。' }],
+  }
+
+  // 1. 初始白名单包含「周望舒」：命中白名单过滤，缓存记为空 spans
+  const withAllow = makeRuntimeConfig({
+    allowlist: ['周望舒'],
+    modelDetector: baseDetector,
+  })
+  const r1 = await redactOutboundChatRequest({
+    rawBody: body,
+    providerId: 'buddy',
+    model: 'm1',
+    config: withAllow,
+    fetchImpl: sidecarFetch,
+  })
+  assert.equal(calls, 1)
+  assert.equal(
+    String((r1.body as { messages: Array<{ content: string }> }).messages[0]!.content),
+    '负责人周望舒将出席评审会。',
+  )
+
+  // 2. 从白名单移除「周望舒」：即使未手动清缓存，因 allowlist 摘要纳入 cachePrefix 必须重查且成功脱敏
+  const withoutAllow = makeRuntimeConfig({
+    allowlist: [],
+    modelDetector: baseDetector,
+  })
+  const r2 = await redactOutboundChatRequest({
+    rawBody: body,
+    providerId: 'buddy',
+    model: 'm1',
+    config: withoutAllow,
+    fetchImpl: sidecarFetch,
+  })
+  assert.equal(calls, 2, '白名单变更必须失效对应推理缓存并重新检测')
+  const masked2 = String((r2.body as { messages: Array<{ content: string }> }).messages[0]!.content)
+  assert.ok(!masked2.includes('周望舒') && masked2.includes('{{PERSON_'), '移出白名单后必须立即脱敏')
+
+  // 3. 调用 resetPrivacyRedactConfigCache() 必须同步清空模型检测缓存
+  resetPrivacyRedactConfigCache()
+  await redactOutboundChatRequest({
+    rawBody: body,
+    providerId: 'buddy',
+    model: 'm1',
+    config: withoutAllow,
+    fetchImpl: sidecarFetch,
+  })
+  assert.equal(calls, 3, '保存配置触发 resetPrivacyRedactConfigCache 后模型检测缓存应同步失效')
+})
