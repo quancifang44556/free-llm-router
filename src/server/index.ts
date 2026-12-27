@@ -26,6 +26,7 @@ import {
   WARM_START_STALE_MS,
   type Env,
 } from '../env.js'
+import { isDataPlaneAuthPath } from '../gateway/authz.js'
 import { createNodeRuntime } from './env.js'
 import { installNodeDeviceTokenRuntime, type NodeDeviceTokenRuntime } from './device-token-node.js'
 import { installNodeSelfUpdateRuntime, type NodeSelfUpdateRuntime } from './self-update-node.js'
@@ -355,7 +356,13 @@ export function startServer(options: ServerOptions = {}) {
   // 2. 创建 HTTP 服务器
   const server = http.createServer(async (req, res) => {
     const rawPathname = (req.url || '/').split('?')[0] ?? '/'
-    const isDataPlane = rawPathname.startsWith('/v1/') || rawPathname === '/mcp' || rawPathname.startsWith('/mcp/')
+    const isDataPlane = isDataPlaneAuthPath(rawPathname)
+    // 完成替换后还要留出管理接口返回响应的时间，这段时间内不再接收新的长连接。
+    if (isDataPlane && selfUpdateRuntime?.isRestarting) {
+      res.writeHead(503, { 'content-type': 'application/json', 'retry-after': '1' })
+      res.end(JSON.stringify({ error: { message: '服务正在重启，请稍后重试' } }))
+      return
+    }
     let tracked = false
     const releaseTracked = () => {
       if (!tracked) return

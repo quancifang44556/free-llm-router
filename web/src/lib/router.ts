@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react'
 
 export type View = 'providers' | 'usage' | 'logs' | 'playground' | 'media' | 'tasks' | 'apikeys' | 'models' | 'config'
+export type ViewTarget = View | `${View}?${string}`
 export const VIEWS: View[] = ['providers', 'usage', 'logs', 'playground', 'media', 'tasks', 'apikeys', 'models', 'config']
 
 function parseHash(raw = location.hash): { view: View; params: URLSearchParams } {
@@ -16,7 +17,7 @@ function parseHash(raw = location.hash): { view: View; params: URLSearchParams }
 }
 
 /** 极简 hash 路由：支持 `#/usage` 与带参数的 `#/playground?model=aggregate/auto`。 */
-export function useView(): [View, (v: View) => void] {
+export function useView(): [View, (target: ViewTarget) => void] {
   const [view, setView] = useState<View>(() => parseHash().view)
   useEffect(() => {
     const on = () => setView(parseHash().view)

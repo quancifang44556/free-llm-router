@@ -6,7 +6,7 @@ import { Sidebar } from '@/components/layout/Sidebar'
 import { Topbar } from '@/components/layout/Topbar'
 import { Sheet } from '@/components/ui/dialog'
 import { auth } from '@/lib/api'
-import { useView, type View } from '@/lib/router'
+import { useView, type ViewTarget } from '@/lib/router'
 import { useTheme } from '@/lib/theme'
 import { ApiKeysPage } from '@/pages/ApiKeysPage'
 import { LoginPage } from '@/pages/LoginPage'
@@ -75,8 +75,8 @@ function Shell({ onLogout }: { onLogout: () => void }) {
     return () => window.removeEventListener('keydown', onKeyDown)
   }, [])
 
-  const go = (v: View) => {
-    setView(v)
+  const go = (target: ViewTarget) => {
+    setView(target)
     setNavOpen(false)
     window.scrollTo({ top: 0 })
   }

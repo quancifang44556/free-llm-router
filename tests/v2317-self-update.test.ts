@@ -14,20 +14,24 @@ import { createHash } from 'node:crypto'
 import { spawnSync } from 'node:child_process'
 import fs from 'node:fs'
 import http from 'node:http'
+import net from 'node:net'
 import os from 'node:os'
 import path from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { test } from 'node:test'
-import { deflateRawSync } from 'node:zlib'
 
 import type { Env } from '../src/env.ts'
+import { isDataPlaneAuthPath } from '../src/gateway/authz.ts'
 import { APP_VERSION } from '../src/version.ts'
 import {
   applySelfUpdate,
+  checkSelfUpdate,
   compareSemver,
   extractSha256FromReleaseBody,
+  formatGithubApiError,
   getSelfUpdateStatus,
   isWithinMaintenanceWindow,
+  parseGithubExpandedAssetsHtml,
   parseSha256Digest,
   resetSelfUpdateStateForTests,
   rollbackSelfUpdate,
@@ -37,6 +41,7 @@ import {
 import {
   detectSingleFileBindMount,
   installNodeSelfUpdateRuntime,
+  parseServerBackupVersion,
 } from '../src/server/self-update-node.ts'
 
 function sha256Hex(buf: Buffer | string): string {
@@ -73,66 +78,6 @@ async function startMockServer(
     url: `http://127.0.0.1:${addr.port}`,
     close: () => new Promise<void>((resolve) => srv.close(() => resolve())),
   }
-}
-
-const crcTable = (() => {
-  const t = new Uint32Array(256)
-  for (let n = 0; n < 256; n += 1) {
-    let c = n
-    for (let k = 0; k < 8; k += 1) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1
-    t[n] = c >>> 0
-  }
-  return t
-})()
-
-function crc32(buf: Buffer): number {
-  let c = 0xffffffff
-  for (let i = 0; i < buf.length; i += 1) c = crcTable[(c ^ buf[i]!) & 0xff]! ^ (c >>> 8)
-  return (c ^ 0xffffffff) >>> 0
-}
-
-function buildMiniZip(files: Array<{ name: string; data: Buffer }>): Buffer {
-  const locals: Buffer[] = []
-  const centrals: Buffer[] = []
-  let offset = 0
-  for (const f of files) {
-    const nameBuf = Buffer.from(f.name, 'utf8')
-    const body = deflateRawSync(f.data)
-    const crc = crc32(f.data)
-    const local = Buffer.alloc(30)
-    local.writeUInt32LE(0x04034b50, 0)
-    local.writeUInt16LE(20, 4)
-    local.writeUInt16LE(0x0800, 6)
-    local.writeUInt16LE(8, 8)
-    local.writeUInt32LE(crc, 14)
-    local.writeUInt32LE(body.length, 18)
-    local.writeUInt32LE(f.data.length, 22)
-    local.writeUInt16LE(nameBuf.length, 26)
-    locals.push(local, nameBuf, body)
-
-    const central = Buffer.alloc(46)
-    central.writeUInt32LE(0x02014b50, 0)
-    central.writeUInt16LE((3 << 8) | 20, 4)
-    central.writeUInt16LE(20, 6)
-    central.writeUInt16LE(0x0800, 8)
-    central.writeUInt16LE(8, 10)
-    central.writeUInt32LE(crc, 16)
-    central.writeUInt32LE(body.length, 20)
-    central.writeUInt32LE(f.data.length, 24)
-    central.writeUInt16LE(nameBuf.length, 28)
-    central.writeUInt32LE(0o100644 << 16, 38)
-    central.writeUInt32LE(offset, 42)
-    centrals.push(central, nameBuf)
-    offset += local.length + nameBuf.length + body.length
-  }
-  const cdSize = centrals.reduce((s, b) => s + b.length, 0)
-  const eocd = Buffer.alloc(22)
-  eocd.writeUInt32LE(0x06054b50, 0)
-  eocd.writeUInt16LE(files.length, 8)
-  eocd.writeUInt16LE(files.length, 10)
-  eocd.writeUInt32LE(cdSize, 12)
-  eocd.writeUInt32LE(offset, 16)
-  return Buffer.concat([...locals, ...centrals, eocd])
 }
 
 test('self-update 纯函数：semver、维护窗口、摘要解析、配置清洗与单文件挂载判定', () => {
@@ -281,7 +226,7 @@ test('Node 自更新端到端：校验拦截、在途保护、原子替换、DB 
 
     // 2. SHA-256 不一致拦截
     servedDigest = `sha256:${'0'.repeat(64)}`
-    let checkRes = await fetchCheck()
+    const checkRes = await checkSelfUpdate()
     assert.equal(checkRes.ok, true)
     assert.equal(checkRes.state.updateAvailable, true)
     const shaFail = await applySelfUpdate({ force: true })
@@ -292,7 +237,7 @@ test('Node 自更新端到端：校验拦截、在途保护、原子替换、DB 
     // 3. 语法坏包拦截
     servedPayload = badSyntax
     servedDigest = `sha256:${sha256Hex(badSyntax)}`
-    await fetchCheck()
+    await checkSelfUpdate()
     const synFail = await applySelfUpdate({ force: true })
     assert.equal(synFail.ok, false)
     assert.match(synFail.error ?? '', /语法检查/)
@@ -301,7 +246,7 @@ test('Node 自更新端到端：校验拦截、在途保护、原子替换、DB 
     // 4. 在途请求 409 拦截
     servedPayload = goodCode
     servedDigest = `sha256:${sha256Hex(goodCode)}`
-    await fetchCheck()
+    await checkSelfUpdate()
     activeReqs = 2
     const busyRes = await applySelfUpdate({ force: false })
     assert.equal(busyRes.ok, false)
@@ -330,6 +275,7 @@ test('Node 自更新端到端：校验拦截、在途保护、原子替换、DB 
     // 7. 正常回滚成功
     const rbOk = await rollbackSelfUpdate({ backup: stateJson.backupFile })
     assert.equal(rbOk.ok, true)
+    assert.equal(rbOk.state.skippedVersion, '', '同版本还原不应将当前版本加入跳过列表')
     assert.equal(fs.readFileSync(entryFile, 'utf8'), oldCode)
   } finally {
     rt.dispose()
@@ -340,10 +286,6 @@ test('Node 自更新端到端：校验拦截、在途保护、原子替换、DB 
     fs.rmSync(dir, { recursive: true, force: true })
   }
 
-  async function fetchCheck() {
-    const { checkSelfUpdate } = await import('../src/gateway/self-update.ts')
-    return checkSelfUpdate()
-  }
 })
 
 test('bootstrap-server.mjs 看门狗：连续 2 次启动崩溃后第 3 次自动回滚并跳过坏版本', () => {
@@ -432,8 +374,453 @@ test('start-local.mjs 暂存更新：加载前应用 .staging-update 且绝不�
     assert.equal(state.status, 'pending_verify')
     assert.equal(state.toVersion, '2.0.0')
   } finally {
-    // 保留 unused helper 引用消除 tsc 警告
-    void buildMiniZip
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('parseServerBackupVersion 与数据面路径：不误把纯时间戳解析为版本号，且覆盖 /messages 别名', () => {
+  assert.equal(parseServerBackupVersion('server.mjs.bak-2.3.16-1798384235494'), '2.3.16')
+  assert.equal(parseServerBackupVersion('server.mjs.bak-2.3.16-beta.1-1798384235494'), '2.3.16-beta.1')
+  assert.equal(parseServerBackupVersion('server.mjs.bak-v2.3.15'), '2.3.15')
+  assert.equal(parseServerBackupVersion('server.mjs.bak-v2315'), '2.3.15')
+  // 纯毫秒时间戳与日期时间戳不得误拆成 v17983842354.9.4
+  assert.equal(parseServerBackupVersion('server.mjs.bak-1798384235494'), '')
+  assert.equal(parseServerBackupVersion('server.mjs.bak-20261227-231000'), '')
+  assert.equal(parseServerBackupVersion('server.mjs.bak-old-1798384235494'), '')
+
+  assert.equal(isDataPlaneAuthPath('/messages'), true)
+  assert.equal(isDataPlaneAuthPath('/messages/count_tokens'), true)
+  assert.equal(isDataPlaneAuthPath('/v1/chat/completions'), true)
+  assert.equal(isDataPlaneAuthPath('/mcp'), true)
+  assert.equal(isDataPlaneAuthPath('/admin/update/status'), false)
+})
+
+test('GitHub API 403 限流回退网页 Releases + ETag 304 零配额复用 + 限流提示格式化', async () => {
+  const sampleSha = 'c50fa4c880fe1194e79b092ed02cb1888da1fc2c1c6cf94efa5b2ae3ea7532ee'
+  const zipSha = 'f2e75112f83ed4a129bb31bcdf6adbac8def0b159f4e6392d06ff107bb8852cf'
+  const expandedHtml = `
+    <ul>
+      <li>
+        <a href="/NandaNg314/free-llm-router/releases/download/v9.9.9/free-llm-router-local-v9.9.9.zip">zip</a>
+        <span>sha256:${zipSha}</span>
+        <span>1.02 MB</span>
+        <relative-time datetime="2026-12-27T14:57:13Z"></relative-time>
+      </li>
+      <li>
+        <a href="/NandaNg314/free-llm-router/releases/download/v9.9.9/server.mjs">server.mjs</a>
+        <span>sha256:${sampleSha}</span>
+        <span>3.57 MB</span>
+      </li>
+      <li>
+        <a href="/evil/repo/releases/download/v9.9.9/server.mjs">spoof</a>
+        <span>sha256:${'f'.repeat(64)}</span>
+      </li>
+      <li>
+        <a href="/NandaNg314/free-llm-router/archive/refs/tags/v9.9.9.zip">Source code</a>
+      </li>
+    </ul>
+  `
+  const parsedHtml = parseGithubExpandedAssetsHtml(expandedHtml, {
+    repo: 'NandaNg314/free-llm-router',
+    tagName: 'v9.9.9',
+  })
+  assert.equal(parsedHtml.assets.length, 2)
+  assert.equal(parsedHtml.assets[1]?.name, 'server.mjs')
+  assert.equal(parsedHtml.assets[1]?.digest, `sha256:${sampleSha}`)
+  assert.equal(
+    parsedHtml.assets[1]?.browser_download_url,
+    'https://github.com/NandaNg314/free-llm-router/releases/download/v9.9.9/server.mjs',
+  )
+  assert.equal(parsedHtml.publishedAt, '2026-12-27T14:57:13Z')
+
+  // 限流时间换算（2026-12-27T15:45:00Z = UTC+8 23:45）
+  const resetTs = Math.floor(Date.parse('2026-12-27T15:45:00Z') / 1000)
+  const rlMsg = formatGithubApiError(
+    403,
+    new Headers({ 'x-ratelimit-remaining': '0', 'x-ratelimit-reset': String(resetTs) }),
+  )
+  assert.match(rlMsg, /匿名限流.*23:45/)
+
+  // 端到端：API 先 200+ETag → 再 304 复用 → 再 403 限流自动回退网页 Releases
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'flr-fb-'))
+  const distDir = path.join(dir, 'dist')
+  const dataDir = path.join(dir, 'data')
+  fs.mkdirSync(distDir, { recursive: true })
+  fs.mkdirSync(dataDir, { recursive: true })
+  const entryFile = path.join(distDir, 'server.mjs')
+  fs.writeFileSync(entryFile, 'export const ok = 1;\n', 'utf8')
+  const db = makeTempDb(dataDir)
+
+  let apiMode: '200' | '304' | '403' = '200'
+  let seenIfNoneMatch = ''
+  const mock = await startMockServer((req, res) => {
+    if (req.url === '/repos/NandaNg314/free-llm-router/releases/latest') {
+      seenIfNoneMatch = String(req.headers['if-none-match'] ?? '')
+      if (apiMode === '304') {
+        res.statusCode = 304
+        res.end()
+        return
+      }
+      if (apiMode === '403') {
+        res.statusCode = 403
+        res.setHeader('x-ratelimit-remaining', '0')
+        res.setHeader('x-ratelimit-reset', String(resetTs))
+        res.end('rate limit exceeded')
+        return
+      }
+      res.setHeader('content-type', 'application/json')
+      res.setHeader('etag', '"etag-v998"')
+      res.end(
+        JSON.stringify({
+          tag_name: 'v9.9.8',
+          name: 'v9.9.8',
+          published_at: '2026-12-27T12:00:00Z',
+          html_url: 'https://github.com/NandaNg314/free-llm-router/releases/tag/v9.9.8',
+          body: '',
+          assets: [
+            {
+              name: 'server.mjs',
+              size: 100,
+              browser_download_url: 'https://github.com/NandaNg314/free-llm-router/releases/download/v9.9.8/server.mjs',
+              digest: `sha256:${sampleSha}`,
+            },
+          ],
+        }),
+      )
+      return
+    }
+    if (req.url === '/NandaNg314/free-llm-router/releases/latest') {
+      res.setHeader('content-type', 'application/json')
+      res.end(JSON.stringify({ tag_name: 'v9.9.9' }))
+      return
+    }
+    if (req.url === '/NandaNg314/free-llm-router/releases/expanded_assets/v9.9.9') {
+      res.setHeader('content-type', 'text/html; charset=utf-8')
+      res.end(expandedHtml)
+      return
+    }
+    res.statusCode = 404
+    res.end('not found')
+  })
+
+  const rt = installNodeSelfUpdateRuntime({
+    env: { SELF_UPDATE_ENABLED: '1' } as Env,
+    db,
+    localMode: false,
+    getActiveRequests: () => 0,
+    onRequestRestart: () => {},
+    entryFile,
+    appDir: dir,
+    dataDir,
+    apiBaseUrl: mock.url,
+    webBaseUrl: mock.url,
+    enableScheduler: false,
+    inDockerOverride: false,
+    mountInfoText: '',
+  })
+
+  try {
+    const r1 = await checkSelfUpdate()
+    assert.equal(r1.ok, true)
+    assert.equal(r1.state.latest?.version, '9.9.8')
+
+    apiMode = '304'
+    const r2 = await checkSelfUpdate()
+    assert.equal(r2.ok, true)
+    assert.equal(seenIfNoneMatch, '"etag-v998"')
+    assert.equal(r2.state.latest?.version, '9.9.8')
+
+    apiMode = '403'
+    const r3 = await checkSelfUpdate()
+    assert.equal(r3.ok, true)
+    assert.equal(r3.state.lastCheckError, '')
+    assert.equal(r3.state.latest?.version, '9.9.9')
+    assert.equal(r3.state.latest?.sha256, sampleSha)
+    assert.equal(r3.state.updateAvailable, true)
+  } finally {
+    rt.dispose()
+    db.close()
+    await mock.close()
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('下载期二次复查在途保护、手动回滚写 skippedVersion、与自动调度 requireIdle=false', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'flr-hardening-'))
+  const distDir = path.join(dir, 'dist')
+  const dataDir = path.join(dir, 'data')
+  fs.mkdirSync(distDir, { recursive: true })
+  fs.mkdirSync(dataDir, { recursive: true })
+  const entryFile = path.join(distDir, 'server.mjs')
+  const oldCode = `export const VERSION = "${APP_VERSION}";\n`
+  fs.writeFileSync(entryFile, oldCode, 'utf8')
+  const olderBackupName = 'server.mjs.bak-1.0.0-1700000000000'
+  fs.writeFileSync(path.join(distDir, olderBackupName), 'export const VERSION = "1.0.0";\n', 'utf8')
+  const db = makeTempDb(dataDir)
+
+  const newCode = Buffer.from('export const VERSION = "9.9.9";\n', 'utf8')
+  const newDigest = `sha256:${sha256Hex(newCode)}`
+  let activeReqs = 0
+  let flipBusyDuringDownload = false
+
+  const mock = await startMockServer((req, res) => {
+    if (req.url === '/repos/NandaNg314/free-llm-router/releases/latest') {
+      res.setHeader('content-type', 'application/json')
+      res.end(
+        JSON.stringify({
+          tag_name: 'v9.9.9',
+          name: 'v9.9.9',
+          published_at: '2026-12-27T12:00:00Z',
+          html_url: 'https://github.com/NandaNg314/free-llm-router/releases/tag/v9.9.9',
+          body: '',
+          assets: [
+            {
+              name: 'server.mjs',
+              size: newCode.length,
+              browser_download_url: `${mock.url}/download/server.mjs`,
+              digest: newDigest,
+            },
+          ],
+        }),
+      )
+      return
+    }
+    if (req.url === '/download/server.mjs') {
+      if (flipBusyDuringDownload) activeReqs = 1
+      res.setHeader('content-length', String(newCode.length))
+      res.end(newCode)
+      return
+    }
+    res.statusCode = 404
+    res.end('not found')
+  })
+
+  const restartCodes: number[] = []
+  const rt1 = installNodeSelfUpdateRuntime({
+    env: { SELF_UPDATE_ENABLED: '1' } as Env,
+    db,
+    localMode: false,
+    getActiveRequests: () => activeReqs,
+    onRequestRestart: (code) => restartCodes.push(code),
+    entryFile,
+    appDir: dir,
+    dataDir,
+    apiBaseUrl: mock.url,
+    enableScheduler: false,
+    inDockerOverride: false,
+    mountInfoText: '',
+  })
+
+  try {
+    // 1. 下载前空闲、下载中进来新请求 → 二次复查拦截并保持原产物未改
+    await checkSelfUpdate()
+    flipBusyDuringDownload = true
+    const midBusy = await applySelfUpdate({ force: false })
+    assert.equal(midBusy.ok, false)
+    assert.equal(midBusy.status, 409)
+    assert.equal(midBusy.code, 'busy_active_requests')
+    assert.equal(fs.readFileSync(entryFile, 'utf8'), oldCode)
+    assert.equal(rt1.isRestarting, false)
+
+    // 2. 手动回滚到更旧版本备份 → 将当前 APP_VERSION 写入 skippedVersion
+    const rb = await rollbackSelfUpdate({ backup: olderBackupName })
+    assert.equal(rb.ok, true)
+    assert.equal(rb.state.skippedVersion, APP_VERSION)
+    assert.equal(rt1.isRestarting, true)
+    const persisted = JSON.parse(fs.readFileSync(path.join(dataDir, 'update-state.json'), 'utf8'))
+    assert.equal(persisted.skippedVersion, APP_VERSION)
+  } finally {
+    rt1.dispose()
+  }
+
+  // 3. 自动调度在 requireIdle=false 且有在途请求时仍应自动应用更新
+  fs.writeFileSync(entryFile, oldCode, 'utf8')
+  fs.rmSync(path.join(dataDir, 'update-state.json'), { force: true })
+  flipBusyDuringDownload = false
+  activeReqs = 3
+  db.prepare(
+    `INSERT INTO system_kv (prefix, key, value) VALUES (?, ?, ?)
+     ON CONFLICT(prefix, key) DO UPDATE SET value = excluded.value`,
+  ).run(
+    'server',
+    'self_update_config',
+    JSON.stringify({
+      mode: 'auto',
+      checkIntervalHours: 6,
+      windowStartHour: -1,
+      windowEndHour: 5,
+      requireIdle: false,
+    }),
+  )
+
+  const autoRestarts: number[] = []
+  const rt2 = installNodeSelfUpdateRuntime({
+    env: { SELF_UPDATE_ENABLED: '1' } as Env,
+    db,
+    localMode: false,
+    getActiveRequests: () => activeReqs,
+    onRequestRestart: (code) => autoRestarts.push(code),
+    entryFile,
+    appDir: dir,
+    dataDir,
+    apiBaseUrl: mock.url,
+    enableScheduler: true,
+    schedulerFirstDelayMs: 20,
+    inDockerOverride: false,
+    mountInfoText: '',
+  })
+
+  try {
+    const deadline = Date.now() + 3000
+    while (autoRestarts.length === 0 && Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 40))
+    }
+    assert.deepEqual(autoRestarts, [0])
+    assert.equal(fs.readFileSync(entryFile, 'utf8'), newCode.toString('utf8'))
+  } finally {
+    rt2.dispose()
+    db.close()
+    await mock.close()
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('start-local.mjs 暂存更新失败返回 applied=false 且多文件替换中途失败可原子回滚', async () => {
+  const mod = await import('../start-local.mjs')
+
+  // 1. 损坏语法暂存包：不得返回 applied=true，且旧版完好、暂存目录被清理
+  const dirBad = fs.mkdtempSync(path.join(os.tmpdir(), 'flr-staged-bad-'))
+  try {
+    const distDir = path.join(dirBad, 'dist')
+    const pkgDir = path.join(dirBad, 'data', '.staging-update', 'pkg')
+    fs.mkdirSync(distDir, { recursive: true })
+    fs.mkdirSync(path.join(pkgDir, 'dist'), { recursive: true })
+    fs.writeFileSync(path.join(distDir, 'server.mjs'), 'export const v = "old";\n', 'utf8')
+    fs.writeFileSync(path.join(pkgDir, 'dist', 'server.mjs'), 'export const BROKEN = (\n', 'utf8')
+    fs.writeFileSync(
+      path.join(dirBad, 'data', '.staging-update', 'manifest.json'),
+      JSON.stringify({ fromVersion: '1.0.0', toVersion: '2.0.0', packageDir: 'pkg' }),
+      'utf8',
+    )
+
+    const res = mod.applyStagedUpdateIfAny(dirBad)
+    assert.deepEqual(res, { applied: false, rolledBack: false })
+    assert.equal(fs.readFileSync(path.join(distDir, 'server.mjs'), 'utf8'), 'export const v = "old";\n')
+    assert.equal(fs.existsSync(path.join(dirBad, 'data', '.staging-update')), false)
+  } finally {
+    fs.rmSync(dirBad, { recursive: true, force: true })
+  }
+
+  // 2. 多文件替换中途失败（VERSION 目标为非空目录触发 rename 异常）→ 已替换的 dist/server.mjs 完整回滚
+  const dirPartial = fs.mkdtempSync(path.join(os.tmpdir(), 'flr-staged-partial-'))
+  try {
+    const distDir = path.join(dirPartial, 'dist')
+    const pkgDir = path.join(dirPartial, 'data', '.staging-update', 'pkg')
+    fs.mkdirSync(distDir, { recursive: true })
+    fs.mkdirSync(path.join(pkgDir, 'dist'), { recursive: true })
+    fs.writeFileSync(path.join(distDir, 'server.mjs'), 'export const v = "old";\n', 'utf8')
+    // 制造冲突：VERSION 位置放一个目录，替换到 VERSION 时必然失败
+    fs.mkdirSync(path.join(dirPartial, 'VERSION'), { recursive: true })
+    fs.writeFileSync(path.join(dirPartial, 'VERSION', 'blocker'), 'x', 'utf8')
+
+    fs.writeFileSync(path.join(pkgDir, 'dist', 'server.mjs'), 'export const v = "new";\n', 'utf8')
+    fs.writeFileSync(path.join(pkgDir, 'VERSION'), '2.0.0\n', 'utf8')
+    fs.writeFileSync(
+      path.join(dirPartial, 'data', '.staging-update', 'manifest.json'),
+      JSON.stringify({ fromVersion: '1.0.0', toVersion: '2.0.0', packageDir: 'pkg' }),
+      'utf8',
+    )
+
+    const res = mod.applyStagedUpdateIfAny(dirPartial)
+    assert.deepEqual(res, { applied: false, rolledBack: false })
+    assert.equal(fs.readFileSync(path.join(distDir, 'server.mjs'), 'utf8'), 'export const v = "old";\n')
+    assert.equal(fs.existsSync(path.join(dirPartial, 'data', 'update-state.json')), false)
+  } finally {
+    fs.rmSync(dirPartial, { recursive: true, force: true })
+  }
+})
+
+test('bootstrap-server.mjs 兼容 systemd 以 WorkingDirectory 相对路径启动', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'flr-systemd-wd-'))
+  try {
+    fs.mkdirSync(path.join(dir, 'dist'), { recursive: true })
+    fs.mkdirSync(path.join(dir, 'data'), { recursive: true })
+    fs.mkdirSync(path.join(dir, 'scripts'), { recursive: true })
+    fs.copyFileSync(path.resolve('scripts/bootstrap-server.mjs'), path.join(dir, 'scripts', 'bootstrap-server.mjs'))
+    fs.writeFileSync(path.join(dir, 'dist', 'server.mjs'), 'console.log("SYSTEMD_WD_OK");\n', 'utf8')
+
+    const cleanEnv = { ...process.env }
+    delete cleanEnv.FLR_ENTRY_FILE
+    delete cleanEnv.FLR_DATA_DIR
+    cleanEnv.DATABASE_PATH = path.join(dir, 'data', 'router.db')
+
+    const r = spawnSync(process.execPath, ['scripts/bootstrap-server.mjs'], {
+      cwd: dir,
+      env: cleanEnv,
+      encoding: 'utf8',
+      windowsHide: true,
+    })
+    assert.equal(r.status, 0)
+    assert.match(r.stdout, /SYSTEMD_WD_OK/)
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('start-local.mjs 启动看门狗：startServer() 抛错时递增 bootFailures 并退出 75 触发回滚', async () => {
+  const probe = net.createServer()
+  await new Promise<void>((resolve) => probe.listen(0, '127.0.0.1', resolve))
+  const freePort = (probe.address() as { port: number }).port
+  await new Promise<void>((resolve) => probe.close(() => resolve()))
+
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'flr-local-wd-'))
+  try {
+    fs.mkdirSync(path.join(dir, 'dist'), { recursive: true })
+    fs.mkdirSync(path.join(dir, 'data'), { recursive: true })
+    fs.copyFileSync(path.resolve('start-local.mjs'), path.join(dir, 'start-local.mjs'))
+    fs.writeFileSync(path.join(dir, '.env'), 'API_KEY=test-key\nCREDENTIAL_KEY=test-cred-key-123456\n', 'utf8')
+    const backupName = 'server.mjs.bak-2.3.16-1000'
+    fs.writeFileSync(
+      path.join(dir, 'dist', backupName),
+      'export function startServer() { console.log("LOCAL_RECOVERED"); return { server: { once() {} } } }\n',
+      'utf8',
+    )
+    // 语法合法、import 成功，但 startServer() 运行期抛错
+    fs.writeFileSync(
+      path.join(dir, 'dist', 'server.mjs'),
+      'export function startServer() { throw new Error("boom-on-start") }\n',
+      'utf8',
+    )
+    fs.writeFileSync(
+      path.join(dir, 'data', 'update-state.json'),
+      JSON.stringify({
+        status: 'pending_verify',
+        fromVersion: '2.3.16',
+        toVersion: '2.3.17',
+        backupFile: backupName,
+        bootFailures: 0,
+      }),
+      'utf8',
+    )
+
+    const env = { ...process.env, FLR_SUPERVISED: '1' }
+    const args = [path.join(dir, 'start-local.mjs'), '--no-open', '--port', String(freePort)]
+
+    const r1 = spawnSync(process.execPath, args, { cwd: dir, env, encoding: 'utf8', windowsHide: true })
+    assert.equal(r1.status, 75, r1.stderr)
+    assert.equal(JSON.parse(fs.readFileSync(path.join(dir, 'data', 'update-state.json'), 'utf8')).bootFailures, 1)
+
+    const r2 = spawnSync(process.execPath, args, { cwd: dir, env, encoding: 'utf8', windowsHide: true })
+    assert.equal(r2.status, 75, r2.stderr)
+    assert.equal(JSON.parse(fs.readFileSync(path.join(dir, 'data', 'update-state.json'), 'utf8')).bootFailures, 2)
+
+    const r3 = spawnSync(process.execPath, args, { cwd: dir, env, encoding: 'utf8', windowsHide: true })
+    assert.equal(r3.status, 0, r3.stderr)
+    assert.match(r3.stdout, /LOCAL_RECOVERED/)
+    const finalState = JSON.parse(fs.readFileSync(path.join(dir, 'data', 'update-state.json'), 'utf8'))
+    assert.equal(finalState.status, 'rolled_back')
+    assert.equal(finalState.skippedVersion, '2.3.17')
+  } finally {
     fs.rmSync(dir, { recursive: true, force: true })
   }
 })

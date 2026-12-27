@@ -28,6 +28,7 @@ import { toast } from 'sonner'
 import { PageHeader } from '@/components/layout/PageHeader'
 import { AggregateOrderCard } from '@/components/AggregateOrderCard'
 import { SystemUpdateCard } from '@/components/SystemUpdateCard'
+import { useHashParam } from '@/lib/router'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Card, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
@@ -96,33 +97,16 @@ interface SearchableCardItem {
 }
 
 export function ConfigPage() {
-  const [activeGroup, setActiveGroup] = useState<GroupId>(() => {
-    const hash = typeof window !== 'undefined' ? window.location.hash : ''
-    const qIdx = hash.indexOf('?')
-    if (qIdx >= 0) {
-      const g = new URLSearchParams(hash.slice(qIdx + 1)).get('group')
-      if (g && ['connect', 'routing', 'automation', 'security', 'status'].includes(g)) {
-        return g as GroupId
-      }
-    }
-    return 'connect'
-  })
+  const group = useHashParam('group')
+  const activeGroup = GROUPS.find((item) => item.id === group)?.id ?? 'connect'
+  const setActiveGroup = (id: GroupId) => {
+    window.location.hash = '/config?group=' + id
+  }
   const [search, setSearch] = useState('')
 
   useEffect(() => {
-    const onHash = () => {
-      const hash = window.location.hash
-      const qIdx = hash.indexOf('?')
-      if (qIdx >= 0) {
-        const g = new URLSearchParams(hash.slice(qIdx + 1)).get('group')
-        if (g && ['connect', 'routing', 'automation', 'security', 'status'].includes(g)) {
-          setActiveGroup(g as GroupId)
-        }
-      }
-    }
-    window.addEventListener('hashchange', onHash)
-    return () => window.removeEventListener('hashchange', onHash)
-  }, [])
+    setSearch('')
+  }, [group])
 
   const items: SearchableCardItem[] = useMemo(
     () => [

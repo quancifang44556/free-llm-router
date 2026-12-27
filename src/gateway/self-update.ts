@@ -284,6 +284,195 @@ export function parseGithubReleasePayload(
   }
 }
 
+/** 格式化 GitHub API 失败信息（识别 403/429 匿名限流并换算预计重置时间）。 */
+export function formatGithubApiError(status: number, headers?: Headers): string {
+  const remaining = headers?.get('x-ratelimit-remaining')?.trim()
+  const resetRaw = headers?.get('x-ratelimit-reset')?.trim()
+  if ((status === 403 && remaining === '0') || status === 429) {
+    const resetSec = resetRaw ? Number(resetRaw) : NaN
+    if (Number.isFinite(resetSec) && resetSec > 0) {
+      const cst = new Date(resetSec * 1000 + CST_OFFSET_MS)
+      const hh = String(cst.getUTCHours()).padStart(2, '0')
+      const mm = String(cst.getUTCMinutes()).padStart(2, '0')
+      return `GitHub API 触发匿名限流（HTTP ${status}，预计 ${hh}:${mm} 重置）`
+    }
+    return `GitHub API 触发匿名限流（HTTP ${status}）`
+  }
+  return `GitHub API 返回 HTTP ${status}`
+}
+
+/** 解析 GitHub `expanded_assets` 中的可读文件大小（如 `3.57 MB`、`1.02 MiB`）。 */
+function parseHumanFileSize(raw: string): number {
+  const m = /^(\d+(?:\.\d+)?)\s*(Bytes|B|KB|KiB|MB|MiB|GB|GiB)$/i.exec(raw.trim())
+  if (!m) return 0
+  const val = Number(m[1])
+  if (!Number.isFinite(val) || val < 0) return 0
+  const unit = m[2]!.toLowerCase()
+  const factor =
+    unit === 'b' || unit === 'bytes'
+      ? 1
+      : unit === 'kb'
+        ? 1000
+        : unit === 'kib'
+          ? 1024
+          : unit === 'mb'
+            ? 1000 * 1000
+            : unit === 'mib'
+              ? 1024 * 1024
+              : unit === 'gb'
+                ? 1000 * 1000 * 1000
+                : 1024 * 1024 * 1024
+  return Math.round(val * factor)
+}
+
+/**
+ * 解析 `https://github.com/{repo}/releases/expanded_assets/{tag}` 片段 HTML，
+ * 仅接受严格属于 `/{repo}/releases/download/{tag}/<name>` 的官方资产链接，同时提取官方 `sha256` 摘要。
+ */
+export function parseGithubExpandedAssetsHtml(
+  html: string,
+  opts: { repo: string; tagName: string },
+): {
+  assets: Array<{ name: string; browser_download_url: string; size: number; digest: string }>
+  publishedAt: string
+} {
+  const assets: Array<{ name: string; browser_download_url: string; size: number; digest: string }> = []
+  let publishedAt = ''
+  if (typeof html !== 'string' || !html) return { assets, publishedAt }
+
+  const repoLower = opts.repo.toLowerCase()
+  const expectedPrefixLower = `/${repoLower}/releases/download/${opts.tagName.toLowerCase()}/`
+  const liRegex = /<li\b[^>]*>[\s\S]*?<\/li>/gi
+  let liMatch: RegExpExecArray | null
+  while ((liMatch = liRegex.exec(html)) !== null) {
+    const block = liMatch[0]
+    let assetName = ''
+    const hrefRegex = /<a\b[^>]*\bhref="([^"]+)"/gi
+    let hrefMatch: RegExpExecArray | null
+    while ((hrefMatch = hrefRegex.exec(block)) !== null) {
+      const rawHref = (hrefMatch[1] ?? '').split(/[?#]/, 1)[0] ?? ''
+      if (!rawHref.toLowerCase().startsWith(expectedPrefixLower)) continue
+      const encodedName = rawHref.slice(expectedPrefixLower.length)
+      if (!encodedName || encodedName.includes('/')) continue
+      try {
+        const decoded = decodeURIComponent(encodedName)
+        if (decoded && !decoded.includes('/') && !decoded.includes('\\') && !decoded.includes('..')) {
+          assetName = decoded
+          break
+        }
+      } catch {
+        continue
+      }
+    }
+    if (!assetName) continue
+
+    const shaMatch = /\bsha256:([0-9a-fA-F]{64})\b/.exec(block)
+    const digest = shaMatch?.[1] ? `sha256:${shaMatch[1].toLowerCase()}` : ''
+
+    let size = 0
+    const sizeMatch = />\s*(\d+(?:\.\d+)?\s*(?:Bytes|KiB|MiB|GiB|KB|MB|GB|B))\s*</i.exec(block)
+    if (sizeMatch?.[1]) size = parseHumanFileSize(sizeMatch[1])
+
+    if (!publishedAt) {
+      const dtMatch = /<relative-time\b[^>]*\bdatetime="([^"]+)"/i.exec(block)
+      if (dtMatch?.[1]) publishedAt = dtMatch[1]
+    }
+
+    assets.push({
+      name: assetName,
+      browser_download_url: `https://github.com/${opts.repo}/releases/download/${encodeURIComponent(opts.tagName)}/${encodeURIComponent(assetName)}`,
+      size,
+      digest,
+    })
+  }
+  return { assets, publishedAt }
+}
+
+/**
+ * GitHub API 触发 403/429 匿名限流时的免 API 回退：
+ * 依次请求 `github.com/{repo}/releases/latest`（JSON / 跳转取 tag）与 `releases/expanded_assets/{tag}`（取资产与官方 SHA-256）。
+ */
+export async function fetchLatestGithubReleaseViaWeb(opts: {
+  repo: string
+  preferLocalZip: boolean
+  currentVersion?: string
+  fetchImpl?: typeof fetch
+  webBaseUrl?: string
+}): Promise<{ ok: true; release: SelfUpdateReleaseInfo; updateAvailable: boolean } | { ok: false; error: string }> {
+  const fetchFn = opts.fetchImpl ?? globalThis.fetch
+  const webBase = (opts.webBaseUrl ?? 'https://github.com').replace(/\/+$/, '')
+  const ua = `free-llm-router/${opts.currentVersion ?? APP_VERSION}`
+
+  const latestRes = await fetchFn(`${webBase}/${opts.repo}/releases/latest`, {
+    headers: {
+      Accept: 'application/json',
+      'User-Agent': ua,
+    },
+    signal: AbortSignal.timeout(15_000),
+  })
+  if (!latestRes.ok) {
+    return { ok: false, error: `GitHub Releases 网页回退失败（HTTP ${latestRes.status}）` }
+  }
+
+  let tagName = ''
+  const ct = (latestRes.headers.get('content-type') ?? '').toLowerCase()
+  if (ct.includes('json')) {
+    try {
+      const json = (await latestRes.json()) as Record<string, unknown>
+      if (typeof json?.tag_name === 'string') tagName = json.tag_name.trim()
+    } catch {
+      // fall through to URL extraction
+    }
+  }
+  if (!tagName && latestRes.url) {
+    const tagMatch = /\/releases\/tag\/([^/?#]+)/.exec(latestRes.url)
+    if (tagMatch?.[1]) {
+      try {
+        tagName = decodeURIComponent(tagMatch[1]).trim()
+      } catch {
+        tagName = tagMatch[1].trim()
+      }
+    }
+  }
+  if (!tagName) {
+    return { ok: false, error: 'GitHub Releases 网页回退未能解析最新版本号' }
+  }
+
+  const assetsRes = await fetchFn(
+    `${webBase}/${opts.repo}/releases/expanded_assets/${encodeURIComponent(tagName)}`,
+    {
+      headers: {
+        Accept: 'text/html',
+        'User-Agent': ua,
+      },
+      signal: AbortSignal.timeout(15_000),
+    },
+  )
+  const expanded = assetsRes.ok
+    ? parseGithubExpandedAssetsHtml(await assetsRes.text(), { repo: opts.repo, tagName })
+    : { assets: [], publishedAt: '' }
+
+  const parsed = parseGithubReleasePayload(
+    {
+      tag_name: tagName,
+      name: tagName,
+      published_at: expanded.publishedAt,
+      html_url: `https://github.com/${opts.repo}/releases/tag/${encodeURIComponent(tagName)}`,
+      body: '',
+      assets: expanded.assets,
+    },
+    {
+      preferLocalZip: opts.preferLocalZip,
+      repo: opts.repo,
+      currentVersion: opts.currentVersion,
+    },
+  )
+  if (parsed.error || !parsed.release) {
+    return { ok: false, error: parsed.error || 'GitHub Releases 网页回退解析失败' }
+  }
+  return { ok: true, release: parsed.release, updateAvailable: parsed.updateAvailable }
+}
+
 let activeController: SelfUpdateController | undefined
 
 // Workers 无控制器时的轻量只读检查缓存
@@ -291,6 +480,7 @@ let workersLastCheckAt = 0
 let workersLastCheckError = ''
 let workersLatest: SelfUpdateReleaseInfo | undefined
 let workersUpdateAvailable = false
+let workersLastEtag = ''
 
 const WORKERS_READONLY_REASON = 'Cloudflare Workers 环境不支持在线自更新，请通过 git pull + npm run deploy 更新'
 
@@ -333,16 +523,47 @@ export async function checkSelfUpdate(): Promise<SelfUpdateActionResult> {
   if (activeController) return activeController.checkNow()
   workersLastCheckAt = Date.now()
   try {
+    const reqHeaders: Record<string, string> = {
+      Accept: 'application/vnd.github+json',
+      'X-GitHub-Api-Version': '2022-11-28',
+      'User-Agent': `free-llm-router/${APP_VERSION}`,
+    }
+    if (workersLastEtag && workersLatest) {
+      reqHeaders['If-None-Match'] = workersLastEtag
+    }
     const res = await fetch(`https://api.github.com/repos/${DEFAULT_SELF_UPDATE_REPO}/releases/latest`, {
-      headers: {
-        Accept: 'application/vnd.github+json',
-        'X-GitHub-Api-Version': '2022-11-28',
-        'User-Agent': `free-llm-router/${APP_VERSION}`,
-      },
+      headers: reqHeaders,
       signal: AbortSignal.timeout(15_000),
     })
+    if (res.status === 304 && workersLatest) {
+      workersLastCheckError = ''
+      const cmp = compareSemver(workersLatest.version, APP_VERSION)
+      workersUpdateAvailable = cmp !== null && cmp > 0
+      return { ok: true, state: workersFallbackStatus() }
+    }
+    if (res.status === 403 || res.status === 429) {
+      const apiErr = formatGithubApiError(res.status, res.headers)
+      try {
+        const fb = await fetchLatestGithubReleaseViaWeb({
+          repo: DEFAULT_SELF_UPDATE_REPO,
+          preferLocalZip: false,
+          currentVersion: APP_VERSION,
+        })
+        if (fb.ok) {
+          workersLastCheckError = ''
+          workersLastEtag = ''
+          workersLatest = fb.release
+          workersUpdateAvailable = fb.updateAvailable
+          return { ok: true, state: workersFallbackStatus() }
+        }
+        workersLastCheckError = `${apiErr}；${fb.error}`
+      } catch (fbErr) {
+        workersLastCheckError = `${apiErr}；网页回退异常：${fbErr instanceof Error ? fbErr.message : String(fbErr)}`
+      }
+      return { ok: false, status: 502, error: workersLastCheckError, state: workersFallbackStatus() }
+    }
     if (!res.ok) {
-      workersLastCheckError = `GitHub API HTTP ${res.status}`
+      workersLastCheckError = formatGithubApiError(res.status, res.headers)
       return { ok: false, status: 502, error: workersLastCheckError, state: workersFallbackStatus() }
     }
     const parsed = parseGithubReleasePayload(await res.json(), {
@@ -355,6 +576,7 @@ export async function checkSelfUpdate(): Promise<SelfUpdateActionResult> {
       return { ok: false, status: 502, error: parsed.error, state: workersFallbackStatus() }
     }
     workersLastCheckError = ''
+    workersLastEtag = res.headers.get('etag')?.trim() ?? ''
     workersLatest = parsed.release
     workersUpdateAvailable = parsed.updateAvailable
     return { ok: true, state: workersFallbackStatus() }
@@ -395,4 +617,5 @@ export function resetSelfUpdateStateForTests(): void {
   workersLastCheckError = ''
   workersLatest = undefined
   workersUpdateAvailable = false
+  workersLastEtag = ''
 }

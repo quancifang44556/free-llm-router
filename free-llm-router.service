@@ -6,7 +6,7 @@ After=network.target
 Type=simple
 User=ubuntu
 WorkingDirectory=/opt/free-llm-router
-ExecStart=/usr/bin/node dist/server.mjs
+ExecStart=/usr/bin/node scripts/bootstrap-server.mjs
 Restart=always
 RestartSec=5
 Environment=NODE_ENV=production
