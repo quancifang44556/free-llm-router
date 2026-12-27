@@ -2220,9 +2220,9 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
     // ⚠️ 会话里必须记下 variant（\`session.productId\`）：轮询时
     // \`pollQoderLogin\` 靠它重建产品配置（token 端点与 clientId 都不同），
     // 丢了就会拿中国版的票去国际版换令牌 —— 那是必然失败且报错难懂。
-    if (providerId === 'qoder' || providerId === 'qodercn') {
+    if (providerId === 'qoder' || providerId === 'qodercn' || providerId === 'qwenwork' || providerId === 'qwenwork-intl') {
       const { startQoderLogin } = await import('./providers/qoder.js')
-      const variant = providerId === 'qodercn' ? 'qodercn' : 'qoder'
+      const variant = providerId
       const session = await startQoderLogin(variant)
       const state = crypto.randomUUID()
       // 会话存 DO（**不返回 verifier 给前端**：那是换取令牌的秘密）
@@ -2232,6 +2232,36 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
         Date.now() + 15 * 60 * 1000,
       )
       return json({ ok: true, provider: variant, state, authUrl: session.loginUrl })
+    }
+    // ── comate（百度文心快码）：官方设备授权轮询 ──
+    if (providerId === 'comate') {
+      const { startComateLogin } = await import('./providers/comate.js')
+      const session = startComateLogin()
+      const state = crypto.randomUUID()
+      const expiresInMs = 3 * 60_000
+      await pool.saveLoginSession(
+        state,
+        { provider: 'comate', kind: 'comate', session, createdAt: Date.now() },
+        Date.now() + expiresInMs + 30_000,
+      )
+      return json({ ok: true, provider: 'comate', state, authUrl: session.authUrl, expiresInMs })
+    }
+    // ── catpaw（美团妙手）：官方网页 poll-token 通道 ──
+    if (providerId === 'catpaw') {
+      const { startCatPawLogin } = await import('./providers/catpaw.js')
+      try {
+        const session = await startCatPawLogin(AbortSignal.timeout(15_000))
+        const state = crypto.randomUUID()
+        const expiresInMs = 3 * 60_000
+        await pool.saveLoginSession(
+          state,
+          { provider: 'catpaw', kind: 'catpaw', session, createdAt: Date.now() },
+          Date.now() + expiresInMs + 30_000,
+        )
+        return json({ ok: true, provider: 'catpaw', state, authUrl: session.authUrl, expiresInMs })
+      } catch (error) {
+        return jsonError(502, error instanceof Error ? error.message : String(error), 'login_start_failed')
+      }
     }
     if (providerId === 'zcode') {
       const { startZcodeLogin, normalizeZcodeAuthProvider } = await import('./providers/zcode.js')
@@ -2930,11 +2960,14 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
         try {
           const credential = await pollQoderLogin(saved.payload['session'] as never, AbortSignal.timeout(20_000))
           if (credential === undefined) return json({ done: false, message: '等待授权中…' })
-          // 补一次昵称（失败不阻断登录；设备码响应本身不含用户名）
-          if (credential.nickname === credential.uid) {
-            const variant = credential.provider === 'qodercn' ? 'qodercn' : 'qoder'
+          // 补一次昵称（QwenWork 同时读取 biz 团队身份写进 extras，失败不阻断登录）
+          const variant =
+            credential.provider === 'qodercn' || credential.provider === 'qwenwork' || credential.provider === 'qwenwork-intl'
+              ? credential.provider
+              : 'qoder'
+          if (credential.nickname === credential.uid || variant === 'qwenwork' || variant === 'qwenwork-intl') {
             const nick = await fetchQoderUserNickname(variant, credential, AbortSignal.timeout(10_000))
-            if (nick !== undefined && nick !== '') credential.nickname = nick
+            if (nick !== undefined && nick !== '' && credential.nickname === credential.uid) credential.nickname = nick
           }
           const result = await persistProviderCredential(env, credential, now)
           await saved.pool.removeLoginSession(state).catch(() => {})
@@ -2946,6 +2979,38 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
           if (retryable) return json({ done: false, message: '等待授权中…' })
           await saved.pool.removeLoginSession(state).catch(() => {})
           return json({ done: false, status: 'failed', message: message || 'Qoder 登录失败，请重新发起' })
+        }
+      }
+      if (saved.payload['kind'] === 'comate') {
+        const { pollComateLogin } = await import('./providers/comate.js')
+        try {
+          const credential = await pollComateLogin(saved.payload['session'] as never, AbortSignal.timeout(20_000))
+          if (credential === undefined) return json({ done: false, message: '等待百度文心快码网页确认授权…' })
+          const result = await persistProviderCredential(env, credential, now)
+          await saved.pool.removeLoginSession(state).catch(() => {})
+          return json(result)
+        } catch (error) {
+          const message = error instanceof Error ? error.message : String(error)
+          const retryable = error instanceof ProviderError && error.retryable === true
+          if (retryable) return json({ done: false, message: '等待授权中…' })
+          await saved.pool.removeLoginSession(state).catch(() => {})
+          return json({ done: false, status: 'failed', message: message || 'Comate 登录失败，请重新发起' })
+        }
+      }
+      if (saved.payload['kind'] === 'catpaw') {
+        const { pollCatPawLogin } = await import('./providers/catpaw.js')
+        try {
+          const credential = await pollCatPawLogin(saved.payload['session'] as never, AbortSignal.timeout(20_000))
+          if (credential === undefined) return json({ done: false, message: '等待妙手网页完成登录…' })
+          const result = await persistProviderCredential(env, credential, now)
+          await saved.pool.removeLoginSession(state).catch(() => {})
+          return json(result)
+        } catch (error) {
+          const message = error instanceof Error ? error.message : String(error)
+          const retryable = error instanceof ProviderError && error.retryable === true
+          if (retryable) return json({ done: false, message: '等待妙手网页完成登录…' })
+          await saved.pool.removeLoginSession(state).catch(() => {})
+          return json({ done: false, status: 'failed', message: message || '妙手登录失败，请重新发起' })
         }
       }
       if (saved.payload['kind'] === 'zcode') {

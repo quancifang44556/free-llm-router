@@ -91,6 +91,21 @@ export function providerBalanceHint(provider: Provider | undefined): string {
   if (id === 'opencode' || id === 'modelscope') {
     return '该供应商免费或按速率限额提供服务，余额显示 0 或未查询属正常现象，不影响正常调用。'
   }
+  if (id === 'qwenwork' || id === 'qwenwork-intl') {
+    return 'QwenWork 余额来自 account-context 与 wallets（每日/月度/长期积分池），点击「刷新余额」同步最新数值与到期时间。'
+  }
+  if (id === 'comate') {
+    return 'Baidu Comate 对话仅需 License；查余额需在凭据 JSON 中附带百度网页 Cookie（含 BDUSS），不影响正常对话。'
+  }
+  if (id === 'catpaw') {
+    return '妙手 CatPaw 余额为当前可用积分（含下期刷新时间），可点「刷新余额」同步最新积分。'
+  }
+  if (id === 'astudio') {
+    return 'AStudio 包含通用积分与星火积分双池；仅导入 modelBearerToken 时无法查余额，粘贴完整 astron-session.json 即可查余额并每日签到。'
+  }
+  if (id === 'bailucode') {
+    return 'BAILU 网关无按 Key 查余额接口；附带白鹿通行证 Cookie（session）后可查询白鹿编码 Credits / API 平台额度并执行每日签到。'
+  }
   return '显示 0 可能表示该账号当前暂无可用积分，或刚登录尚未刷新余额；不同供应商余额口径不同，0 积分不代表登录失败，可点「刷新余额」立即同步。'
 }
 

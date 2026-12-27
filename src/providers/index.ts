@@ -23,13 +23,17 @@ import { lobsteraiProvider } from './lobsterai.js'
 import { loomyProvider } from './loomy.js'
 import { geminiProvider } from './gemini.js'
 import { traeProvider } from './trae.js'
-import { qoderProvider, qodercnProvider } from './qoder.js'
+import { qoderProvider, qodercnProvider, qwenworkProvider, qwenworkIntlProvider } from './qoder.js'
 import { opencodeProvider } from './opencode.js'
 import { raccoonProvider } from './raccoon.js'
 import { zcodeProvider } from './zcode.js'
 import { doubaoworkProvider } from './doubaowork.js'
 import { meooProvider } from './meoo.js'
 import { modelscopeProvider } from './modelscope.js'
+import { comateProvider } from './comate.js'
+import { catpawProvider } from './catpaw.js'
+import { astudioProvider } from './astudio.js'
+import { bailucodeProvider } from './bailucode.js'
 import { parseJsonLenient } from '../upstream/import.js'
 
 /**
@@ -62,6 +66,13 @@ export const PROVIDERS: readonly Provider[] = [
   geminiProvider,
   modelscopeProvider,
   doubaoworkProvider,
+  qwenworkProvider,
+  qwenworkIntlProvider,
+  comateProvider,
+  catpawProvider,
+  astudioProvider,
+  bailucodeProvider,
+  // 保持 meoo 在末位，兼容既有单测对末位供应商的断言；第 0 项 buddy 始终不变。
   meooProvider,
 ]
 
@@ -353,5 +364,40 @@ export function getBuiltinModels(): BuiltinModelInfo[] {
     { id: 'modelscope/Qwen/Qwen3-Coder-Plus', name: 'Qwen3 Coder Plus', provider: 'modelscope', providerName: 'ModelScope (魔搭)', isFree: true, isBuiltin: true },
     { id: 'modelscope/moonshotai/Kimi-K2.5', name: 'Kimi K2.5', provider: 'modelscope', providerName: 'ModelScope (魔搭)', isFree: true, isBuiltin: true },
     { id: 'modelscope/MiniMax/MiniMax-M2.5', name: 'MiniMax M2.5', provider: 'modelscope', providerName: 'ModelScope (魔搭)', isFree: true, isBuiltin: true },
+
+    // QwenWork（千问办公）
+    { id: 'qwenwork/flash', name: '标准', provider: 'qwenwork', providerName: 'QwenWork (千问办公)', isFree: true, isBuiltin: true },
+    { id: 'qwenwork/pro', name: '高级', provider: 'qwenwork', providerName: 'QwenWork (千问办公)', isFree: false, isBuiltin: true },
+    { id: 'qwenwork/qwen3.8-max-preview', name: 'Qwen3.8-Max', provider: 'qwenwork', providerName: 'QwenWork (千问办公)', isFree: false, isBuiltin: true },
+
+    // QwenWork Intl（千问办公国际版）
+    { id: 'qwenwork-intl/qwork-auto', name: 'Standard｜Qwen3.8-Flash', provider: 'qwenwork-intl', providerName: 'QwenWork Intl (千问办公国际版)', isFree: false, isBuiltin: true },
+    { id: 'qwenwork-intl/qwork-advanced', name: 'Pro', provider: 'qwenwork-intl', providerName: 'QwenWork Intl (千问办公国际版)', isFree: false, isBuiltin: true },
+    { id: 'qwenwork-intl/qwork-ultimate', name: 'Flagship', provider: 'qwenwork-intl', providerName: 'QwenWork Intl (千问办公国际版)', isFree: false, isBuiltin: true },
+
+    // Baidu Comate（文心快码）
+    { id: 'comate/auto', name: 'Auto (文心快码默认)', provider: 'comate', providerName: 'Baidu Comate (文心快码)', isFree: true, isBuiltin: true },
+    { id: 'comate/deepseek-v3.2', name: 'DeepSeek V3.2', provider: 'comate', providerName: 'Baidu Comate (文心快码)', isFree: true, isBuiltin: true },
+    { id: 'comate/glm-5.3', name: 'GLM-5.3', provider: 'comate', providerName: 'Baidu Comate (文心快码)', isFree: true, isBuiltin: true },
+
+    // 妙手 CatPaw（美团）
+    { id: 'catpaw/longcat-2.0', name: 'LongCat-2.0 (限时免费)', provider: 'catpaw', providerName: '妙手 CatPaw (美团)', isFree: true, isBuiltin: true },
+    { id: 'catpaw/glm-5.3-flashx', name: 'GLM-5.3-FlashX', provider: 'catpaw', providerName: '妙手 CatPaw (美团)', isFree: false, isBuiltin: true },
+    { id: 'catpaw/deepseek-v4-flash', name: 'DeepSeek-V4-Flash', provider: 'catpaw', providerName: '妙手 CatPaw (美团)', isFree: false, isBuiltin: true },
+    { id: 'catpaw/minimax-m3', name: 'MiniMax-M3', provider: 'catpaw', providerName: '妙手 CatPaw (美团)', isFree: false, isBuiltin: true },
+    { id: 'catpaw/kimi-k3', name: 'Kimi-K3', provider: 'catpaw', providerName: '妙手 CatPaw (美团)', isFree: false, isBuiltin: true },
+
+    // AStudio（讯飞星辰）
+    { id: 'astudio/spark-x2.6-4b', name: 'Spark-X2.6-Lite', provider: 'astudio', providerName: 'AStudio (讯飞星辰)', isFree: true, isBuiltin: true },
+    { id: 'astudio/xdeepseek-flash-in', name: 'DeepSeek-V4.1-Flash', provider: 'astudio', providerName: 'AStudio (讯飞星辰)', isFree: false, isBuiltin: true },
+    { id: 'astudio/zhipu/glm-5.4', name: 'GLM-5.4', provider: 'astudio', providerName: 'AStudio (讯飞星辰)', isFree: false, isBuiltin: true },
+    { id: 'astudio/zhipu/glm-5.3-flash', name: 'GLM-5.3-Flash', provider: 'astudio', providerName: 'AStudio (讯飞星辰)', isFree: false, isBuiltin: true },
+    { id: 'astudio/moonshot/kimi-k2.8-preview', name: 'Kimi-K2.8-Preview', provider: 'astudio', providerName: 'AStudio (讯飞星辰)', isFree: false, isBuiltin: true },
+
+    // BAILU（白鹿 AI）
+    { id: 'bailucode/bailu-2.9-preview', name: 'BAILU 2.9 Preview', provider: 'bailucode', providerName: 'BAILU (白鹿)', isFree: true, isBuiltin: true },
+    { id: 'bailucode/bailu-2.8', name: 'BAILU 2.8', provider: 'bailucode', providerName: 'BAILU (白鹿)', isFree: true, isBuiltin: true },
+    { id: 'bailucode/bailu-2.7', name: 'BAILU 2.7', provider: 'bailucode', providerName: 'BAILU (白鹿)', isFree: true, isBuiltin: true },
+    { id: 'bailucode/yuyu-air', name: 'Yuyu Air', provider: 'bailucode', providerName: 'BAILU (白鹿)', isFree: true, isBuiltin: true },
   ]
 }
