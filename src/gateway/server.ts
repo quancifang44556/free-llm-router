@@ -522,6 +522,7 @@ function scheduleDelayed500Refresh(params: {
         await pool.putCredential(uid, fresh, Date.now())
         console.log(`[http500-refresh] ${providerId} ${uid} 延迟 60s 后台 OAuth 刷新成功`)
       } catch (err) {
+        if (isEgressProxyError(err)) return
         const reason = err instanceof Error ? err.message : String(err)
         if (isRefreshRevokedError(err) || (providerId === 'codearts' && isCodeArtsNeedsReloginError(err))) {
           await pool
@@ -2128,7 +2129,9 @@ export async function handleChatCompletions(
           } catch (refreshErr) {
             const refreshMsg = refreshErr instanceof Error ? refreshErr.message : String(refreshErr)
             console.error(`[refresh] ${DEFAULT_PROVIDER} ${candidate.uid} 对话续期失败：`, refreshMsg)
-            if (isRefreshRevokedError(refreshErr)) {
+            if (isEgressProxyError(refreshErr)) {
+              // 出口代理不可用 / Fail-Closed：绝不误判为账号吊销或续期退避
+            } else if (isRefreshRevokedError(refreshErr)) {
               await pool
                 .markNeedsRelogin(candidate.uid, refreshMsg, Date.now(), { nonRenewable: true, refreshRevoked: true })
                 .catch(logPoolError('markNeedsRelogin'))
@@ -3500,7 +3503,7 @@ export async function handleProviderChat(input: {
         providerId === 'workbuddy' && modelForAttempt !== model
           ? { ...sendBody, model: modelForAttempt }
           : sendBody
-      const egressCtx = { uid: picked.uid, realm, provider: providerId }
+      const egressCtx = { uid: picked.uid, realm: activeRealm, provider: providerId }
       try {
         upstream = await runWithEgressContext(egressCtx, () =>
           provider.chat(activeCredential, {
@@ -3547,7 +3550,7 @@ export async function handleProviderChat(input: {
         }
         try {
           refreshed = true
-          const egressCtx = { uid: picked.uid, realm, provider: providerId }
+          const egressCtx = { uid: picked.uid, realm: activeRealm, provider: providerId }
           const fresh = await runWithEgressContext(egressCtx, () =>
             provider.refresh!(activeCredential, AbortSignal.timeout(30_000)),
           )
@@ -3574,7 +3577,7 @@ export async function handleProviderChat(input: {
               ? (retryErr as { httpStatus: number }).httpStatus
               : 0
             const retryMsg = retryErr instanceof Error ? retryErr.message : String(retryErr)
-            if (isWbFamily && isProviderAuthFailure(providerId, retryStatus, retryMsg)) {
+            if (!isEgressProxyError(retryErr) && isWbFamily && isProviderAuthFailure(providerId, retryStatus, retryMsg)) {
               await pool
                 .noteRefreshTransientFailure?.(picked.uid, Date.now(), {
                   kind: 'post_refresh_401',
@@ -3687,7 +3690,9 @@ export async function handleProviderChat(input: {
         } catch (refreshError) {
           const refreshErrMsg = refreshError instanceof Error ? refreshError.message : String(refreshError)
           console.error(`[refresh] ${providerId} 续期失败：`, refreshErrMsg)
-          if (isRefreshRevokedError(refreshError) || (providerId === 'codearts' && isCodeArtsNeedsReloginError(refreshError))) {
+          if (isEgressProxyError(refreshError)) {
+            // 出口代理不可用 / Fail-Closed：绝不误判为账号吊销或续期退避
+          } else if (isRefreshRevokedError(refreshError) || (providerId === 'codearts' && isCodeArtsNeedsReloginError(refreshError))) {
             await pool
               .markNeedsRelogin(
                 picked.uid,
@@ -3968,7 +3973,7 @@ export async function handleProviderChat(input: {
         }
         try {
           refreshed = true
-          const egressCtx = { uid: picked.uid, realm, provider: providerId }
+          const egressCtx = { uid: picked.uid, realm: activeRealm, provider: providerId }
           const fresh = await runWithEgressContext(egressCtx, () =>
             provider.refresh!(credential, AbortSignal.timeout(30_000)),
           )
@@ -4092,7 +4097,9 @@ export async function handleProviderChat(input: {
         } catch (error) {
           refreshFailure = error instanceof Error ? error.message : String(error)
           console.error(`[refresh] ${providerId} 续期失败：`, refreshFailure)
-          if (isRefreshRevokedError(error) || (providerId === 'codearts' && isCodeArtsNeedsReloginError(error))) {
+          if (isEgressProxyError(error)) {
+            // 出口代理不可用 / Fail-Closed：绝不误判为账号吊销或续期退避
+          } else if (isRefreshRevokedError(error) || (providerId === 'codearts' && isCodeArtsNeedsReloginError(error))) {
             await pool
               .markNeedsRelogin(
                 picked.uid,
@@ -4405,7 +4412,7 @@ export async function handleProviderChat(input: {
               { qps: acctSafety.rateLimitQps, jitterMs: acctSafety.rateJitterMs },
             )
             const nextRes = await runWithEgressContext(
-              { uid: picked.uid, realm, provider: providerId },
+              { uid: picked.uid, realm: activeRealm, provider: providerId },
               () =>
                 provider.chat(credential, {
                   model,
@@ -5487,7 +5494,7 @@ async function listModelsForProvider(
         continue
       }
       if (credential === undefined) continue
-      const listEgressCtx = { uid: account.uid, realm, provider: providerId }
+      const listEgressCtx = { uid: account.uid, realm: account.realm || targetRealm, provider: providerId }
       try {
         const models = await runWithEgressContext(listEgressCtx, () => bound.listModels(credential, signal))
         setAggregateCatalogEntry(cacheKey, models)
@@ -5513,7 +5520,9 @@ async function listModelsForProvider(
             return models
           } catch (refreshErr) {
             const reason = refreshErr instanceof Error ? refreshErr.message : String(refreshErr)
-            if (isRefreshRevokedError(refreshErr) || (providerId === 'codearts' && isCodeArtsNeedsReloginError(refreshErr))) {
+            if (isEgressProxyError(refreshErr)) {
+              // 出口代理不可用 / Fail-Closed：绝不误判为账号吊销或续期退避
+            } else if (isRefreshRevokedError(refreshErr) || (providerId === 'codearts' && isCodeArtsNeedsReloginError(refreshErr))) {
               await pool.markNeedsRelogin(
                 account.uid,
                 reason,

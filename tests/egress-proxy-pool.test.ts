@@ -54,6 +54,8 @@ import {
   getNodeEgressFetchHookState,
   installUpstreamProxies,
 } from '../src/server/cn-proxy.ts'
+import { ProviderError } from '../src/providers/types.ts'
+import { UpstreamError } from '../src/upstream/client.ts'
 import { installNodeEgressRuntime } from '../src/server/egress-node.ts'
 import { createNodeRuntime } from '../src/server/env.ts'
 
@@ -915,6 +917,7 @@ test('管理接口 /admin/egress/*、/admin/proxies、/admin/accounts 附带 egr
     assert.ok(afterAcc !== undefined, '测试账号应存在')
     assert.equal(Boolean(afterAcc?.needsRelogin), false, '出口代理 Fail-Closed 不得误判为账号 needsRelogin')
     assert.equal(Boolean(afterAcc?.refreshRevoked), false, '出口代理 Fail-Closed 不得误判为 refreshRevoked')
+    assert.equal(afterAcc?.refreshFailStreak ?? 0, 0, '出口代理 Fail-Closed 不得计入 #7 续期退避计数')
   } finally {
     egressRt.dispose()
     nodeRt.db.close()
@@ -922,6 +925,214 @@ test('管理接口 /admin/egress/*、/admin/proxies、/admin/accounts 附带 egr
     else process.env.API_KEY = prevApiKey
     if (prevCredKey === undefined) delete process.env.CREDENTIAL_KEY
     else process.env.CREDENTIAL_KEY = prevCredKey
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('缺陷回归：UpstreamError/ProviderError 包装的 EgressProxyError 仍可准确识别，且 global 分片 hash 路由与面板严格一致', async () => {
+  // 1. 被 UpstreamError / ProviderError / 自定义 cause 链包装的出口代理错误均必须被 isEgressProxyError 识别
+  const rawErr = new EgressProxyError('出口节点「香港-407」连接失败（Fail-Closed）：HTTP 407 Proxy Auth Required', {
+    code: 'egress_connect_failed',
+    nodeId: 'eg_hk',
+  })
+  assert.equal(isEgressProxyError(rawErr), true)
+
+  const wrappedUpstream = new UpstreamError({
+    httpStatus: 0,
+    kind: 'network',
+    message: `上游请求失败：${rawErr.name}: ${rawErr.message}`,
+  })
+  assert.equal(isEgressProxyError(wrappedUpstream), true, 'UpstreamError 拼接原文包装后仍须识别为出口代理错误')
+
+  const wrappedProvider = new ProviderError({
+    provider: 'workbuddy',
+    httpStatus: 401,
+    message: 'workbuddy: 请求失败 (EgressProxyError: [Egress] 节点已停用)',
+  })
+  assert.equal(isEgressProxyError(wrappedProvider), true, 'ProviderError 包装后仍须识别为出口代理错误')
+
+  const wrappedCause = new Error('outer wrapper without marker', { cause: rawErr })
+  assert.equal(isEgressProxyError(wrappedCause), true, '沿 cause 链递归须识别底层 EgressProxyError')
+
+  // 循环 cause 链防死循环
+  const cyclic: { message: string; cause?: unknown } = { message: 'ordinary error' }
+  cyclic.cause = cyclic
+  assert.equal(isEgressProxyError(cyclic), false)
+
+  // 2. 跨分片 workbuddy (global) 账号在供应商默认策略 mode='hash' 下，
+  //    通过 /v1/chat/completions（缺省入口 realm='cn' → activeRealm='global'）发起对话时，
+  //    实际命中的代理节点必须与面板 resolveAccountEgressSummary(realm='global') 完全一致
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'flr-egress-global-hash-'))
+  const prevApiKey = process.env.API_KEY
+  const prevCredKey = process.env.CREDENTIAL_KEY
+  process.env.API_KEY = 'global-hash-key'
+  process.env.CREDENTIAL_KEY = 'global-hash-cred-key-1234567890'
+
+  const proxyA = await startMockHttpProxy(undefined, 'node-a')
+  const proxyB = await startMockHttpProxy(undefined, 'node-b')
+  const nodeRt = createNodeRuntime(path.join(dir, 'router.db'))
+  const origFetch = globalThis.fetch
+
+  // 在安装 egress runtime 前安装底层 spy：若误走 direct 会落入此处并暴露捕获到的 context
+  let leakedDirectCtx: { uid?: string; realm?: string; provider?: string } | undefined
+  globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+    const u = input instanceof Request ? input.url : String(input)
+    if (u.includes('workbuddy.ai')) {
+      leakedDirectCtx = getCurrentEgressContext()
+      return new Response(
+        'data: {"id":"cmpl-1","choices":[{"index":0,"delta":{"content":"ok"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n',
+        { status: 200, headers: { 'content-type': 'text/event-stream' } },
+      )
+    }
+    return origFetch(input, init)
+  }) as typeof fetch
+
+  // 停用端口模拟目标代理节点连接（只需观察哪个本地 proxy 端口收到 CONNECT 请求即可精确判定命中节点）
+  const connectHits: Record<string, number> = { A: 0, B: 0 }
+  const startConnectTracker = async (tag: 'A' | 'B') => {
+    const s = http.createServer((_req, res) => {
+      res.statusCode = 502
+      res.end('no')
+    })
+    s.on('connect', (_req, socket) => {
+      connectHits[tag] = (connectHits[tag] ?? 0) + 1
+      socket.end('HTTP/1.1 503 Tracked Proxy Stop\r\n\r\n')
+    })
+    await new Promise<void>((r) => s.listen(0, '127.0.0.1', r))
+    const port = (s.address() as { port: number }).port
+    return { port, close: () => new Promise<void>((r) => s.close(() => r())) }
+  }
+  const trackerA = await startConnectTracker('A')
+  const trackerB = await startConnectTracker('B')
+
+  const egressRt = installNodeEgressRuntime({
+    env: nodeRt.env,
+    db: nodeRt.db,
+    allowPrivateTargetForTests: true,
+  })
+
+  try {
+    const nA = await createEgressNode({ label: '节点A', url: `http://127.0.0.1:${trackerA.port}` })
+    const nB = await createEgressNode({ label: '节点B', url: `http://127.0.0.1:${trackerB.port}` })
+    assert.equal(nA.ok, true)
+    assert.equal(nB.ok, true)
+    await setProviderEgressDefault('workbuddy', { mode: 'hash' })
+
+    // 挑选一个在 cn 与 global 分片下 FNV-1a 哈希落点不同的 UID（池子长度 3 避开 2 的幂低位同余，确保 cn/global 落点不同）
+    const trackerC = await startConnectTracker('A') // 复用 A 作为第 3 节点探测（仅需验证精确命中面板预测节点即可）
+    const nC = await createEgressNode({ label: '节点C', url: `http://127.0.0.1:${trackerC.port}` })
+    assert.equal(nC.ok, true)
+    await trackerC.close()
+    // 改用独立 3 节点映射表精准统计
+    await deleteEgressNode(nC.data!.node.id, { forceUnbind: true })
+
+    const connectHits3: Record<string, number> = {}
+    const startIdTracker = async () => {
+      let boundId = ''
+      const s = http.createServer((_req, res) => {
+        res.statusCode = 502
+        res.end('no')
+      })
+      s.on('connect', (_req, socket) => {
+        connectHits3[boundId] = (connectHits3[boundId] ?? 0) + 1
+        socket.end('HTTP/1.1 503 Tracked Proxy Stop\r\n\r\n')
+      })
+      await new Promise<void>((r) => s.listen(0, '127.0.0.1', r))
+      const port = (s.address() as { port: number }).port
+      return {
+        port,
+        setId(id: string) {
+          boundId = id
+        },
+        close: () => new Promise<void>((r) => s.close(() => r())),
+      }
+    }
+    const tr3 = await startIdTracker()
+    const nCReal = await createEgressNode({ label: '节点C', url: `http://127.0.0.1:${tr3.port}` })
+    assert.equal(nCReal.ok, true)
+    tr3.setId(nCReal.data!.node.id)
+
+    let targetUid = ''
+    for (let i = 0; i < 100; i += 1) {
+      const cand = `workbuddy:intl-hash-user-${i}`
+      const sumGlobal = resolveAccountEgressSummary({ uid: cand, realm: 'global', provider: 'workbuddy' })
+      const sumCn = resolveAccountEgressSummary({ uid: cand, realm: 'cn', provider: 'workbuddy' })
+      if (sumGlobal?.effectiveNodeId && sumCn?.effectiveNodeId && sumGlobal.effectiveNodeId !== sumCn.effectiveNodeId) {
+        targetUid = cand
+        break
+      }
+    }
+    assert.ok(targetUid !== '', '应找到一个在 cn 与 global 下哈希落点不同的测试 UID')
+    const panelExpected = resolveAccountEgressSummary({ uid: targetUid, realm: 'global', provider: 'workbuddy' })
+    const cnExpected = resolveAccountEgressSummary({ uid: targetUid, realm: 'cn', provider: 'workbuddy' })
+    assert.ok(panelExpected?.effectiveNodeId && cnExpected?.effectiveNodeId)
+    assert.notEqual(panelExpected!.effectiveNodeId, cnExpected!.effectiveNodeId)
+
+    // 把测试账号写入 global 分片，同时在 cn 分片放入同名 uid 绑定 direct：
+    // 若对话路径错传 realm='cn'，会误走 direct（leakedDirectCtx 非空）或命中 cnExpected 节点
+    await setAccountEgressBinding({ uid: targetUid, realm: 'cn', target: 'direct' })
+    const globalPool = nodeRt.env.ACCOUNT_POOL.get(nodeRt.env.ACCOUNT_POOL.idFromName('global'))
+    await globalPool.createAccount(
+      { uid: targetUid, nickname: '国际Hash号', realm: 'global', provider: 'workbuddy' },
+      Date.now(),
+    )
+    await globalPool.putCredential(
+      targetUid,
+      {
+        provider: 'workbuddy',
+        uid: targetUid,
+        accessToken: 'intl-token',
+        refreshToken: 'intl-refresh',
+        expiresAt: Date.now() + 3600_000,
+        nickname: '国际Hash号',
+        extras: { realm: 'global', domain: 'www.workbuddy.ai' },
+      },
+      Date.now(),
+    )
+
+    // 通过网关（缺省入口 realm='cn'）发起 workbuddy 对话：必须锁定 activeRealm='global' 并命中面板一致的哈希节点
+    const chatRes = await worker.fetch(
+      new Request('http://localhost/v1/chat/completions', {
+        method: 'POST',
+        headers: {
+          authorization: 'Bearer global-hash-key',
+          'content-type': 'application/json',
+        },
+        body: JSON.stringify({
+          model: 'workbuddy/deepseek-v4.1-flash',
+          stream: false,
+          messages: [{ role: 'user', content: 'hi' }],
+        }),
+      }),
+      nodeRt.env,
+      { waitUntil: () => {}, passThroughOnException: () => {} } as unknown as ExecutionContext,
+    )
+    assert.equal(chatRes.status, 502)
+    assert.equal(leakedDirectCtx, undefined, 'global 账号不得错命中 cn 分片的 direct 绑定')
+    const hitsById: Record<string, number> = {
+      [nA.data!.node.id]: connectHits.A ?? 0,
+      [nB.data!.node.id]: connectHits.B ?? 0,
+      [nCReal.data!.node.id]: connectHits3[nCReal.data!.node.id] ?? 0,
+    }
+    assert.ok(
+      (hitsById[panelExpected!.effectiveNodeId] ?? 0) >= 1,
+      `应命中与面板一致的 global 哈希节点 ${panelExpected!.effectiveNodeId}`,
+    )
+    assert.equal(
+      hitsById[cnExpected!.effectiveNodeId] ?? 0,
+      0,
+      `绝不得错命中 cn 哈希节点 ${cnExpected!.effectiveNodeId}`,
+    )
+    await tr3.close()
+  } finally {
+    egressRt.dispose()
+    globalThis.fetch = origFetch
+    nodeRt.db.close()
+    if (prevApiKey === undefined) delete process.env.API_KEY
+    else process.env.API_KEY = prevApiKey
+    if (prevCredKey === undefined) delete process.env.CREDENTIAL_KEY
+    else process.env.CREDENTIAL_KEY = prevCredKey
+    await Promise.all([proxyA.close(), proxyB.close(), trackerA.close(), trackerB.close()])
     fs.rmSync(dir, { recursive: true, force: true })
   }
 })

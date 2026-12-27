@@ -1029,15 +1029,15 @@ export function installNodeEgressRuntime(opts: NodeEgressOptions): NodeEgressRun
       return { kind: 'proxy', node, fallbackDirect: Boolean(ctx.fallbackDirect) }
     }
 
-    // 1. 单账号显式绑定
+    // 1. 单账号显式绑定（严格按当前分片 realm 精确匹配；仅在调用方未指定 realm 时兜底查两分片，防跨分片串台）
     const uid = ctx?.uid?.trim() || ''
     const realm = ctx?.realm?.trim() || ''
     const provider = ctx?.provider?.trim() || ''
     if (uid) {
-      const binding =
-        (realm ? accountBindings.get(accountEgressKey(realm, uid)) : undefined) ??
-        accountBindings.get(accountEgressKey('cn', uid)) ??
-        accountBindings.get(accountEgressKey('global', uid))
+      const binding = realm
+        ? accountBindings.get(accountEgressKey(realm, uid))
+        : (accountBindings.get(accountEgressKey('cn', uid)) ??
+            accountBindings.get(accountEgressKey('global', uid)))
       if (binding) {
         if (binding.target === 'direct') return { kind: 'explicit_direct' }
         const node = findNodeById(binding.target)

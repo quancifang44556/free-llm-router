@@ -608,20 +608,22 @@ async function withRefreshRetry<T>(
       try {
         fresh = await provider.refresh(credential, AbortSignal.timeout(30_000))
       } catch (refreshErr) {
-        const reason = refreshErr instanceof Error ? refreshErr.message : String(refreshErr)
-        if (shouldMarkNeedsReloginForRefresh(providerId, refreshErr)) {
-          const storageUid =
-            credential.uid.startsWith(`${providerId}:`) ? credential.uid : `${providerId}:${credential.uid}`
-          const revoked = isRefreshRevokedError(refreshErr)
-          const opts = revoked ? { nonRenewable: true, refreshRevoked: true } : { nonRenewable: true }
-          const marked = await pool.markNeedsRelogin(storageUid, reason, Date.now(), opts).catch(() => false)
-          if (!marked && storageUid !== credential.uid) {
-            await pool.markNeedsRelogin(credential.uid, reason, Date.now(), opts).catch(() => false)
+        if (!isEgressProxyError(refreshErr)) {
+          const reason = refreshErr instanceof Error ? refreshErr.message : String(refreshErr)
+          if (shouldMarkNeedsReloginForRefresh(providerId, refreshErr)) {
+            const storageUid =
+              credential.uid.startsWith(`${providerId}:`) ? credential.uid : `${providerId}:${credential.uid}`
+            const revoked = isRefreshRevokedError(refreshErr)
+            const opts = revoked ? { nonRenewable: true, refreshRevoked: true } : { nonRenewable: true }
+            const marked = await pool.markNeedsRelogin(storageUid, reason, Date.now(), opts).catch(() => false)
+            if (!marked && storageUid !== credential.uid) {
+              await pool.markNeedsRelogin(credential.uid, reason, Date.now(), opts).catch(() => false)
+            }
+          } else if (isWbFamily && isRefreshUnsureError(refreshErr)) {
+            await pool
+              .noteRefreshTransientFailure?.(writeUid, Date.now(), { kind: 'unsure_refresh', reason })
+              ?.catch(() => undefined)
           }
-        } else if (isWbFamily && isRefreshUnsureError(refreshErr)) {
-          await pool
-            .noteRefreshTransientFailure?.(writeUid, Date.now(), { kind: 'unsure_refresh', reason })
-            ?.catch(() => undefined)
         }
         throw refreshErr
       }
@@ -3803,16 +3805,18 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
                   )
                   await pool.putCredential(account.uid, credential, Date.now()).catch(() => {})
                 } catch (refreshErr) {
-                  const msg = refreshErr instanceof Error ? refreshErr.message : String(refreshErr)
-                  if (shouldMarkNeedsReloginForRefresh(providerId, refreshErr)) {
-                    await pool.markNeedsRelogin(
-                      account.uid,
-                      msg,
-                      Date.now(),
-                      isRefreshRevokedError(refreshErr) ? { nonRenewable: true, refreshRevoked: true } : { nonRenewable: true },
-                    ).catch(() => false)
-                  } else if ((providerId === DEFAULT_PROVIDER || providerId === 'workbuddy') && isRefreshUnsureError(refreshErr)) {
-                    await pool.noteRefreshTransientFailure?.(account.uid, Date.now(), { kind: 'unsure_refresh', reason: msg })?.catch(() => undefined)
+                  if (!isEgressProxyError(refreshErr)) {
+                    const msg = refreshErr instanceof Error ? refreshErr.message : String(refreshErr)
+                    if (shouldMarkNeedsReloginForRefresh(providerId, refreshErr)) {
+                      await pool.markNeedsRelogin(
+                        account.uid,
+                        msg,
+                        Date.now(),
+                        isRefreshRevokedError(refreshErr) ? { nonRenewable: true, refreshRevoked: true } : { nonRenewable: true },
+                      ).catch(() => false)
+                    } else if ((providerId === DEFAULT_PROVIDER || providerId === 'workbuddy') && isRefreshUnsureError(refreshErr)) {
+                      await pool.noteRefreshTransientFailure?.(account.uid, Date.now(), { kind: 'unsure_refresh', reason: msg })?.catch(() => undefined)
+                    }
                   }
                   throw refreshErr
                 }
@@ -3915,7 +3919,7 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
               )
               await pool.putCredential(account.uid, credential, Date.now()).catch(() => {})
             } catch (refreshErr) {
-              if (shouldMarkNeedsReloginForRefresh(providerId, refreshErr)) {
+              if (!isEgressProxyError(refreshErr) && shouldMarkNeedsReloginForRefresh(providerId, refreshErr)) {
                 const msg = refreshErr instanceof Error ? refreshErr.message : String(refreshErr)
                 await pool.markNeedsRelogin(
                   account.uid,
@@ -7686,7 +7690,9 @@ export async function refreshExpiringCredentials(
       summary.failed += 1
       const message = error instanceof Error ? error.message : String(error)
       console.error(`[cron] ${providerId} ${account.uid} 主动续期失败：`, message)
-      if (providerId === 'codearts' && isCodeArtsNeedsReloginError(error)) {
+      if (isEgressProxyError(error)) {
+        // 出口代理不可用 / Fail-Closed：绝不误判为账号吊销、需重登或触发续期退避
+      } else if (providerId === 'codearts' && isCodeArtsNeedsReloginError(error)) {
         await pool.markNeedsRelogin(account.uid, message, now, { nonRenewable: true }).catch(() => false)
       } else if (isRefreshRevokedError(error)) {
         await pool
@@ -8243,16 +8249,18 @@ export async function runScheduledProviderCheckins(
             )
             await pool.putCredential(account.uid, credential, Date.now()).catch(() => {})
           } catch (refreshErr) {
-            const msg = refreshErr instanceof Error ? refreshErr.message : String(refreshErr)
-            if (shouldMarkNeedsReloginForRefresh(providerId, refreshErr)) {
-              await pool.markNeedsRelogin(
-                account.uid,
-                msg,
-                Date.now(),
-                isRefreshRevokedError(refreshErr) ? { nonRenewable: true, refreshRevoked: true } : { nonRenewable: true },
-              ).catch(() => false)
-            } else if ((providerId === DEFAULT_PROVIDER || providerId === 'workbuddy') && isRefreshUnsureError(refreshErr)) {
-              await pool.noteRefreshTransientFailure?.(account.uid, Date.now(), { kind: 'unsure_refresh', reason: msg })?.catch(() => undefined)
+            if (!isEgressProxyError(refreshErr)) {
+              const msg = refreshErr instanceof Error ? refreshErr.message : String(refreshErr)
+              if (shouldMarkNeedsReloginForRefresh(providerId, refreshErr)) {
+                await pool.markNeedsRelogin(
+                  account.uid,
+                  msg,
+                  Date.now(),
+                  isRefreshRevokedError(refreshErr) ? { nonRenewable: true, refreshRevoked: true } : { nonRenewable: true },
+                ).catch(() => false)
+              } else if ((providerId === DEFAULT_PROVIDER || providerId === 'workbuddy') && isRefreshUnsureError(refreshErr)) {
+                await pool.noteRefreshTransientFailure?.(account.uid, Date.now(), { kind: 'unsure_refresh', reason: msg })?.catch(() => undefined)
+              }
             }
             throw refreshErr
           }

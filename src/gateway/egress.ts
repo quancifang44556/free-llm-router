@@ -191,12 +191,41 @@ export class EgressProxyError extends Error {
   }
 }
 
-/** 判断错误是否来自出口代理层的 Fail-Closed 阻断或代理连接故障。 */
-export function isEgressProxyError(error: unknown): boolean {
-  if (error instanceof EgressProxyError) return true
-  if (error instanceof Error) {
-    if (error.name === 'EgressProxyError') return true
-    if (error.message.startsWith('[Egress]')) return true
+/**
+ * 判断错误是否来自出口代理层的 Fail-Closed 阻断或代理连接故障。
+ *
+ * 兼容三类场景：
+ * 1. 直接抛出的 `EgressProxyError` 实例；
+ * 2. 被 `UpstreamError` / `ProviderError` 等外层错误包装后通过 `cause` 链传递的错误（含防环深度上限）；
+ * 3. 未保留 `cause` 仅拼接原文进 `message` / `detail` 的包装错误（识别 `[Egress]` 或 `EgressProxyError` 标记）。
+ */
+export function isEgressProxyError(error: unknown, maxDepth = 6): boolean {
+  const seen = new Set<unknown>()
+  let cur: unknown = error
+  let depth = 0
+  while (cur !== undefined && cur !== null && depth <= maxDepth) {
+    if (seen.has(cur)) break
+    seen.add(cur)
+    depth += 1
+
+    if (cur instanceof EgressProxyError) return true
+    if (typeof cur === 'string') {
+      if (cur.includes('[Egress]') || cur.includes('EgressProxyError')) return true
+      break
+    }
+    if (typeof cur === 'object') {
+      const rec = cur as { name?: unknown; message?: unknown; detail?: unknown; cause?: unknown }
+      if (rec.name === 'EgressProxyError') return true
+      if (typeof rec.message === 'string' && (rec.message.includes('[Egress]') || rec.message.includes('EgressProxyError'))) {
+        return true
+      }
+      if (typeof rec.detail === 'string' && (rec.detail.includes('[Egress]') || rec.detail.includes('EgressProxyError'))) {
+        return true
+      }
+      cur = rec.cause
+      continue
+    }
+    break
   }
   return false
 }

@@ -450,14 +450,15 @@ export async function fetchViaHttpConnectProxy(
     })
   }
 
-  // 明文 HTTP 目标：标准正向代理请求
-  const proxyPort = proxy.port ? Number(proxy.port) : 80
+  // 明文 HTTP 目标：标准正向代理请求（同时兼容 http:// 与 https:// 代理服务器）
+  const proxyPort = proxy.port ? Number(proxy.port) : proxy.protocol === 'https:' ? 443 : 80
   if (proxy.username || proxy.password) {
     const creds = Buffer.from(
       `${decodeURIComponent(proxy.username)}:${decodeURIComponent(proxy.password)}`,
     ).toString('base64')
     rawHeaders['proxy-authorization'] = `Basic ${creds}`
   }
+  const reqFn = proxy.protocol === 'https:' ? https.request : http.request
   return await new Promise<Response>((resolve, reject) => {
     let settled = false
     const onAbort = () => {
@@ -470,13 +471,14 @@ export async function fetchViaHttpConnectProxy(
     const cleanup = () => {
       init.signal?.removeEventListener('abort', onAbort)
     }
-    const req = http.request(
+    const req = reqFn(
       {
         host: proxy.hostname,
         port: proxyPort,
         path: url.toString(),
         method,
         headers: rawHeaders,
+        ...(proxy.protocol === 'https:' ? { rejectUnauthorized: true } : {}),
       },
       (res) => {
         settled = true
