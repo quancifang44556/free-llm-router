@@ -1,6 +1,6 @@
 {
   "name": "free-llm-router",
-  "version": "2.3.22",
+  "version": "2.3.23",
   "license": "MIT",
   "private": true,
   "type": "module",

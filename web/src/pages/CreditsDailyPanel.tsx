@@ -26,7 +26,12 @@ export function CreditsDailyPanel() {
   const [today, setToday] = useState(() => currentCstDate())
   const prevTodayRef = useRef(today)
   const [groupBy, setGroupBy] = useState<'model' | 'account'>('model')
-  const yesterday = currentCstDate(-1)
+  const yesterday = useMemo(() => {
+    const base = Date.parse(`${today}T00:00:00+08:00`)
+    return Number.isFinite(base)
+      ? new Date(base - 86_400_000 + 8 * 3_600_000).toISOString().slice(0, 10)
+      : currentCstDate(-1)
+  }, [today])
 
   // 每 60 秒检测 UTC+8 是否跨午夜；跨日后若用户正停留在旧的「今天」，自动推进到新的一天
   useEffect(() => {
