@@ -64,6 +64,81 @@ import {
   type ProviderCredential,
   type ProviderModel,
 } from './types.js'
+import {
+  TRAE_BILLING_HOST,
+  TRAE_BILLING_USAGE_PATH,
+  TRAE_ENTERPRISE_CONSOLE_HOST,
+  TRAE_UPLOAD_COMMIT_PATH,
+  TRAE_UPLOAD_URL_PATH,
+  TRAE_V5_CLIENT_CODE,
+  TRAE_V5_CLIENT_VERSION,
+  TRAE_V5_DEFAULT_INPUT_TOKENS,
+  TRAE_V5_DEFAULT_STALL_MS,
+  TRAE_V5_MODEL_ALIAS,
+  TRAE_V5_PATH,
+  buildTraeV5Request,
+  crc32Hex,
+  fetchTraeTurnBilling,
+  fitTraeV5Messages,
+  flattenTraeMessages,
+  isTraeAccessRejected,
+  isTraeNonRotatableV5Error,
+  mergeTraeBillingIntoUsage,
+  mergeV5Args,
+  mergeV5Value,
+  offeredTraeTools,
+  readTraeV5Events,
+  resetTraeImageUploadCacheForTest,
+  resolveTraeToolName,
+  sealV5,
+  traeV5Status,
+  unsealV5,
+  uploadTraeImage,
+  uploadTraeV5Images,
+  v3UploadHeaders,
+  v5EstimateTokens,
+  v5Headers,
+  v5UsageToOpenAi,
+  type BuiltTraeV5Request,
+  type TraeV5EnterpriseOption,
+} from './trae-v5.js'
+
+export {
+  TRAE_BILLING_HOST,
+  TRAE_BILLING_USAGE_PATH,
+  TRAE_ENTERPRISE_CONSOLE_HOST,
+  TRAE_UPLOAD_COMMIT_PATH,
+  TRAE_UPLOAD_URL_PATH,
+  TRAE_V5_CLIENT_CODE,
+  TRAE_V5_CLIENT_VERSION,
+  TRAE_V5_DEFAULT_INPUT_TOKENS,
+  TRAE_V5_DEFAULT_STALL_MS,
+  TRAE_V5_MODEL_ALIAS,
+  TRAE_V5_PATH,
+  buildTraeV5Request,
+  crc32Hex,
+  fetchTraeTurnBilling,
+  fitTraeV5Messages,
+  flattenTraeMessages,
+  isTraeAccessRejected,
+  isTraeNonRotatableV5Error,
+  mergeTraeBillingIntoUsage,
+  mergeV5Args,
+  mergeV5Value,
+  offeredTraeTools,
+  readTraeV5Events,
+  resetTraeImageUploadCacheForTest,
+  resolveTraeToolName,
+  sealV5,
+  traeV5Status,
+  unsealV5,
+  uploadTraeImage,
+  uploadTraeV5Images,
+  v3UploadHeaders,
+  v5EstimateTokens,
+  v5Headers,
+  v5UsageToOpenAi,
+}
 
 // ── 端点与产品常量（逐个对应源实现，勿凭空改） ──
 
@@ -358,6 +433,12 @@ export function traeSOLOHeaders(credential: ProviderCredential, stream: boolean)
   const deviceId = credential.extras.device_id ?? ''
   if (machineId.length > 0) headers['X-Machine-Id'] = machineId
   if (deviceId.length > 0) headers['X-Device-Id'] = deviceId
+  // 补齐 Trae CN 网关校验的 SDK 风控双头（Issue #2998：缺少任一即 403 code=4011 access_rejected [U002]）。
+  // 允许凭据 extras 透传抓包值；缺省时生成符合格式的双头。
+  const helios = credential.extras.x_helios ?? ''
+  const medusa = credential.extras.x_medusa ?? ''
+  headers['X-Helios'] = helios.length > 0 ? helios : `1:${randomHex(16)}:${randomHex(16)}`
+  headers['X-Medusa'] = medusa.length > 0 ? medusa : `m${randomHex(16)}`
   return headers
 }
 
@@ -515,6 +596,16 @@ function parseCredential(input: unknown): ProviderCredential {
   const nickname = pickString(root, ['nickname', 'nick_name', 'screen_name', 'screenName', 'name'])
     || 'TRAE'
 
+  const extras: Record<string, string> = { machine_id: machineId, device_id: deviceId }
+  const enterpriseId = pickString(root, ['enterprise_id', 'enterpriseId', 'tenant_id', 'tenantId'])
+  if (enterpriseId !== '') extras.enterprise_id = enterpriseId
+  const apiHost = pickString(root, ['api_host', 'apiHost', 'console_host', 'consoleHost', 'api', 'host'])
+  if (apiHost !== '') extras.api_host = apiHost
+  const xHelios = pickString(root, ['x_helios', 'xHelios'])
+  if (xHelios !== '') extras.x_helios = xHelios
+  const xMedusa = pickString(root, ['x_medusa', 'xMedusa'])
+  if (xMedusa !== '') extras.x_medusa = xMedusa
+
   return {
     provider: 'trae',
     uid: userId,
@@ -522,7 +613,7 @@ function parseCredential(input: unknown): ProviderCredential {
     refreshToken: pickString(root, ['refresh_token', 'refreshToken']),
     expiresAt: pickExpiresAt(root),
     nickname,
-    extras: { machine_id: machineId, device_id: deviceId },
+    extras,
   }
 }
 
@@ -816,7 +907,11 @@ interface TraeSSEEvent {
  * data:{"code":4008,"message":"quota exceeded"}
  * ```
  */
-export function parseTraeSSELine(eventName: string, dataLine: string): TraeSSEEvent | undefined {
+export function parseTraeSSELine(
+  eventName: string,
+  dataLine: string,
+  offeredToolNames?: readonly string[],
+): TraeSSEEvent | undefined {
   const event = eventName.trim()
   if (dataLine.length === 0) return { event }
 
@@ -834,7 +929,7 @@ export function parseTraeSSELine(eventName: string, dataLine: string): TraeSSEEv
       if (typeof raw.response === 'string') ev.response = raw.response
       if (typeof raw.reasoning_content === 'string') ev.reasoningContent = raw.reasoning_content
       if (raw.tool_calls !== null && raw.tool_calls !== undefined && Array.isArray(raw.tool_calls)) {
-        ev.toolCalls = normalizeTraeToolCalls(raw.tool_calls)
+        ev.toolCalls = normalizeTraeToolCalls(raw.tool_calls, offeredToolNames)
       }
       break
     case 'token_usage':
@@ -859,8 +954,10 @@ export function parseTraeSSELine(eventName: string, dataLine: string): TraeSSEEv
  *
  * `function_call` → `function`，并清掉 SOLO 专属字段（`namespace` /
  * `partial_arguments`）—— 它们不是 OpenAI 字段，透传给客户端会污染工具调用。
+ * 当调用方提供 `offeredToolNames` 时，同时经过中文安全解析 {@link resolveTraeToolName}，
+ * 防止「写入」被误匹配为已声明的「读取」（Magpie 0.2.95）。
  */
-function normalizeTraeToolCalls(calls: unknown[]): unknown[] {
+function normalizeTraeToolCalls(calls: unknown[], offeredToolNames?: readonly string[]): unknown[] {
   return calls.map((call) => {
     if (typeof call !== 'object' || call === null) return call
     const c = { ...(call as Record<string, unknown>) }
@@ -872,6 +969,9 @@ function normalizeTraeToolCalls(calls: unknown[]): unknown[] {
       const fn = c.function as Record<string, unknown>
       delete fn.namespace
       delete fn.partial_arguments
+      if (typeof fn.name === 'string' && fn.name !== '' && offeredToolNames !== undefined && offeredToolNames.length > 0) {
+        fn.name = resolveTraeToolName(fn.name, offeredToolNames, { loose: false }) ?? fn.name
+      }
     }
     return c
   })
@@ -953,7 +1053,10 @@ function toOpenAiUsage(usage: Record<string, unknown>): Record<string, unknown> 
  * 收尾 —— 那正是「模型干净地停止、无任何报错」这一最糟的失败形态
  * （`trae-adapter.ts:1452-1462` 的 `sawAnyUpstreamEvent` 判据）。
  */
-export function createSoloToOpenAiTransform(model: string): TransformStream<Uint8Array, Uint8Array> {
+export function createSoloToOpenAiTransform(
+  model: string,
+  offeredToolNames?: readonly string[],
+): TransformStream<Uint8Array, Uint8Array> {
   const encoder = new TextEncoder()
   const decoder = new TextDecoder()
   // 帧 id 在整条流里保持一致：OpenAI 客户端按 id 归组 chunk。
@@ -969,7 +1072,7 @@ export function createSoloToOpenAiTransform(model: string): TransformStream<Uint
 
   /** 处理一个已完整到达的事件（event 行 + data 行均已收齐）。 */
   const emitEvent = (controller: TransformStreamDefaultController<Uint8Array>): void => {
-    const ev = parseTraeSSELine(currentEvent, currentData)
+    const ev = parseTraeSSELine(currentEvent, currentData, offeredToolNames)
     currentEvent = ''
     currentData = ''
     if (ev === undefined) return
@@ -1089,31 +1192,386 @@ export function traeStreamErrorMessage(code: number, message: string, model: str
         ? '（参数无效：通常是该模型不属于当前对话通道，可换一个模型试试）'
         : code === 2001
           ? '（会话上下文或促销模型校验失败，请确认 session_id 有效）'
-          : code === 4027
-            ? '（工具 Schema 校验失败：tools[].function.parameters 根节点须为 type=object）'
-            : code === 4011
-              ? '（触发高频限流 4011，可自动退避换号重试）'
-              : ''
+          : code === 4026
+            ? '（上下文过长超出 v5 约 190k 压缩阈值，请缩短对话历史）'
+            : code === 4027
+              ? '（工具 Schema 校验失败：tools[].function.parameters 根节点须为 type=object）'
+              : code === 5900000
+                ? '（v5 通道路由或模型配置不匹配，已尝试可用通道仍被拒绝）'
+                : code === 4011
+                  ? (/access_rejected/i.test(message)
+                    ? '（Trae CN 客户端渠道拦截 4011 access_rejected，并非高频限流；等待、换号或重新登录均无效，请通过 v5/generate 通道请求或切换其他供应商）'
+                    : '（请求被 Trae 拒绝 4011，非普通高频限流；若持续出现请优先走 v5/generate 通道）')
+                  : ''
   return `trae: 模型 ${model} 返回错误 code=${code}：${message}${hint}`
 }
 
-// ── 对话 ──
+// ── 对话（v5/generate 优先 + 5900000 通道降级 + 404 回退 v3 SOLO） ──
+
+/** 运行时可覆盖项（仅供单测注入无延迟账单等待或自定义停滞阈值，严禁使用 process.env）。 */
+interface TraeV5RuntimeOverrides {
+  billingHost?: string
+  billingWaitMs?: number
+  billingSettleDelaysMs?: readonly number[]
+  stallMs?: number
+  inputTokenBudget?: number
+}
+
+let v5RuntimeOverrides: TraeV5RuntimeOverrides = {}
+
+/** 仅供单测注入 v5 运行时超时/账单等待参数（传空对象恢复默认）。 */
+export function setTraeV5RuntimeOverridesForTest(overrides: TraeV5RuntimeOverrides): void {
+  v5RuntimeOverrides = { ...overrides }
+}
+
+/** 仅供单测重置进程内模型目录、通道映射与图片上传缓存。 */
+export function resetTraeRuntimeCachesForTest(): void {
+  cachedModels = undefined
+  cachedModelsAt = 0
+  cachedModelsHost = ''
+  channelBackfillAt = 0
+  cachedModelChannels.clear()
+  cachedModelMeta.clear()
+  resetTraeImageUploadCacheForTest()
+  v5RuntimeOverrides = {}
+}
+
+/** 模型路由元信息（支撑 v5 多通道回退、多模态能力与企业内置模型路由）。 */
+interface TraeModelRouteMeta {
+  channels: string[]
+  multimodal?: boolean
+  enterprise?: {
+    configName: string
+    provider: string
+  }
+}
+
+const cachedModelMeta = new Map<string, TraeModelRouteMeta>()
 
 /**
- * 发起对话，返回**已转成 OpenAI SSE 的流式响应**。
+ * 解析企业（SaaS）席位的控制台基址。
  *
- * ⚠️ 这是三个适配器里**唯一**一个不返回上游原始 `Response` 的：因为上游是
- * SOLO 自定义事件流，若不转换，共享网关的逐帧透传会把 SOLO 事件直接吐给
- * OpenAI 客户端（客户端只会看到一堆无法解析的帧）。转换必须**流式**完成
- * —— 见 {@link createSoloToOpenAiTransform}。
+ * - 凭据若显式带企业 `api_host`（非默认 `trae-api-cn.mchost.guru`），优先使用；
+ * - 若凭据含 `enterprise_id` 且未指定其他 host，使用 `https://console.enterprise.trae.cn`；
+ * - 个人账号返回空串（走 `api5-normal.mchost.guru`）。
+ */
+export function resolveTraeEnterpriseConsoleHost(credential: ProviderCredential): string {
+  const rawHost = (credential.extras.api_host ?? '').trim().replace(/\/+$/, '')
+  if (rawHost !== '' && /^https?:\/\//i.test(rawHost) && rawHost !== TRAE_AGENT_HOST) {
+    return rawHost
+  }
+  if ((credential.extras.enterprise_id ?? '').trim() !== '') {
+    return TRAE_ENTERPRISE_CONSOLE_HOST
+  }
+  return ''
+}
+
+function buildV5RefusalResponse(input: {
+  status: number
+  code: string | number | null
+  message: string
+  model: string
+  channelsTried: readonly string[]
+  host: string
+  enterprise: boolean
+}): Response {
+  const kind = input.enterprise ? 'enterprise built-in model' : 'model'
+  const hostLabel = input.host.replace(/^https?:\/\//i, '')
+  const codeText = input.code !== null && input.code !== '' ? ` (code ${String(input.code)})` : ''
+  const fullMessage = `Trae CN: ${input.message}${codeText}; ${kind} ${input.model} asked through ${input.channelsTried.join(', ')} on ${hostLabel}`
+  return new Response(
+    JSON.stringify({
+      ...(input.code === null ? {} : { code: input.code }),
+      message: fullMessage,
+      error: { message: fullMessage, type: 'upstream_error', ...(input.code === null ? {} : { code: input.code }) },
+    }),
+    {
+      status: input.status,
+      headers: { 'content-type': 'application/json; charset=utf-8' },
+    },
+  )
+}
+
+function parseJsonErrorEnvelope(text: string): { code: string | number | null; message: string } {
+  try {
+    const parsed = JSON.parse(text) as Record<string, unknown>
+    const rawCode = parsed.code ?? (parsed.error as Record<string, unknown> | undefined)?.code
+    const code = typeof rawCode === 'number' || typeof rawCode === 'string' ? rawCode : null
+    const rawMsg = parsed.message ?? parsed.msg ?? (parsed.error as Record<string, unknown> | undefined)?.message
+    const message = typeof rawMsg === 'string' && rawMsg.trim() !== '' ? rawMsg.trim() : text.trim().slice(0, 300)
+    return { code, message }
+  } catch {
+    return { code: null, message: text.trim().slice(0, 300) }
+  }
+}
+
+/**
+ * 发起对话，优先走 Trae CN `v5/generate` 通道，并返回已转成 OpenAI SSE 的流式响应：
  *
- * ⚠️ 通道选择：`cachedModelChannels` 里记录了该模型所属的通道
- * （**同一模型只在列出它的通道里可调用**，发错通道 → 流内 `4001`）。
- * 映射**未知**时（冷启动、或该账号从未列过模型）会先做一次惰性补齐
- * —— 见 {@link resolveChannel}；补齐仍拿不到才回退 `TRAE_FUNCTION`。
+ * 1. 按模型路由元数据（经 {@link resolveChannel} 惰性补齐）确定候选通道，v5 下 `solo_agent` 优先；
+ * 2. 若请求含内联图片且模型支持视觉，先经 `uploadTraeV5Images` 上传一次（失败时文本标注不可见，不静默丢图）；
+ * 3. 企业内置模型（`config_source: 2`）发往企业控制台 host 并携带 `config_source=2`/`is_custom_model=true`/`provider`；
+ * 4. 遇到 `500 code 5900000`（或首帧 `5900000`）自动切换到下一个列出该模型的通道；
+ * 5. 遇到 `404`（旧主机或仅部署 v3 的兼容环境）自动回退到 v3 `llm_utils_chat`（已补齐 `X-Helios` + `X-Medusa` 双头）；
+ * 6. 流结束时按 `user_message_id` 读取商业 settled record，合并真实 `prompt_tokens_details.cached_tokens` 与 `credit`/`credits`。
  */
 async function chat(credential: ProviderCredential, request: ChatRequest): Promise<Response> {
-  const channel = await resolveChannel(credential, request.model, request.signal)
+  const clientSignal = request.signal
+  const channel = await resolveChannel(credential, request.model, clientSignal)
+  const meta = cachedModelMeta.get(request.model)
+  const offeredToolNames = offeredTraeTools(request.body).map((t) => t.name)
+
+  // 解析企业内置模型元信息（双胞胎 id 如 `aliyuncs//kimi-k3.1-pro` 还原裸名 `kimi-k3.1-pro`）
+  let wireModel = request.model
+  let enterpriseOption: TraeV5EnterpriseOption | null = null
+  if (meta?.enterprise !== undefined) {
+    wireModel = meta.enterprise.configName
+    enterpriseOption = {
+      provider: meta.enterprise.provider,
+      host: resolveTraeEnterpriseConsoleHost(credential),
+    }
+  }
+
+  // 组织候选通道列表：v5 下若该模型支持 solo_agent（或未拉到明确目录），优先尝试 solo_agent
+  const baseChannels = meta !== undefined && meta.channels.length > 0 ? [...meta.channels] : [channel]
+  const v5Channels = baseChannels.includes('solo_agent')
+    ? ['solo_agent', ...baseChannels.filter((c) => c !== 'solo_agent')]
+    : (meta === undefined && channel !== 'solo_agent' ? ['solo_agent', channel] : baseChannels)
+  const uniqueV5Channels = [...new Set(v5Channels)]
+
+  const sees = meta?.multimodal !== false
+  const billingHost = v5RuntimeOverrides.billingHost ?? TRAE_BILLING_HOST
+
+  // 图片本轮只上传一次；失败时降级为空 Map（文本自动标记图片不可见，不中断对话）
+  let v5ImageIds: Map<string, string> | null = null
+  if (sees) {
+    try {
+      const uploaded = await uploadTraeV5Images(credential, request.body.messages, {
+        appId: TRAE_APP_ID,
+        billingHost,
+        signal: clientSignal,
+      })
+      if (uploaded.size > 0) v5ImageIds = uploaded
+    } catch (error) {
+      if (clientSignal.aborted) throw error
+      v5ImageIds = new Map()
+    }
+  }
+
+  let v5Absent = false
+  const triedChannels: string[] = []
+  let lastV5Refusal: Response | undefined
+
+  for (let i = 0; i < uniqueV5Channels.length; i++) {
+    const fn = uniqueV5Channels[i]!
+    triedChannels.push(fn)
+    const v5Req: BuiltTraeV5Request | null = await buildTraeV5Request(
+      request.body,
+      credential,
+      wireModel,
+      {
+        appId: TRAE_APP_ID,
+        billingHost,
+        sees,
+        imageIds: v5ImageIds,
+        fn,
+        enterprise: enterpriseOption,
+        ...(v5RuntimeOverrides.inputTokenBudget === undefined
+          ? {}
+          : { inputTokenBudget: v5RuntimeOverrides.inputTokenBudget }),
+      },
+    )
+    if (v5Req === null) {
+      v5Absent = true
+      break
+    }
+
+    let upstream: Response
+    try {
+      upstream = await withFirstFrameTimeout('TRAE', clientSignal, (signal) =>
+        fetch(v5Req.url, {
+          method: 'POST',
+          headers: v5Req.headers,
+          body: v5Req.body,
+          signal,
+        }),
+      )
+    } catch (error) {
+      if (isFirstFrameTimeout(error)) throw error
+      throw new ProviderError({
+        provider: 'trae',
+        message: `TRAE v5 请求失败（网络层）：${error instanceof Error ? error.message : String(error)}`,
+        retryable: true,
+      })
+    }
+
+    // 404：目标主机无 v5/generate 端点，整轮仅探测一次，立即回退到 v3 llm_utils_chat
+    if (upstream.status === 404) {
+      await upstream.body?.cancel().catch(() => {})
+      v5Absent = true
+      break
+    }
+
+    if (!upstream.ok || upstream.body === null) {
+      const text = await upstream.text().catch(() => '')
+      const parsed = parseJsonErrorEnvelope(text)
+      const isRouteMismatch = String(parsed.code ?? '') === '5900000'
+      if (isRouteMismatch && i + 1 < uniqueV5Channels.length) {
+        continue
+      }
+      // 保留 401/403/4011 等原始语义供网关分类；其余补充实际请求的 host 与企业模型标识
+      if (upstream.status === 401 || isTraeAccessRejected(upstream.status, text)) {
+        return new Response(text, {
+          status: upstream.status,
+          headers: { 'content-type': upstream.headers.get('content-type') ?? 'application/json; charset=utf-8' },
+        })
+      }
+      lastV5Refusal = buildV5RefusalResponse({
+        status: traeV5Status(parsed.code, upstream.status),
+        code: parsed.code,
+        message: parsed.message || `HTTP ${upstream.status}`,
+        model: request.model,
+        channelsTried: triedChannels,
+        host: v5Req.host,
+        enterprise: v5Req.enterprise,
+      })
+      if (!isRouteMismatch) return lastV5Refusal
+      continue
+    }
+
+    // 驱动 v5 代理流并预读首个事件（若首帧即报 5900000 可立即切换下一通道；4026/V5_STALL 直接回 HTTP 400）
+    const gen = readTraeV5Events(upstream.body, {
+      credential,
+      appId: TRAE_APP_ID,
+      v5: v5Req,
+      req: request.body,
+      signal: clientSignal,
+      ...(v5RuntimeOverrides.stallMs === undefined ? {} : { stallMs: v5RuntimeOverrides.stallMs }),
+    })
+
+    const first = await gen.next()
+    if (!first.done && first.value.event === 'error') {
+      const errCode = first.value.data.code
+      const errMsg = first.value.data.message
+      if (String(errCode ?? '') === '5900000' && i + 1 < uniqueV5Channels.length) {
+        continue
+      }
+      return buildV5RefusalResponse({
+        status: traeV5Status(errCode, 502),
+        code: errCode,
+        message: errMsg,
+        model: request.model,
+        channelsTried: triedChannels,
+        host: v5Req.host,
+        enterprise: v5Req.enterprise,
+      })
+    }
+
+    const encoder = new TextEncoder()
+    const streamId = `chatcmpl-${crypto.randomUUID().replaceAll('-', '')}`
+    const modelForOut = request.model
+
+    const sseStream = new ReadableStream<Uint8Array>({
+      async start(controller) {
+        let pendingUsage: Record<string, unknown> | undefined
+        let emittedDone = false
+
+        const handleEvent = async (ev: Awaited<ReturnType<typeof gen.next>>['value']): Promise<void> => {
+          if (ev === undefined) return
+          if (ev.event === 'output') {
+            const delta: Record<string, unknown> = {}
+            if (ev.data.response !== undefined && ev.data.response.length > 0) delta.content = ev.data.response
+            if (ev.data.reasoning_content !== undefined && ev.data.reasoning_content.length > 0) {
+              delta.reasoning_content = ev.data.reasoning_content
+            }
+            if (ev.data.tool_calls !== undefined && ev.data.tool_calls.length > 0) {
+              delta.tool_calls = ev.data.tool_calls
+            }
+            if (Object.keys(delta).length > 0) {
+              controller.enqueue(encoder.encode(buildOpenAIChunk(streamId, modelForOut, delta)))
+            }
+            return
+          }
+          if (ev.event === 'token_usage') {
+            pendingUsage = v5UsageToOpenAi(ev.data)
+            return
+          }
+          if (ev.event === 'error') {
+            emittedDone = true
+            const codeNum = typeof ev.data.code === 'number'
+              ? ev.data.code
+              : (typeof ev.data.code === 'string' && /^\d+$/.test(ev.data.code) ? Number(ev.data.code) : -1)
+            const msg = codeNum >= 0
+              ? traeStreamErrorMessage(codeNum, ev.data.message, modelForOut)
+              : `trae: 模型 ${modelForOut} v5 错误${ev.data.code ? ` (${String(ev.data.code)})` : ''}：${ev.data.message}`
+            controller.enqueue(encoder.encode(buildOpenAIErrorChunk(msg)))
+            controller.enqueue(encoder.encode(OPENAI_DONE))
+            return
+          }
+          if (ev.event === 'done') {
+            emittedDone = true
+            if (pendingUsage !== undefined) {
+              const bill = await fetchTraeTurnBilling(credential, v5Req.userMessageId, {
+                usage: {
+                  prompt_tokens: Number(pendingUsage.prompt_tokens) || 0,
+                  completion_tokens: Number(pendingUsage.completion_tokens) || 0,
+                },
+                billingHost,
+                signal: clientSignal,
+                ...(v5RuntimeOverrides.billingWaitMs === undefined ? {} : { waitMs: v5RuntimeOverrides.billingWaitMs }),
+                ...(v5RuntimeOverrides.billingSettleDelaysMs === undefined
+                  ? {}
+                  : { settleDelaysMs: v5RuntimeOverrides.billingSettleDelaysMs }),
+              }).catch(() => null)
+              mergeTraeBillingIntoUsage(pendingUsage, bill)
+            }
+            controller.enqueue(
+              encoder.encode(buildOpenAIChunk(streamId, modelForOut, {}, ev.data.finish_reason || 'stop', pendingUsage)),
+            )
+            controller.enqueue(encoder.encode(OPENAI_DONE))
+          }
+        }
+
+        try {
+          if (!first.done) await handleEvent(first.value)
+          while (!emittedDone) {
+            const next = await gen.next()
+            if (next.done) break
+            await handleEvent(next.value)
+          }
+          if (!emittedDone) {
+            controller.enqueue(encoder.encode(buildOpenAIChunk(streamId, modelForOut, {}, 'stop', pendingUsage)))
+            controller.enqueue(encoder.encode(OPENAI_DONE))
+          }
+        } catch (err) {
+          if (!clientSignal.aborted) {
+            const errText = err instanceof Error ? err.message : String(err)
+            controller.enqueue(encoder.encode(buildOpenAIErrorChunk(`trae v5 流式中断：${errText}`)))
+            controller.enqueue(encoder.encode(OPENAI_DONE))
+          }
+        } finally {
+          controller.close()
+        }
+      },
+      async cancel() {
+        await gen.return(undefined).catch(() => {})
+      },
+    })
+
+    return new Response(sseStream, {
+      status: 200,
+      headers: {
+        'content-type': 'text/event-stream; charset=utf-8',
+        'cache-control': 'no-cache, no-store',
+        connection: 'keep-alive',
+        'x-accel-buffering': 'no',
+      },
+    })
+  }
+
+  if (!v5Absent && lastV5Refusal !== undefined) return lastV5Refusal
+
+  // ── v3 SOLO 回退路径（目标主机无 v5/generate 端点或返回 404 时） ──
   const body: Record<string, unknown> = transformToSOLOBody(request.body, channel)
   // 输出额度收敛到安全上限（见 TRAE_MAX_COMPLETION_TOKENS 的说明）。
   const requested = readNumber(body, 'max_tokens')
@@ -1123,7 +1581,7 @@ async function chat(credential: ProviderCredential, request: ChatRequest): Promi
 
   let upstream: Response
   try {
-    upstream = await withFirstFrameTimeout('TRAE', request.signal, (signal) =>
+    upstream = await withFirstFrameTimeout('TRAE', clientSignal, (signal) =>
       fetch(`${TRAE_AGENT_HOST}${TRAE_CHAT_PATH}`, {
         method: 'POST',
         headers: traeSOLOHeaders(credential, true),
@@ -1149,7 +1607,7 @@ async function chat(credential: ProviderCredential, request: ChatRequest): Promi
   if (!upstream.ok || upstream.body === null) return upstream
 
   // 上游是 SOLO 自定义 SSE：用 TransformStream 边收边转，绝不整包缓冲。
-  const transformed = upstream.body.pipeThrough(createSoloToOpenAiTransform(request.model))
+  const transformed = upstream.body.pipeThrough(createSoloToOpenAiTransform(request.model, offeredToolNames))
   return new Response(transformed, {
     status: 200,
     headers: {
@@ -1318,9 +1776,10 @@ async function resolveChannel(
   return TRAE_FUNCTION
 }
 
-/** 目录缓存（isolate 内存；Workers 没有持久磁盘）。 */
+/** 目录缓存（isolate 内存；Workers 没有持久磁盘，按 host 隔离个人/企业控制台）。 */
 let cachedModels: ProviderModel[] | undefined
 let cachedModelsAt = 0
+let cachedModelsHost = ''
 const MODEL_CACHE_TTL_MS = 30 * 60 * 1000
 
 /**
@@ -1345,11 +1804,14 @@ const MODEL_CACHE_TTL_MS = 30 * 60 * 1000
  */
 async function listModels(credential: ProviderCredential, signal: AbortSignal): Promise<ProviderModel[]> {
   const now = Date.now()
-  if (cachedModels !== undefined && now - cachedModelsAt < MODEL_CACHE_TTL_MS) return cachedModels
+  const listHost = resolveTraeEnterpriseConsoleHost(credential) || TRAE_AGENT_HOST
+  if (cachedModels !== undefined && cachedModelsHost === listHost && now - cachedModelsAt < MODEL_CACHE_TTL_MS) {
+    return cachedModels
+  }
 
   let payload: unknown
   try {
-    const res = await fetch(`${TRAE_AGENT_HOST}${TRAE_BATCH_MODELS_PATH}`, {
+    const res = await fetch(`${listHost}${TRAE_BATCH_MODELS_PATH}`, {
       method: 'POST',
       headers: traeSOLOHeaders(credential, false),
       body: JSON.stringify({
@@ -1384,9 +1846,24 @@ async function listModels(credential: ProviderCredential, signal: AbortSignal): 
   const models = parseBatchModelList(payload)
   if (models.length === 0) return fallbackModels()
 
-  // 记录通道归属，供 chat 选择正确的 `function`。
+  // 记录通道归属与企业内置模型路由元信息，供 chat 选对 function 与 console host。
   for (const model of models) {
     if (model.channel !== undefined) cachedModelChannels.set(model.id, model.channel)
+    const channels = model.channels !== undefined && model.channels.length > 0
+      ? model.channels
+      : (model.channel !== undefined ? [model.channel] : [])
+    cachedModelMeta.set(model.id, {
+      channels,
+      ...(model.multimodal === undefined ? {} : { multimodal: model.multimodal }),
+      ...(model.configSource === 2
+        ? {
+          enterprise: {
+            configName: model.wireConfigName ?? model.id,
+            provider: model.enterpriseProvider ?? '',
+          },
+        }
+        : {}),
+    })
   }
 
   const providerModels: ProviderModel[] = models.map((model) => ({
@@ -1408,6 +1885,7 @@ async function listModels(credential: ProviderCredential, signal: AbortSignal): 
 
   cachedModels = providerModels
   cachedModelsAt = now
+  cachedModelsHost = listHost
   return providerModels
 }
 
@@ -1438,10 +1916,18 @@ function fallbackModels(): ProviderModel[] {
 }
 
 /** 解析出的远端模型条目。 */
-interface TraeRemoteModel {
+export interface TraeRemoteModel {
   id: string
   name: string
   channel?: string
+  /** 列出该模型的全部可用对话通道（按 `TRAE_CHANNELS` 排序去重，供 v5 5900000 降级切换）。 */
+  channels?: string[]
+  /** 模型配置来源：`1` = Trae 官方预设，`2` = 企业（SaaS）内置模型（Issue #3042）。 */
+  configSource?: number
+  /** 企业内置模型的真实供应商标识（来自 `entry.provider` 或 `model_detail_list[].provider`）。 */
+  enterpriseProvider?: string
+  /** 发往上游的裸 `config_name`（与预设同名双胞胎时 `id` 为 `provider//name`，此字段保存裸名）。 */
+  wireConfigName?: string
   contextWindow?: number
   maxOutputTokens?: number
   multimodal?: boolean
@@ -1462,11 +1948,13 @@ interface TraeRemoteModel {
 
 /**
  * 解析 `batch_get_detail_param` 响应并合并同名条目
- * （`trae.ts:1191-1262`）。
+ * （`trae.ts:1191-1262` + Magpie 0.2.101 企业内置模型双胞胎规则）。
  *
  * 响应形状：`{ function_configs: [{ function, config_info_list: [...] }, …] }`
  * —— **每个 function 各自一套模型目录**。
- * 仅保留 {@link TRAE_CHANNELS} 可用通道中的条目，并过滤下线、隐藏、自定义与非 `chat_completion` 模型。
+ * 仅保留 {@link TRAE_CHANNELS} 可用通道中的条目，并过滤下线、隐藏、非 `chat_completion`
+ * 以及个人自绑 `is_custom_model`（`config_source !== 2`）模型；
+ * 企业内置模型（`config_source === 2`）予以保留，并在与预设同名时采用 `provider//name` 区分。
  */
 export function parseBatchModelList(payload: unknown): TraeRemoteModel[] {
   if (typeof payload !== 'object' || payload === null) return []
@@ -1479,8 +1967,11 @@ export function parseBatchModelList(payload: unknown): TraeRemoteModel[] {
     return index < 0 ? Number.MAX_SAFE_INTEGER : index
   }
 
-  const byId = new Map<string, TraeRemoteModel>()
+  // 按 `(config_name, isEnterprise)` 分别合并，避免同名的预设与企业内置模型相互吞噬
+  const byBucket = new Map<string, TraeRemoteModel>()
   const chosenRank = new Map<string, number>()
+  const bucketChannels = new Map<string, Set<string>>()
+  const presetNames = new Set<string>()
 
   for (const group of groups) {
     if (typeof group !== 'object' || group === null) continue
@@ -1501,29 +1992,56 @@ export function parseBatchModelList(payload: unknown): TraeRemoteModel[] {
       if (model.isEnabled === false) continue
       if (model.isOffline === true) continue
       if (model.isHidden === true) continue
-      // `is_custom_model === true` 的条目需用户在 IDE 内自行绑定供应商，
-      // 本插件必然调不通（实测 5/5 全部回 4001）。
-      if (model.isCustomModel === true) continue
+      // 个人自绑的 `is_custom_model === true`（config_source !== 2）本插件无法调通；
+      // 企业内置模型（config_source === 2）在控制台 v5 通道可用（Issue #3042）。
+      const isEnterprise = model.configSource === 2
+      if (model.isCustomModel === true && !isEnterprise) continue
 
-      const incumbent = byId.get(model.id)
+      if (!isEnterprise) presetNames.add(model.id)
+      const bucketKey = isEnterprise ? `ent:${model.enterpriseProvider ?? ''}:${model.id}` : `preset:${model.id}`
+      let chSet = bucketChannels.get(bucketKey)
+      if (chSet === undefined) {
+        chSet = new Set<string>()
+        bucketChannels.set(bucketKey, chSet)
+      }
+      if (model.channel !== undefined) chSet.add(model.channel)
+
+      const incumbent = byBucket.get(bucketKey)
       if (incumbent === undefined) {
-        byId.set(model.id, model)
-        chosenRank.set(model.id, rankOf(model.channel))
+        byBucket.set(bucketKey, model)
+        chosenRank.set(bucketKey, rankOf(model.channel))
         continue
       }
       // 规则 1：空档位不得覆盖有档位。
       if (incumbent.hasReasoningOptions && !model.hasReasoningOptions) continue
       // 规则 2：两侧都有档位时按通道优先级取靠前者。
       if (incumbent.hasReasoningOptions && model.hasReasoningOptions) {
-        const current = chosenRank.get(model.id) ?? Number.MAX_SAFE_INTEGER
+        const current = chosenRank.get(bucketKey) ?? Number.MAX_SAFE_INTEGER
         if (current !== Number.MAX_SAFE_INTEGER && rankOf(model.channel) >= current) continue
       }
       // 规则 3：其余情形沿用「后覆盖前」。
-      byId.set(model.id, model)
-      chosenRank.set(model.id, rankOf(model.channel))
+      byBucket.set(bucketKey, model)
+      chosenRank.set(bucketKey, rankOf(model.channel))
     }
   }
-  return [...byId.values()]
+
+  const out: TraeRemoteModel[] = []
+  for (const [bucketKey, model] of byBucket.entries()) {
+    const channels = [...(bucketChannels.get(bucketKey) ?? [])].sort((a, b) => rankOf(a) - rankOf(b))
+    const isEnterprise = model.configSource === 2
+    const bareName = model.id
+    // 与预设重名的企业内置模型使用 `provider//config_name` 消歧，无重名则保持裸名
+    const finalId = isEnterprise && presetNames.has(bareName)
+      ? `${(model.enterpriseProvider ?? '').trim() || 'enterprise'}//${bareName}`
+      : bareName
+    out.push({
+      ...model,
+      id: finalId,
+      ...(isEnterprise ? { wireConfigName: bareName } : {}),
+      ...(channels.length > 0 ? { channels } : {}),
+    })
+  }
+  return out
 }
 
 /**
@@ -1561,6 +2079,15 @@ function parseConfigEntry(
   const contextWindow = readContextWindow(entry)
   const maxOutputTokens = readDetailMaxTokens(entry)
   const priceFactor = readConsumptionRate(entry)
+  const configSource = readNumber(entry, 'config_source')
+  const enterpriseProvider = readEnterpriseProvider(entry)
+  const statusBool = readBoolean(entry, 'status')
+  const configSwitch = readBoolean(entry, 'config_switch')
+  const isEnabled = configSwitch === false || statusBool === false
+    ? false
+    : (configSwitch ?? statusBool)
+  const isCustomModel = readBoolean(entry, 'is_custom_model')
+    ?? (display === undefined ? undefined : readBoolean(display, 'is_custom_model'))
   const statusStr = readString(entry, 'status').toLowerCase()
   const isHidden =
     readBoolean(entry, 'is_invisible_to_user') === true
@@ -1580,15 +2107,13 @@ function parseConfigEntry(
     id,
     name,
     ...(channel === undefined ? {} : { channel }),
+    ...(configSource === undefined ? {} : { configSource }),
+    ...(enterpriseProvider === '' ? {} : { enterpriseProvider }),
     ...(contextWindow === undefined ? {} : { contextWindow }),
     ...(maxOutputTokens === undefined ? {} : { maxOutputTokens }),
     ...(display === undefined ? {} : { multimodal: readBoolean(display, 'multimodal') === true }),
-    ...(display === undefined
-      ? {}
-      : { isCustomModel: readBoolean(display, 'is_custom_model') }),
-    ...(readBoolean(entry, 'config_switch') === undefined
-      ? {}
-      : { isEnabled: readBoolean(entry, 'config_switch') }),
+    ...(isCustomModel === undefined ? {} : { isCustomModel }),
+    ...(isEnabled === undefined ? {} : { isEnabled }),
     ...(isHidden ? { isHidden: true } : {}),
     ...(isOffline ? { isOffline: true } : {}),
     ...(readString(entry, 'usage').length > 0 ? { usage: readString(entry, 'usage') } : {}),
@@ -1597,6 +2122,18 @@ function parseConfigEntry(
     ...(priceFactor === undefined ? {} : { priceFactor }),
     hasReasoningOptions,
   }
+}
+
+/** 提取企业内置模型的 `provider`（优先顶层，其次 `model_detail_list` 中 `__dev` 或首条）。 */
+function readEnterpriseProvider(entry: Record<string, unknown>): string {
+  const top = readString(entry, 'provider').trim()
+  if (top !== '') return top
+  const raw = entry.model_detail_list
+  if (!Array.isArray(raw) || raw.length === 0) return ''
+  const details = raw.filter((item): item is Record<string, unknown> => typeof item === 'object' && item !== null)
+  const preferred = details.find((item) => readString(item, 'model_name').endsWith('__dev'))
+  const chosen = preferred ?? details.find((item) => readString(item, 'provider').trim() !== '')
+  return chosen === undefined ? '' : readString(chosen, 'provider').trim()
 }
 
 /**
@@ -2763,14 +3300,18 @@ export const traeProvider: Provider = {
   refresh,
   /**
    * 换号判据：
-   * - 429（软限流）/ 402 / 401 / 403 值得换号；
-   * - **400 也值得换号** —— TRAE 把「该账号在该模型上不可用」（1005 Plan 权益
-   *   不足、4008 积分耗尽）以 400 + 业务码下发，另一个账号可能仍有额度
-   *   （`trae-errors.ts:133` 的 `shouldRotateTraeAccount` 覆盖了 hard-plan /
-   *   quota-exceeded / session-dead / not-found）。
+   * - HTTP 403 `4011` 或含 `access_rejected`（如 `[U002]`）是 Trae CN 客户端渠道校验拦截，
+   *   **绝不是**可无限轮换的高频限流（Magpie #2998），直接返回 `false`；
+   * - v5 `4026`（上下文超限）与 `V5_STALL`（模型无进展停滞）换号必然同样失败，返回 `false`；
+   * - 429 / 402 / 401 / 常规 403 / 400（1005 权益不足、4008 积分耗尽）及非 access_rejected 的
+   *   瞬时 4011 允许换号。
    */
   shouldRotate(status: number, bodyText?: string): boolean {
-    if (bodyText !== undefined && /\b4011\b/.test(bodyText)) return true
+    if (bodyText !== undefined) {
+      if (isTraeAccessRejected(status, bodyText)) return false
+      if (isTraeNonRotatableV5Error(bodyText)) return false
+      if (/\b4011\b/.test(bodyText)) return true
+    }
     return status === 429 || status === 402 || status === 401 || status === 403 || status === 400
   },
 }

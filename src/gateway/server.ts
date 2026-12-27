@@ -96,6 +96,7 @@ import {
 } from './aggregate.js'
 import { ProviderError, snapshotCredentialExtras, splitModelName, type ProviderCredential } from '../providers/types.js'
 import { isCodeArtsAuthFailure, isCodeArtsNeedsReloginError } from '../providers/codearts.js'
+import { isTraeAccessRejected } from '../providers/trae.js'
 import { isRefreshRevokedError, type LoginCredential } from '../upstream/auth.js'
 import type { AccountPoolDO, PickResult } from '../pool/AccountPoolDO.js'
 import {
@@ -4600,6 +4601,11 @@ function isProviderAuthFailure(providerId: string, status: number, detail: strin
     // 业务码 110/112（额度/套餐限制）与排队 10605 都不是鉴权失败：
     // 不能因为上游用 403 返回就触发一次无意义的 refresh（会白白轮换 refresh_token）。
     if (/'?code'?\s*:\s*"?(?:110|112)"?|"pricingUrl"\s*:|billing daily count exceeded/i.test(detail)) return false
+  }
+  if (providerId === 'trae' && isTraeAccessRejected(status, detail)) {
+    // Trae CN HTTP 403 code 4011 access_rejected [U002] 是客户端渠道校验拦截，不是令牌过期：
+    // 绝不触发 ExchangeToken 刷新，避免白白消耗轮换型 refresh_token（Magpie #2998）。
+    return false
   }
   return isAuthLikeFailure(status, detail)
 }
