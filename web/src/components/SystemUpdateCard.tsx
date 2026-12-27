@@ -199,7 +199,9 @@ export function SystemUpdateCard() {
         ? 'bg-[#FF9F0A]'
         : st.updateAvailable
           ? 'bg-[#0071E3]'
-          : 'bg-[#30D158]'
+          : st.lastCheckAt === 0 && !st.latest
+            ? 'bg-zinc-400'
+            : 'bg-[#30D158]'
 
   const badgeLabel = !st
     ? '读取中…'
@@ -213,9 +215,15 @@ export function SystemUpdateCard() {
             ? '应用中'
             : st.stage === 'rolled_back'
               ? '已回滚'
-              : st.updateAvailable && st.latest
-                ? `有新版 v${st.latest.version}`
-                : '已是最新'
+              : st.stage === 'error'
+                ? st.lastError
+                  ? '更新失败'
+                  : '检查失败'
+                : st.updateAvailable && st.latest
+                  ? `有新版 v${st.latest.version}`
+                  : st.lastCheckAt === 0 && !st.latest
+                    ? '待检查'
+                    : '已是最新'
 
   return (
     <Card className="min-w-0">

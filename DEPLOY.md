@@ -124,11 +124,12 @@ docker run -d --name free-llm-router --restart unless-stopped \
 仓库自带 `free-llm-router.service`，默认装在 `/opt/free-llm-router`，以 `ubuntu` 用户运行：
 
 ```bash
-sudo mkdir -p /opt/free-llm-router/dist /opt/free-llm-router/data
+sudo mkdir -p /opt/free-llm-router/dist /opt/free-llm-router/data /opt/free-llm-router/scripts
 sudo cp dist/server.mjs /opt/free-llm-router/dist/
+sudo cp scripts/bootstrap-server.mjs /opt/free-llm-router/scripts/
 sudo cp .env /opt/free-llm-router/.env
 sudo cp free-llm-router.service /etc/systemd/system/
-sudo chown -R ubuntu:ubuntu /opt/free-llm-router   # 换成 service 里的 User，它必须能写 data/
+sudo chown -R ubuntu:ubuntu /opt/free-llm-router   # 换成 service 里的 User，在线更新需要写入 data/ 和 dist/
 sudo chmod 600 /opt/free-llm-router/.env
 
 sudo systemctl daemon-reload

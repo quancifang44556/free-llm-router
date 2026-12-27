@@ -23,6 +23,8 @@ import { APP_VERSION } from '../version.js'
 import {
   DEFAULT_SELF_UPDATE_CONFIG,
   compareSemver,
+  fetchLatestGithubReleaseViaWeb,
+  formatGithubApiError,
   isWithinMaintenanceWindow,
   normalizeUpdateRepo,
   parseGithubReleasePayload,
@@ -73,8 +75,10 @@ export interface NodeSelfUpdateOptions {
   appDir?: string
   dataDir?: string
   apiBaseUrl?: string
+  webBaseUrl?: string
   fetchImpl?: typeof fetch
   verifyDelayMs?: number
+  schedulerFirstDelayMs?: number
   enableScheduler?: boolean
   mountInfoText?: string
   inDockerOverride?: boolean
@@ -83,6 +87,7 @@ export interface NodeSelfUpdateOptions {
 
 export interface NodeSelfUpdateRuntime {
   label: string
+  readonly isRestarting: boolean
   dispose: () => void
 }
 
@@ -252,12 +257,14 @@ export function isRunningInDocker(): boolean {
   }
 }
 
-/** 从备份文件名解析版本号（如 `server.mjs.bak-2.3.16-1798...` 或 `server.mjs.bak-v2315`）。 */
+/** 从备份文件名解析版本号（如 `server.mjs.bak-2.3.16-1798...`、`server.mjs.bak-v2.3.15` 或 `server.mjs.bak-v2315`）。 */
 export function parseServerBackupVersion(name: string): string {
-  const m1 = /^server\.mjs\.bak-(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)-\d+$/.exec(name)
+  const m1 = /^server\.mjs\.bak-v?(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)-\d+$/.exec(name)
   if (m1?.[1]) return m1[1]
-  const m2 = /^server\.mjs\.bak-v?(\d+)\.?(\d+)\.?(\d+)$/.exec(name)
-  if (m2?.[1]) return `${m2[1]}.${m2[2]}.${m2[3]}`
+  const m2 = /^server\.mjs\.bak-v?(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)$/.exec(name)
+  if (m2?.[1]) return m2[1]
+  const m3 = /^server\.mjs\.bak-v(\d)(\d)(\d{1,2})$/.exec(name)
+  if (m3?.[1]) return `${m3[1]}.${m3[2]}.${m3[3]}`
   return ''
 }
 
@@ -468,6 +475,7 @@ export function installNodeSelfUpdateRuntime(opts: NodeSelfUpdateOptions): NodeS
   let lastCheckError = ''
   let lastError = ''
   let latest: SelfUpdateReleaseInfo | undefined
+  let lastReleaseEtag = ''
   let updateAvailable = false
   let busy = false
   let disposed = false
@@ -526,7 +534,7 @@ export function installNodeSelfUpdateRuntime(opts: NodeSelfUpdateOptions): NodeS
   })
 
   const checkNow = async (): Promise<SelfUpdateActionResult> => {
-    if (busy) {
+    if (busy || restartTimer) {
       return { ok: false, status: 409, code: 'update_busy', error: '更新任务正在进行中，请稍候', state: buildStatus() }
     }
     const prevStage = stage
@@ -534,16 +542,55 @@ export function installNodeSelfUpdateRuntime(opts: NodeSelfUpdateOptions): NodeS
     lastCheckAt = nowFn()
     lastCheckError = ''
     try {
+      const reqHeaders: Record<string, string> = {
+        Accept: 'application/vnd.github+json',
+        'X-GitHub-Api-Version': '2022-11-28',
+        'User-Agent': `free-llm-router/${APP_VERSION}`,
+      }
+      if (lastReleaseEtag && latest) {
+        reqHeaders['If-None-Match'] = lastReleaseEtag
+      }
       const res = await fetchFn(`${apiBase}/repos/${repo}/releases/latest`, {
-        headers: {
-          Accept: 'application/vnd.github+json',
-          'X-GitHub-Api-Version': '2022-11-28',
-          'User-Agent': `free-llm-router/${APP_VERSION}`,
-        },
+        headers: reqHeaders,
         signal: AbortSignal.timeout(15_000),
       })
+      if (res.status === 304 && latest) {
+        const cmp = compareSemver(latest.version, APP_VERSION)
+        updateAvailable = cmp !== null && cmp > 0
+        stage = updateAvailable ? 'available' : prevStage === 'rolled_back' ? 'rolled_back' : 'idle'
+        return { ok: true, state: buildStatus() }
+      }
+      if (res.status === 403 || res.status === 429) {
+        const apiErr = formatGithubApiError(res.status, res.headers)
+        const allowWebFallback = opts.webBaseUrl !== undefined || opts.apiBaseUrl === undefined
+        if (allowWebFallback) {
+          try {
+            const fb = await fetchLatestGithubReleaseViaWeb({
+              repo,
+              preferLocalZip: runtime === 'local',
+              currentVersion: APP_VERSION,
+              fetchImpl: fetchFn,
+              webBaseUrl: opts.webBaseUrl,
+            })
+            if (fb.ok) {
+              lastReleaseEtag = ''
+              latest = fb.release
+              updateAvailable = fb.updateAvailable
+              stage = updateAvailable ? 'available' : prevStage === 'rolled_back' ? 'rolled_back' : 'idle'
+              return { ok: true, state: buildStatus() }
+            }
+            lastCheckError = `${apiErr}；${fb.error}`
+          } catch (fbErr) {
+            lastCheckError = `${apiErr}；网页回退异常：${fbErr instanceof Error ? fbErr.message : String(fbErr)}`
+          }
+        } else {
+          lastCheckError = apiErr
+        }
+        stage = prevStage === 'rolled_back' ? 'rolled_back' : 'error'
+        return { ok: false, status: 502, error: lastCheckError, state: buildStatus() }
+      }
       if (!res.ok) {
-        lastCheckError = `GitHub API 返回 HTTP ${res.status}`
+        lastCheckError = formatGithubApiError(res.status, res.headers)
         stage = prevStage === 'rolled_back' ? 'rolled_back' : 'error'
         return { ok: false, status: 502, error: lastCheckError, state: buildStatus() }
       }
@@ -557,6 +604,7 @@ export function installNodeSelfUpdateRuntime(opts: NodeSelfUpdateOptions): NodeS
         stage = prevStage === 'rolled_back' ? 'rolled_back' : 'error'
         return { ok: false, status: 502, error: parsed.error, state: buildStatus() }
       }
+      lastReleaseEtag = res.headers.get('etag')?.trim() ?? ''
       latest = parsed.release
       updateAvailable = parsed.updateAvailable
       stage = updateAvailable ? 'available' : prevStage === 'rolled_back' ? 'rolled_back' : 'idle'
@@ -619,19 +667,30 @@ export function installNodeSelfUpdateRuntime(opts: NodeSelfUpdateOptions): NodeS
     fs.renameSync(tmp, dst)
   }
 
+  let restartTimer: NodeJS.Timeout | undefined
   const scheduleRestart = (exitCode: number): void => {
-    const t = setTimeout(() => {
+    restartTimer = setTimeout(() => {
+      restartTimer = undefined
       if (!disposed) onRequestRestart(exitCode)
     }, 350)
-    t.unref?.()
+    restartTimer.unref?.()
   }
+
+  const activeRequestsConflict = (activeRequests: number): SelfUpdateActionResult => ({
+    ok: false,
+    status: 409,
+    code: 'busy_active_requests',
+    activeRequests,
+    error: `当前有 ${activeRequests} 个进行中的请求，请等待完成或确认强制重启`,
+    state: buildStatus(),
+  })
 
   const applyUpdate = async (applyOpts?: { force?: boolean }): Promise<SelfUpdateActionResult> => {
     const force = Boolean(applyOpts?.force)
     if (!canApply) {
       return { ok: false, status: 400, code: 'readonly_runtime', error: readonlyReason || '当前环境不支持自动写入更新', state: buildStatus() }
     }
-    if (busy) {
+    if (busy || restartTimer) {
       return { ok: false, status: 409, code: 'update_busy', error: '更新任务正在进行中，请稍候', state: buildStatus() }
     }
     if (!latest || !updateAvailable || (compareSemver(latest.version, APP_VERSION) ?? 0) <= 0) {
@@ -645,17 +704,9 @@ export function installNodeSelfUpdateRuntime(opts: NodeSelfUpdateOptions): NodeS
     }
 
     const activeReqs = getActiveRequests()
-    if (!force && activeReqs > 0) {
-      return {
-        ok: false,
-        status: 409,
-        code: 'busy_active_requests',
-        activeRequests: activeReqs,
-        error: `当前有 ${activeReqs} 个进行中的请求，请等待完成或确认强制重启`,
-        state: buildStatus(),
-      }
-    }
+    if (!force && activeReqs > 0) return activeRequestsConflict(activeReqs)
 
+    const previous = { stage, progressPct, lastError }
     busy = true
     lastError = ''
     progressPct = 0
@@ -687,6 +738,14 @@ export function installNodeSelfUpdateRuntime(opts: NodeSelfUpdateOptions): NodeS
         if (!ok) throw new Error('Ed25519 数字签名校验失败，已拒绝写入')
       }
 
+      // 下载和验签会让出事件循环。最后一次 await 后先复查，再同步备份、写入和安排重启。
+      const activeAfterDownload = getActiveRequests()
+      if (!force && activeAfterDownload > 0) {
+        stage = previous.stage
+        progressPct = previous.progressPct
+        lastError = previous.lastError
+        return activeRequestsConflict(activeAfterDownload)
+      }
       stage = 'applying'
       backupDatabase()
 
@@ -770,7 +829,7 @@ export function installNodeSelfUpdateRuntime(opts: NodeSelfUpdateOptions): NodeS
     if (!canApply) {
       return { ok: false, status: 400, code: 'readonly_runtime', error: readonlyReason || '当前环境不支持回滚', state: buildStatus() }
     }
-    if (busy) {
+    if (busy || restartTimer) {
       return { ok: false, status: 409, code: 'update_busy', error: '更新任务正在进行中，请稍候', state: buildStatus() }
     }
     const backups = listServerBackups(distDir)
@@ -807,15 +866,17 @@ export function installNodeSelfUpdateRuntime(opts: NodeSelfUpdateOptions): NodeS
         at: nowFn(),
         reason: `已手动回滚至备份 ${target.name}`,
       }
-      lastRollback = rbInfo
+      const skipAfterRollback = target.version === APP_VERSION ? skippedVersion : APP_VERSION
       writeJsonAtomic(statePath, {
         status: 'rolled_back',
         fromVersion: APP_VERSION,
         toVersion: rbInfo.toVersion,
         backupFile: target.name,
-        skippedVersion,
+        skippedVersion: skipAfterRollback,
         lastRollback: rbInfo,
       } satisfies PersistedUpdateState)
+      skippedVersion = skipAfterRollback
+      lastRollback = rbInfo
       stage = 'restarting'
       console.log(`↩️ [SelfUpdate] ${rbInfo.reason}，准备重启...`)
       scheduleRestart(runtime === 'local' ? LOCAL_RESTART_EXIT_CODE : 0)
@@ -864,15 +925,16 @@ export function installNodeSelfUpdateRuntime(opts: NodeSelfUpdateOptions): NodeS
     if (disposed || busy || config.mode !== 'auto' || !canApply || !updateAvailable || !latest) return
     if (latest.version === skippedVersion) return
     if (!isWithinMaintenanceWindow(nowFn(), config.windowStartHour, config.windowEndHour)) return
-    if (config.requireIdle && getActiveRequests() > 0) return
-    await applyUpdate({ force: false })
+    // 仅自动调度读取空闲偏好。手动更新始终由用户在 409 提示中明确确认强制重启。
+    await applyUpdate({ force: !config.requireIdle })
   }
 
   if (opts.enableScheduler !== false && !disabledByEnv) {
+    const firstDelayMs = Math.max(10, opts.schedulerFirstDelayMs ?? SCHEDULER_FIRST_DELAY_MS)
     firstCheckTimer = setTimeout(() => {
       firstCheckTimer = undefined
       void runSchedulerTick().catch((err) => console.warn('[SelfUpdate] 首检异常:', err))
-    }, SCHEDULER_FIRST_DELAY_MS)
+    }, firstDelayMs)
     firstCheckTimer.unref?.()
 
     schedulerTimer = setInterval(() => {
@@ -889,8 +951,12 @@ export function installNodeSelfUpdateRuntime(opts: NodeSelfUpdateOptions): NodeS
 
   return {
     label,
+    get isRestarting() {
+      return restartTimer !== undefined
+    },
     dispose() {
       disposed = true
+      if (restartTimer) clearTimeout(restartTimer)
       if (verifyTimer) {
         clearTimeout(verifyTimer)
         verifyTimer = undefined

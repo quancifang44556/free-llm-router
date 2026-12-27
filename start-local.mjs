@@ -54,6 +54,7 @@ const DATA_DIR = join(HERE, 'data')
 const ENV_FILE = join(HERE, '.env')
 const ENTRY = join(HERE, 'dist', 'server.mjs')
 const LOCAL_RESTART_EXIT_CODE = 75
+const BOOT_VERIFY_MS = 15_000
 const STAGED_REPLACE_FILES = [
   'dist/server.mjs',
   'scripts/device-token/generate.cjs',
@@ -81,12 +82,17 @@ function readUpdateStateFile(statePath) {
 function writeUpdateStateFile(statePath, data) {
   mkdirSync(dirname(statePath), { recursive: true })
   const tmp = `${statePath}.${process.pid}.${Date.now()}.tmp`
-  writeFileSync(tmp, JSON.stringify(data, null, 2) + '\n', 'utf8')
-  renameSync(tmp, statePath)
+  try {
+    writeFileSync(tmp, JSON.stringify(data, null, 2) + '\n', 'utf8')
+    renameSync(tmp, statePath)
+  } finally {
+    rmSync(tmp, { force: true })
+  }
 }
 
 function checkServerSyntax(filePath) {
   try {
+    if (!statSync(filePath).size) return false
     const r = spawnSync(process.execPath, ['--no-warnings', '--input-type=module', '--check'], {
       input: readFileSync(filePath),
       stdio: ['pipe', 'ignore', 'ignore'],
@@ -114,6 +120,72 @@ function pruneAutoBackups(distDir, keepCount = 3) {
   }
 }
 
+// 各目标文件在自己的目录内原子替换，直到更新状态写入成功才丢弃本轮还原点。
+function installStagedFiles(root, pkgDir, statePath, manifest) {
+  const changes = []
+  const stamp = Date.now()
+  const fromVer = String(manifest.fromVersion || 'old').replace(/[^0-9A-Za-z.-]/g, '')
+  let backupFile = ''
+  try {
+    for (const rel of STAGED_REPLACE_FILES) {
+      const src = join(pkgDir, rel)
+      if (!existsSync(src)) continue
+      const dst = join(root, rel)
+      mkdirSync(dirname(dst), { recursive: true })
+      const tmp = `${dst}.upd-${process.pid}.tmp`
+      let backup
+      try {
+        copyFileSync(src, tmp)
+        if (process.platform !== 'win32' && (rel.endsWith('.sh') || rel.endsWith('.mjs'))) {
+          chmodSync(tmp, 0o755)
+        }
+        if (existsSync(dst)) {
+          if (rel === 'dist/server.mjs') {
+            backupFile = `server.mjs.bak-${fromVer}-${stamp}`
+            backup = join(dirname(dst), backupFile)
+          } else {
+            backup = `${dst}.upd-${process.pid}-${stamp}.bak`
+          }
+          copyFileSync(dst, backup)
+        }
+        renameSync(tmp, dst)
+      } catch (err) {
+        rmSync(tmp, { force: true })
+        if (backup) rmSync(backup, { force: true })
+        throw err
+      }
+      changes.push({ dst, backup, keep: rel === 'dist/server.mjs' })
+    }
+    writeUpdateStateFile(statePath, {
+      status: 'pending_verify',
+      fromVersion: String(manifest.fromVersion || ''),
+      toVersion: String(manifest.toVersion || ''),
+      backupFile,
+      appliedAt: stamp,
+      bootFailures: 0,
+    })
+  } catch (err) {
+    for (const { dst, backup } of changes.reverse()) {
+      try {
+        if (backup) renameSync(backup, dst)
+        else unlinkSync(dst)
+      } catch (restoreError) {
+        console.error(`  ❌ 还原 ${dst} 失败：${restoreError.message}`)
+      }
+    }
+    throw err
+  }
+
+  try {
+    for (const { backup, keep } of changes) {
+      if (backup && !keep) unlinkSync(backup)
+    }
+    pruneAutoBackups(join(root, 'dist'), 3)
+  } catch (err) {
+    console.warn(`  ⚠️ 暂存更新已生效，清理备份失败：${err.message}`)
+  }
+}
+
 /**
  * 启动最早期自动应用面板在线更新暂存包（`data/.staging-update/`），并执行看门狗自动回滚。
  * 在加载 `dist/server.mjs` 前运行，避开 Windows 文件锁且绝不触碰 `.env` 与 `data/router.db`。
@@ -134,45 +206,15 @@ export function applyStagedUpdateIfAny(baseDir = HERE) {
       const pkgDirName = typeof manifest?.packageDir === 'string' ? manifest.packageDir : 'pkg'
       const pkgDir = resolve(stagingDir, pkgDirName)
       const stagedServer = join(pkgDir, 'dist', 'server.mjs')
-      if (existsSync(stagedServer) && checkServerSyntax(stagedServer)) {
-        mkdirSync(distDir, { recursive: true })
-        let backupFile = ''
-        if (existsSync(entryPath)) {
-          const fromVer = String(manifest?.fromVersion || 'old').replace(/[^0-9A-Za-z.-]/g, '')
-          backupFile = `server.mjs.bak-${fromVer}-${Date.now()}`
-          copyFileSync(entryPath, join(distDir, backupFile))
-          pruneAutoBackups(distDir, 3)
-        }
-        for (const rel of STAGED_REPLACE_FILES) {
-          const src = join(pkgDir, rel)
-          if (!existsSync(src)) continue
-          const dst = join(root, rel)
-          mkdirSync(dirname(dst), { recursive: true })
-          const tmp = `${dst}.upd-${process.pid}.tmp`
-          copyFileSync(src, tmp)
-          renameSync(tmp, dst)
-          if (process.platform !== 'win32' && (rel.endsWith('.sh') || rel.endsWith('.mjs'))) {
-            try {
-              chmodSync(dst, 0o755)
-            } catch {
-              // ignore
-            }
-          }
-        }
-        writeUpdateStateFile(statePath, {
-          status: 'pending_verify',
-          fromVersion: String(manifest?.fromVersion || ''),
-          toVersion: String(manifest?.toVersion || ''),
-          backupFile,
-          appliedAt: Date.now(),
-          bootFailures: 0,
-        })
-        console.log(`  ✅ 已应用暂存更新：v${manifest?.fromVersion || '?'} → v${manifest?.toVersion || '?'}`)
-      } else {
-        console.warn('  ⚠️ 检测到暂存更新包损坏或未通过语法检查，已跳过并清理。')
+      if (!checkServerSyntax(stagedServer)) {
+        throw new Error('暂存更新包损坏或未通过语法检查')
       }
+      installStagedFiles(root, pkgDir, statePath, manifest)
+      console.log(`  ✅ 已应用暂存更新：v${manifest.fromVersion || '?'} → v${manifest.toVersion || '?'}`)
+      return { applied: true, rolledBack: false }
     } catch (err) {
-      console.warn(`  ⚠️ 应用暂存更新失败（已保留原有程序）：${err?.message || String(err)}`)
+      console.warn(`  ⚠️ 应用暂存更新失败：${err?.message || String(err)}`)
+      return { applied: false, rolledBack: false }
     } finally {
       try {
         rmSync(stagingDir, { recursive: true, force: true })
@@ -180,7 +222,6 @@ export function applyStagedUpdateIfAny(baseDir = HERE) {
         // ignore
       }
     }
-    return { applied: true, rolledBack: false }
   }
 
   // 2. 启动看门狗：若新版连续启动失败 >= 2 次，自动还原旧备份并记录 skippedVersion
@@ -518,6 +559,42 @@ export async function waitHealthzThenOpen({ host, port, isAborted, onReady, maxW
   return false
 }
 
+/** 仅在新版本启动验证期间记录失败，所有失败入口共用一次计数和重启。 */
+function watchPendingBoot(statePath) {
+  if (readUpdateStateFile(statePath)?.status !== 'pending_verify') return
+
+  const deadline = Date.now() + BOOT_VERIFY_MS
+  const timer = setTimeout(stop, BOOT_VERIFY_MS)
+  timer.unref()
+  let stopped = false
+
+  function stop() {
+    stopped = true
+    clearTimeout(timer)
+    process.off('uncaughtExceptionMonitor', fail)
+  }
+
+  function fail(err) {
+    if (stopped || Date.now() >= deadline) return
+    stop()
+    const state = readUpdateStateFile(statePath)
+    if (state?.status !== 'pending_verify') return
+    const bootFailures = Number(state.bootFailures || 0) + 1
+    try {
+      writeUpdateStateFile(statePath, { ...state, bootFailures })
+    } catch (writeError) {
+      console.error(`❌ 无法记录启动失败次数：${writeError.message}`)
+      process.exit(1)
+    }
+    console.error(`❌ 新版本启动失败（${bootFailures}/2）：${err?.message || String(err)}`)
+    process.exit(LOCAL_RESTART_EXIT_CODE)
+  }
+
+  // 仅监听真正致命的未捕获异常，不拦截已被 server 侧 [fatal-guard] 吞掉的瞬时 unhandledRejection。
+  process.once('uncaughtExceptionMonitor', fail)
+  return { fail, stop }
+}
+
 async function main() {
   const effectiveNodeVer = process.env.FLR_TEST_NODE_VERSION || process.versions.node
   if (!isSupportedNodeVersion(effectiveNodeVer)) {
@@ -700,8 +777,6 @@ async function main() {
   }
 
   // 同进程加载并启动服务端：Windows 控制台 Ctrl+C / 关闭窗口（SIGINT / SIGBREAK）直达服务端 shutdown() 落盘 SQLite WAL
-  const statePath = join(DATA_DIR, 'update-state.json')
-  const bootStartedAt = Date.now()
   if (process.env.FLR_SUPERVISED !== '1') {
     process.once('exit', (code) => {
       if (code === LOCAL_RESTART_EXIT_CODE) {
@@ -724,20 +799,11 @@ async function main() {
       }
     })
   }
-  let mod
+  const watchdog = watchPendingBoot(join(DATA_DIR, 'update-state.json'))
   try {
-    mod = await import(pathToFileURL(entryPath).href)
-  } catch (err) {
-    const state = readUpdateStateFile(statePath)
-    if (state?.status === 'pending_verify' && Date.now() - bootStartedAt < 15_000) {
-      writeUpdateStateFile(statePath, { ...state, bootFailures: Number(state.bootFailures || 0) + 1 })
-      console.error(`❌ 新版本启动加载失败（已记录崩溃计数，准备重试/回滚）：${err?.message || String(err)}`)
-      process.exit(LOCAL_RESTART_EXIT_CODE)
-    }
-    throw err
-  }
-  if (typeof mod.startServer === 'function') {
-    const started = mod.startServer({
+    const mod = await import(pathToFileURL(entryPath).href)
+    if (typeof mod.startServer !== 'function') return
+    const started = await mod.startServer({
       port: finalPort,
       host: finalHost,
       databasePath,
@@ -746,11 +812,16 @@ async function main() {
     if (started?.server) {
       started.server.once('close', () => {
         aborted = true
+        watchdog?.stop()
       })
-      started.server.once('error', () => {
+      started.server.once('error', (err) => {
         aborted = true
+        watchdog?.fail(err)
       })
     }
+  } catch (err) {
+    watchdog?.fail(err)
+    throw err
   }
 }
 

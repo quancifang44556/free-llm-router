@@ -1,11 +1,11 @@
 import { BookOpen, Coins, LogOut, Route } from 'lucide-react'
 import { useAccounts, usePool } from '@/lib/queries'
 import { useUpdateStatus } from '@/lib/update'
-import type { View } from '@/lib/router'
+import type { View, ViewTarget } from '@/lib/router'
 import { cn, fmtCompact, fmtInt } from '@/lib/utils'
 import { NAV } from './nav'
 
-export function Sidebar({ view, onNavigate, onLogout }: { view: View; onNavigate: (v: View) => void; onLogout: () => void }) {
+export function Sidebar({ view, onNavigate, onLogout }: { view: View; onNavigate: (target: ViewTarget) => void; onLogout: () => void }) {
   const pool = usePool()
   const accounts = useAccounts()
   const updateQ = useUpdateStatus(true)
@@ -37,10 +37,7 @@ export function Sidebar({ view, onNavigate, onLogout }: { view: View; onNavigate
             {updateQ.data?.updateAvailable && (
               <button
                 type="button"
-                onClick={() => {
-                  window.location.hash = '#/config?group=status'
-                  onNavigate('config')
-                }}
+                onClick={() => onNavigate('config?group=status')}
                 className="shrink-0 cursor-pointer rounded-full bg-[#0071E3]/12 px-1.5 py-px text-[10px] font-medium text-[#0071E3] transition-colors hover:bg-[#0071E3]/20 dark:bg-[#0A84FF]/20 dark:text-[#409CFF]"
                 title={updateQ.data.latest ? `发现新版本 v${updateQ.data.latest.version}` : '发现新版本'}
               >
