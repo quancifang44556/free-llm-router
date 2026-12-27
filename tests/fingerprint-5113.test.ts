@@ -41,46 +41,46 @@ import {
   webHeaders,
 } from '../src/upstream/headers.ts'
 
-test('🔴 国内 5.13.1 / CLI 2.185.0 与国际 5.12.5 / CLI 2.181.0 版本段严格按 realm 对齐，绝不混拼', () => {
-  assert.equal(CLIENT_VERSION, '5.13.1')
-  assert.equal(DESKTOP_VERSION, '5.13.1')
+test('🔴 国内 5.13.2 / CLI 2.185.0 与国际 5.13.4 / CLI 2.185.0 版本段严格按 realm 对齐，绝不混拼', () => {
+  assert.equal(CLIENT_VERSION, '5.13.2')
+  assert.equal(DESKTOP_VERSION, '5.13.2')
   assert.equal(CLI_VERSION, '2.185.0')
   assert.equal(DESKTOP_CLI_VERSION, '2.185.0')
 
-  assert.equal(INTL_DESKTOP_VERSION, '5.12.5')
-  assert.equal(CLIENT_VERSION_INTL, '5.12.5')
-  assert.equal(DESKTOP_VERSION_GL, '5.12.5')
-  assert.equal(INTL_CLI_VERSION, '2.181.0')
+  assert.equal(INTL_DESKTOP_VERSION, '5.13.4')
+  assert.equal(CLIENT_VERSION_INTL, '5.13.4')
+  assert.equal(DESKTOP_VERSION_GL, '5.13.4')
+  assert.equal(INTL_CLI_VERSION, '2.185.0')
 
-  assert.equal(cliUserAgent(), 'WorkBuddy/5.13.1 WorkBuddy/5.13.1 CLI/2.185.0')
-  assert.equal(desktopUserAgent('cn'), 'WorkBuddy/5.13.1 WorkBuddy/5.13.1 CLI/2.185.0')
+  assert.equal(cliUserAgent(), 'WorkBuddy/5.13.2 WorkBuddy/5.13.2 CLI/2.185.0')
+  assert.equal(desktopUserAgent('cn'), 'WorkBuddy/5.13.2 WorkBuddy/5.13.2 CLI/2.185.0')
   assert.equal(billingUserAgent('cn'), 'axios/1.16.1')
   assert.equal(
     checkinUserAgent('cn'),
-    'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) WorkBuddy/5.13.1 Chrome/138.0.7204.251 Electron/37.10.3 Safari/537.36',
+    'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) WorkBuddy/5.13.2 Chrome/138.0.7204.251 Electron/37.10.3 Safari/537.36',
   )
 
-  assert.equal(INTL_DESKTOP_UA, 'WorkBuddy/5.12.5 workbuddy-ai/5.12.5 CLI/2.181.0')
-  assert.equal(cliUserAgentIntl(), 'WorkBuddy/5.12.5 workbuddy-ai/5.12.5 CLI/2.181.0')
-  assert.equal(desktopUserAgent('global'), 'workbuddy-ai/5.12.5 workbuddy-ai/5.12.5 CLI/2.181.0')
+  assert.equal(INTL_DESKTOP_UA, 'WorkBuddy/5.13.4 workbuddy-ai/5.13.4 CLI/2.185.0')
+  assert.equal(cliUserAgentIntl(), 'WorkBuddy/5.13.4 workbuddy-ai/5.13.4 CLI/2.185.0')
+  assert.equal(desktopUserAgent('global'), 'workbuddy-ai/5.13.4 workbuddy-ai/5.13.4 CLI/2.185.0')
   assert.equal(billingUserAgent('global'), 'axios/1.16.1')
   assert.equal(
     checkinUserAgent('global'),
-    'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) WorkBuddyAI/5.12.5 workbuddy-ai/5.12.5 Chrome/138.0.7204.251 Electron/37.10.3 Safari/537.36',
+    'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) WorkBuddyAI/5.13.4 workbuddy-ai/5.13.4 Chrome/138.0.7204.251 Electron/37.10.3 Safari/537.36',
   )
 
   // 国内/国际桌面主版本号不得互串
   for (const glUa of [INTL_DESKTOP_UA, cliUserAgentIntl(), desktopUserAgent('global')]) {
-    assert.ok(!glUa.includes('5.13.1'), `国际 UA 不得混入国内 5.13.1: ${glUa}`)
+    assert.ok(!glUa.includes('5.13.2'), `国际 UA 不得混入国内 5.13.2: ${glUa}`)
   }
   for (const cnUa of [cliUserAgent(), desktopUserAgent('cn')]) {
-    assert.ok(!cnUa.includes('5.12.5'), `国内 UA 不得混入国际 5.12.5: ${cnUa}`)
+    assert.ok(!cnUa.includes('5.13.4'), `国内 UA 不得混入国际 5.13.4: ${cnUa}`)
   }
 })
 
-test('🔴 X-Client-* 三头按 realm 区分：国内 WorkBuddy/5.13.1，国际 workbuddy-ai/5.12.5', () => {
+test('🔴 X-Client-* 三头按 realm 区分：国内 WorkBuddy/5.13.2，国际 workbuddy-ai/5.13.4', () => {
   assert.deepEqual(clientIdentityHeaders('cn'), {
-    'X-Client-Version': '5.13.1',
+    'X-Client-Version': '5.13.2',
     'X-Client-Platform': CLIENT_IDENTITY_PLATFORM,
     'X-Client-Product': CLIENT_IDENTITY_PRODUCT,
   })
@@ -88,7 +88,7 @@ test('🔴 X-Client-* 三头按 realm 区分：国内 WorkBuddy/5.13.1，国际 
   assert.equal(CLIENT_IDENTITY_PRODUCT, 'WorkBuddy')
   assert.equal(CLIENT_IDENTITY_PRODUCT_INTL, 'workbuddy-ai')
   assert.deepEqual(clientIdentityHeaders('global'), {
-    'X-Client-Version': '5.12.5',
+    'X-Client-Version': '5.13.4',
     'X-Client-Platform': CLIENT_IDENTITY_PLATFORM,
     'X-Client-Product': CLIENT_IDENTITY_PRODUCT_INTL,
   })
@@ -112,7 +112,7 @@ test('🔴 X-Client-* 三头按 realm 区分：国内 WorkBuddy/5.13.1，国际 
   ]
 
   for (const [name, h] of cnBuilders) {
-    assert.equal(h['X-Client-Version'], '5.13.1', `${name} 缺或错 X-Client-Version`)
+    assert.equal(h['X-Client-Version'], '5.13.2', `${name} 缺或错 X-Client-Version`)
     assert.equal(h['X-Client-Platform'], 'windows', `${name} 缺或错 X-Client-Platform`)
     assert.equal(h['X-Client-Product'], 'WorkBuddy', `${name} 缺或错 X-Client-Product`)
   }
@@ -138,7 +138,7 @@ test('🔴 X-Client-* 三头按 realm 区分：国内 WorkBuddy/5.13.1，国际 
   ]
 
   for (const [name, h] of glBuilders) {
-    assert.equal(h['X-Client-Version'], '5.12.5', `${name} 国际链路缺少或错配 X-Client-Version`)
+    assert.equal(h['X-Client-Version'], '5.13.4', `${name} 国际链路缺少或错配 X-Client-Version`)
     assert.equal(h['X-Client-Platform'], 'windows', `${name} 国际链路缺少或错配 X-Client-Platform`)
     assert.equal(h['X-Client-Product'], 'workbuddy-ai', `${name} 国际链路缺少或错配 X-Client-Product`)
   }
@@ -152,12 +152,12 @@ test('🔴 X-Client-* 三头按 realm 区分：国内 WorkBuddy/5.13.1，国际 
   assert.equal(mp['X-Client-Product'], 'workbuddy-mp')
 })
 
-test('🔴 桌面端 /v2/report 版本三元组按 realm 与 UA 同源对齐（5.13.1 / 5.12.5）', () => {
+test('🔴 桌面端 /v2/report 版本三元组按 realm 与 UA 同源对齐（5.13.2 / 5.13.4）', () => {
   const cn = desktopVersionTriple('cn')
   assert.deepEqual(cn, {
-    version: '5.13.1',
-    commit: '61cd03a9f38abd03b26b467a1606cd7ee9ebdf1b',
-    releaseDate: 1796898248490,
+    version: '5.13.2',
+    commit: '396a5079438f7c61f849c3728f92e6850e7a2b1c',
+    releaseDate: 1797426483995,
     cliVersion: '2.185.0',
   })
   assert.equal(cn.commit, DESKTOP_COMMIT_CN)
@@ -167,10 +167,10 @@ test('🔴 桌面端 /v2/report 版本三元组按 realm 与 UA 同源对齐（5
 
   const gl = desktopVersionTriple('global')
   assert.deepEqual(gl, {
-    version: '5.12.5',
-    commit: 'fa32a818e8923b79bf4e17240ef9391f9ed128cb',
-    releaseDate: 1797266420316,
-    cliVersion: '2.181.0',
+    version: '5.13.4',
+    commit: '82cc282b90c41e14b76e1f2d5e80b9a3c4176f02',
+    releaseDate: 1798101950150,
+    cliVersion: '2.185.0',
   })
   assert.equal(gl.commit, DESKTOP_COMMIT_GL)
   assert.equal(gl.releaseDate, DESKTOP_RELEASE_DATE_GL)

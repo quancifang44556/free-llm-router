@@ -24,6 +24,7 @@
  */
 
 import { callUpstream, classify, isGatewayAuthRejection, UpstreamError } from './client.js'
+import { resolveDeviceToken } from './device-token.js'
 import {
   CLIENT_VERSION,
   INTL_DESKTOP_VERSION,
@@ -68,21 +69,25 @@ function sentinelNoHeaders(includeAuth: boolean): HeaderMap {
   }
 }
 
-/** POST /v2/plugin/auth/state 请求头（真机仅 POST 带 Content-Type）。 */
+/** POST /v2/plugin/auth/state 请求头（真机仅 POST 带 Content-Type，有令牌时注入 X-Device-Token）。 */
 function stateHeaders(realm: UpstreamRealm): HeaderMap {
+  const tok = resolveDeviceToken({ realm })
   return {
     ...rpcBaseHeaders(realm),
     'Content-Type': 'application/json',
     'X-Domain': authDomainHost(realm),
     'X-Custom-Channel-Id': 'unknown',
+    ...(tok ? { 'X-Device-Token': tok } : {}),
     ...sentinelNoHeaders(true),
   }
 }
 
-/** GET /v2/plugin/auth/token 请求头（真机不含 Content-Type 与 X-Domain）。 */
+/** GET /v2/plugin/auth/token 请求头（真机不含 Content-Type 与 X-Domain，换票阶段必须带 X-Device-Token）。 */
 function tokenHeaders(realm: UpstreamRealm): HeaderMap {
+  const tok = resolveDeviceToken({ realm })
   return {
     ...rpcBaseHeaders(realm),
+    ...(tok ? { 'X-Device-Token': tok } : {}),
     ...sentinelNoHeaders(true),
   }
 }
@@ -348,6 +353,7 @@ export async function refreshCredential(input: {
   }
 
   const normalized = normalizeAuthRealm(input.realm)
+  const deviceToken = resolveDeviceToken({ realm: normalized, uid: input.uid })
   const headers: HeaderMap = {
     ...rpcBaseHeaders(normalized),
     'Content-Type': 'application/json',
@@ -357,6 +363,7 @@ export async function refreshCredential(input: {
     'X-Refresh-Token': input.refreshToken,
     'X-Auth-Refresh-Source': 'plugin',
     'X-User-Id': input.uid.replace(/^workbuddy:/, ''),
+    ...(deviceToken ? { 'X-Device-Token': deviceToken } : {}),
   }
   if (input.enterpriseId !== '') headers['X-Enterprise-Id'] = input.enterpriseId
 

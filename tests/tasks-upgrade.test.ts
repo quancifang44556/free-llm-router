@@ -122,7 +122,7 @@ test('🔴 国际版（global / workbuddy）绝不发送任何小程序 mp 请�
     assert.equal(m.calls.length, 1, '国际版只允许打 1 次默认任务列表，严禁再打 mp 支路')
     assert.equal(m.calls[0]?.headers['origin'], undefined, 'desktopHeaders 不再发送伪浏览器 Origin')
     assert.equal(m.calls[0]?.headers['x-domain'], 'www.workbuddy.ai', '裸 uid 国际版必须带国际 X-Domain')
-    assert.equal(m.calls[0]?.headers['x-client-version'], '5.12.5', '国际版应发送 5.12.5（不得泄漏国内 5.13.1）')
+    assert.equal(m.calls[0]?.headers['x-client-version'], '5.13.4', '国际版应发送 5.13.4（不得泄漏国内 5.13.2）')
     assert.equal(m.calls[0]?.headers['x-client-platform'], 'windows', '国际版应发送 windows（绝不能出现 miniprogram）')
     assert.equal(m.calls[0]?.headers['x-client-product'], 'workbuddy-ai', '国际版应发送 workbuddy-ai（不得泄漏国内 WorkBuddy）')
     assert.equal(m.calls[0]?.headers['x-platform'], undefined)
@@ -132,7 +132,7 @@ test('🔴 国际版（global / workbuddy）绝不发送任何小程序 mp 请�
     assert.equal(m.calls.length, 2)
     assert.equal(m.calls[1]?.headers['origin'], undefined)
     assert.equal(m.calls[1]?.headers['x-domain'], 'www.workbuddy.ai')
-    assert.equal(m.calls[1]?.headers['x-client-version'], '5.12.5')
+    assert.equal(m.calls[1]?.headers['x-client-version'], '5.13.4')
     assert.equal(m.calls[1]?.headers['x-client-platform'], 'windows')
     assert.equal(m.calls[1]?.headers['x-client-product'], 'workbuddy-ai')
 

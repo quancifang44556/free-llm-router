@@ -38,12 +38,13 @@ import {
   upstreamBusyHint,
   type ErrorKind,
 } from '../upstream/client.js'
-import { deriveDeviceId, referenceChatHeaders } from '../upstream/headers.js'
+import { CLI_VERSION, INTL_CLI_VERSION, deriveDeviceId, referenceChatHeaders } from '../upstream/headers.js'
 import { deriveIntlConversationId, newTurnRequestId } from '../upstream/conversation.js'
 import { deriveStickySessionKey, extractCallerScope, isGenericCallerUser } from '../providers/conversation.js'
 import { KEEPALIVE_FRAME, wrapContinuationStream } from './continuation.js'
 import {
   cleanupToolPairing,
+  injectBuddyClientExtras,
   mirrorReasoningContent,
   padEmptyTextParts,
   prepareChatBody,
@@ -1970,6 +1971,12 @@ export async function handleChatCompletions(
       }, FIRST_FRAME_TIMEOUT_MS)
       let gotResponse = false
       try {
+        const buddyCliVersion = DEFAULT_PROVIDER === 'workbuddy' ? INTL_CLI_VERSION : CLI_VERSION
+        const buddyBody = injectBuddyClientExtras(bodyStr, {
+          cliVersion: buddyCliVersion,
+          conversationId,
+          turnRequestId,
+        })
         const response = await fetch(`${bases.chat}/v2/chat/completions`, {
           method: 'POST',
           // ⚠️ 与 provider 路径用**同一套**参考实现口径的头（见 referenceChatHeaders）。
@@ -1989,7 +1996,7 @@ export async function handleChatCompletions(
             // ⚠️ 按账号的会话链（b3 三件套）开关（用户要求每个账号不同设置）。
             sessionTrace: acctSafety.sessionTrace,
           }),
-          body: bodyStr,
+          body: buddyBody,
           signal: controller.signal,
         })
         gotResponse = response.ok && response.body !== null
@@ -2388,7 +2395,15 @@ export async function handleChatCompletions(
           },
           openNextSegment: async (nextBody, segSignal) => {
             const toSerialize: Record<string, unknown> = { ...nextBody, model }
-            const nextPrepared = sanitizeChatBody(prepareChatBody(toSerialize).body)
+            const nextTurnId = newTurnRequestId()
+            const nextPrepared = injectBuddyClientExtras(
+              sanitizeChatBody(prepareChatBody(toSerialize).body),
+              {
+                cliVersion: DEFAULT_PROVIDER === 'workbuddy' ? INTL_CLI_VERSION : CLI_VERSION,
+                conversationId,
+                turnRequestId: nextTurnId,
+              },
+            )
             await throttleUpstream(
               candidate.uid,
               undefined,
@@ -2403,7 +2418,7 @@ export async function handleChatCompletions(
                 accessToken: candidate.credential.accessToken,
                 variant: DEFAULT_PROVIDER === 'workbuddy' ? 'workbuddy' : 'buddy',
                 conversationId,
-                turnRequestId: newTurnRequestId(),
+                turnRequestId: nextTurnId,
                 machineId,
                 sessionId,
                 sessionTrace: acctSafety.sessionTrace,

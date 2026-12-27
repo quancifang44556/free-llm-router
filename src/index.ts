@@ -31,8 +31,16 @@ import {
 import { planByName, type PlanName } from './taskrunner/plans.js'
 import { cstDay } from './upstream/travel.js'
 import {
+  clearDeviceToken,
+  configureDeviceTokenEnv,
+  getDeviceTokenStatus,
+  pushDeviceToken,
+  triggerDeviceTokenRefresh,
+} from './upstream/device-token.js'
+import {
   normalizeCorsOrigin,
   parseCorsOrigins,
+  parseEnabled,
   resolveAutoContinuation,
   resolveCorsOrigins,
   resolveUpstream,
@@ -1563,6 +1571,9 @@ async function handle(request: Request, env: Env, ctx: ExecutionContext): Promis
 
 /** 真正的业务路由（异常由上面的 {@link handle} 统一兜住）。 */
 async function handleInner(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
+  if (env && typeof env === 'object') {
+    configureDeviceTokenEnv({ staticToken: env.DEVICE_TOKEN, intlEnabled: parseEnabled(env.DEVICE_TOKEN_INTL, false) })
+  }
   const url = new URL(request.url)
   const path = url.pathname
 
@@ -2147,6 +2158,7 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
     const pool = env.ACCOUNT_POOL.get(env.ACCOUNT_POOL.idFromName(realm))
     await pool.removeCredential(body.uid)
     await pool.removeAccount(body.uid)
+    clearDeviceToken({ uid: body.uid })
     return json({ ok: true, removed: body.uid, realm })
   }
 
@@ -4072,6 +4084,73 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
     const cnPool = env.ACCOUNT_POOL.get(env.ACCOUNT_POOL.idFromName('cn'))
     await cnPool.setProviderSettings({ order, disabled })
     return json({ ok: true, order, disabled })
+  }
+
+  // ── 国内版 Buddy 设备令牌（X-Device-Token）管理与脱敏状态（仅限主密钥 Bearer 鉴权） ──
+  // 推送的令牌仅驻留内存、永不落盘，GET 接口绝不回显令牌正文。
+  if (path === '/admin/device-token' && request.method === 'GET') {
+    return json({ ok: true, status: getDeviceTokenStatus() })
+  }
+  if (path === '/admin/device-token' && request.method === 'PUT') {
+    let body: Record<string, unknown>
+    try {
+      body = (await readJsonCapped(request, 16 * 1024)) as Record<string, unknown>
+    } catch (err) {
+      if (err instanceof BodyTooLargeError) {
+        return json({ error: { message: '请求体过大（上限 16 KiB）' } }, 413)
+      }
+      return json({ error: { message: '请求体必须是合法 JSON' } }, 400)
+    }
+    const rawTtl = body?.ttl_seconds
+    const ttlSeconds = rawTtl === undefined ? 0 : Number(rawTtl)
+    const saved = pushDeviceToken(body?.token, { ttlSeconds, source: 'push' })
+    if (!saved.ok) {
+      return json({ error: { message: saved.error } }, 400)
+    }
+    return json({ ok: true, status: getDeviceTokenStatus() })
+  }
+  if (path === '/admin/device-token' && request.method === 'DELETE') {
+    const all = url.searchParams.get('all') === '1' || url.searchParams.get('all') === 'true'
+    clearDeviceToken({ all })
+    return json({ ok: true, status: getDeviceTokenStatus() })
+  }
+  if (path === '/admin/device-token/refresh' && request.method === 'POST') {
+    const res = await triggerDeviceTokenRefresh()
+    return json({ ok: true, refreshed: res.refreshed, status: res.status })
+  }
+  const acctDtMatch = /^\/admin\/accounts\/([^/]+)\/device-token$/.exec(path)
+  if (acctDtMatch) {
+    let targetUid = ''
+    try {
+      targetUid = decodeURIComponent(acctDtMatch[1] ?? '').trim()
+    } catch {
+      return json({ error: { message: 'uid 编码非法' } }, 400)
+    }
+    if (!targetUid || targetUid.length > 128) {
+      return json({ error: { message: 'uid 非法' } }, 400)
+    }
+    if (request.method === 'PUT') {
+      let body: Record<string, unknown>
+      try {
+        body = (await readJsonCapped(request, 16 * 1024)) as Record<string, unknown>
+      } catch (err) {
+        if (err instanceof BodyTooLargeError) {
+          return json({ error: { message: '请求体过大（上限 16 KiB）' } }, 413)
+        }
+        return json({ error: { message: '请求体必须是合法 JSON' } }, 400)
+      }
+      const rawTtl = body?.ttl_seconds
+      const ttlSeconds = rawTtl === undefined ? 0 : Number(rawTtl)
+      const saved = pushDeviceToken(body?.token, { uid: targetUid, ttlSeconds, source: 'push' })
+      if (!saved.ok) {
+        return json({ error: { message: saved.error } }, 400)
+      }
+      return json({ ok: true, status: getDeviceTokenStatus() })
+    }
+    if (request.method === 'DELETE') {
+      clearDeviceToken({ uid: targetUid })
+      return json({ ok: true, status: getDeviceTokenStatus() })
+    }
   }
 
   // ── 防封（风控规避）配置 ──

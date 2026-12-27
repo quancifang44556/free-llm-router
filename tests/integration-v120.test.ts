@@ -1319,7 +1319,7 @@ test('WorkBuddy 国际版裸 UUID 余额查询严格发送 global 头族，零�
     assert.equal(capturedHeaders['x-domain'], 'www.workbuddy.ai')
     assert.equal(capturedHeaders['user-agent'], 'axios/1.16.1')
     assert.equal(capturedHeaders['accept-language'], 'en')
-    assert.equal(capturedHeaders['x-client-version'], '5.12.5', '国际版应发送 5.12.5 X-Client-Version 且绝不泄漏国内 5.13.1')
+    assert.equal(capturedHeaders['x-client-version'], '5.13.4', '国际版应发送 5.13.4 X-Client-Version 且绝不泄漏国内 5.13.2')
     assert.equal(capturedHeaders['x-client-platform'], 'windows', '国际版应发送 windows X-Client-Platform')
     assert.equal(capturedHeaders['x-client-product'], 'workbuddy-ai', '国际版应发送 workbuddy-ai 且绝不泄漏国内 WorkBuddy')
   } finally {

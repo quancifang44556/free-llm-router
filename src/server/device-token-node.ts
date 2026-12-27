@@ -1,0 +1,434 @@
+/**
+ * Node.js 侧 `X-Device-Token` 文件热读与隔离自动供给器。
+ *
+ * ## 覆盖两种运行形态
+ * 1. **Linux VPS（方案 A）**：设置 `DEVICE_TOKEN_FILE=/app/data/device_token.txt`（单文件或按号目录），
+ *    5 秒缓存热读外部 `wine64` + `systemd timer` 原子刷写的最新 `v3:` 令牌。
+ * 2. **Windows 本地部署（零配置开箱即用）**：未设置 `DEVICE_TOKEN_FILE` 且未禁用 `DEVICE_TOKEN_AUTO=0` 时，
+ *    自动探测本机已安装的官方 WorkBuddy `native/turing-sdk` 目录，每 4 分钟以**短生命周期子进程**
+ *    隔离调用 `fetchDeviceToken` 并写入内存全局推送槽位（TTL 15 分钟），绝不把原生 `.node/.dll`
+ *    加载进网关主进程；同时兼容通过 `DEVICE_TOKEN_SDK_DIR` + `DEVICE_TOKEN_NODE`（含 `wine64`）显式启用。
+ *
+ * ## 安全纪律
+ * - 令牌明文只留进程内存，绝不打印到日志或报错信息（仅记录字节长度与来源）。
+ */
+
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+import { spawn, type ChildProcess } from 'node:child_process'
+import { parseEnabled, type Env } from '../env.js'
+import {
+  DEVICE_TOKEN_MAX_LEN,
+  DEVICE_TOKEN_STALE_MS,
+  clearDeviceToken,
+  configureDeviceTokenEnv,
+  isValidDeviceToken,
+  pushDeviceToken,
+  registerDeviceTokenAutoController,
+  registerDeviceTokenFileReader,
+  type DeviceTokenAutoStatus,
+  type DeviceTokenFileReadResult,
+} from '../upstream/device-token.js'
+import { CLIENT_VERSION } from '../upstream/headers.js'
+
+const FILE_CACHE_TTL_MS = 5_000
+const FILE_MAX_BYTES = 8 * 1024
+const AUTO_REFRESH_INTERVAL_MS = 4 * 60 * 1000
+const AUTO_RETRY_INTERVAL_MS = 60 * 1000
+const AUTO_TOKEN_TTL_SECONDS = 15 * 60
+const AUTO_CHILD_TIMEOUT_MS = 20_000
+const DEFAULT_TURING_CHANNEL = 109144
+const DEFAULT_TURING_PRODUCT = 'WorkBuddy'
+
+/** 在目录内查找可用 SDK 入口（兼容带 `index.cjs` 与仅含 `build/Release/turing_sdk.node` 两种布局）。 */
+export function findTuringSdkEntry(sdkDir: string): string | undefined {
+  if (!sdkDir) return undefined
+  const shim = path.join(sdkDir, 'index.cjs')
+  if (fs.existsSync(shim)) return shim
+  const native = path.join(sdkDir, 'build', 'Release', 'turing_sdk.node')
+  if (fs.existsSync(native)) return native
+  return undefined
+}
+
+/** 自动探测 Windows 本机安装的官方 WorkBuddy `native/turing-sdk` 目录。 */
+function detectWindowsWorkBuddySdkDir(): string | undefined {
+  if (process.platform !== 'win32') return undefined
+  const candidates: string[] = []
+  const localAppData = process.env.LOCALAPPDATA?.trim()
+  const programFiles = process.env.ProgramFiles?.trim()
+  const programFilesX86 = process.env['ProgramFiles(x86)']?.trim()
+  if (localAppData) {
+    candidates.push(path.join(localAppData, 'Programs', 'WorkBuddy', 'resources', 'app.asar.unpacked', 'native', 'turing-sdk'))
+    candidates.push(path.join(localAppData, 'WorkBuddy', 'resources', 'app.asar.unpacked', 'native', 'turing-sdk'))
+  }
+  if (programFiles) {
+    candidates.push(path.join(programFiles, 'WorkBuddy', 'resources', 'app.asar.unpacked', 'native', 'turing-sdk'))
+  }
+  if (programFilesX86) {
+    candidates.push(path.join(programFilesX86, 'WorkBuddy', 'resources', 'app.asar.unpacked', 'native', 'turing-sdk'))
+  }
+  candidates.push('D:\\WorkBuddy\\resources\\app.asar.unpacked\\native\\turing-sdk')
+  for (const dir of candidates) {
+    if (findTuringSdkEntry(dir)) return dir
+  }
+  return undefined
+}
+
+/** 将 POSIX 路径转换为 Wine 可见的 `Z:\...` 路径。 */
+function toWinePath(p: string): string {
+  return 'Z:' + path.resolve(p).replace(/\//g, '\\')
+}
+
+/** 构造在隔离 Node/Electron/Wine 子进程中取票的极简 CJS 脚本（`node -e` 下 `argv[1]` 为 sdkDir，脚本文件下为 `argv[2]`）。 */
+function buildFetchScript(outJsonPath?: string, argOffset = 1): string {
+  const writer = outJsonPath
+    ? `fs.writeFileSync(${JSON.stringify(outJsonPath)}, payload, 'utf8');`
+    : `process.stdout.write(payload);`
+  return [
+    "'use strict';",
+    "const fs = require('node:fs');",
+    "const path = require('node:path');",
+    "function emit(obj) { const payload = JSON.stringify(obj); " + writer + " }",
+    '(async () => {',
+    `  const sdkDir = process.argv[${argOffset}];`,
+    `  const channel = Number(process.argv[${argOffset + 1}] || 109144);`,
+    `  const product = process.argv[${argOffset + 2}] || "WorkBuddy";`,
+    `  const version = process.argv[${argOffset + 3}] || "5.13.2";`,
+    `  const timeoutMs = Number(process.argv[${argOffset + 4}] || 10000);`,
+    '  const shim = path.join(sdkDir, "index.cjs");',
+    '  const native = path.join(sdkDir, "build", "Release", "turing_sdk.node");',
+    '  const entry = fs.existsSync(shim) ? shim : (fs.existsSync(native) ? native : "");',
+    '  if (!entry) { emit({ ok: false, error: "missing turing-sdk entry" }); process.exit(1); }',
+    '  const binding = require(entry);',
+    '  if (typeof binding.isSupported === "function" && !binding.isSupported()) {',
+    '    const why = typeof binding.getLoadError === "function" ? binding.getLoadError() : "unsupported";',
+    '    emit({ ok: false, error: String(why) }); process.exit(1);',
+    '  }',
+    '  binding.configure(channel, product, version);',
+    '  const token = await binding.fetchDeviceToken({ usingCachedMessage: true, includesOutdatedMessage: false, includesDeviceInfo: true, timeoutMs });',
+    '  const clean = typeof token === "string" ? token.trim() : "";',
+    '  if (!clean) { emit({ ok: false, error: "empty token" }); process.exit(1); }',
+    '  emit({ ok: true, token: clean });',
+    '})().catch((err) => {',
+    '  emit({ ok: false, error: err && err.message ? err.message : String(err) });',
+    '  process.exit(1);',
+    '});',
+  ].join('\n')
+}
+
+/** 创建带 5 秒缓存的 `DEVICE_TOKEN_FILE` 文件/按号目录热读器。 */
+function createFileReader(filePath: string) {
+  const cache = new Map<string, { at: number; result: DeviceTokenFileReadResult }>()
+  const readOne = (uid?: string): DeviceTokenFileReadResult => {
+    const forceReload = uid === '__flr_force_reload__'
+    if (forceReload) {
+      cache.clear()
+      return { configured: true }
+    }
+    const now = Date.now()
+    const key = uid?.trim() || '__default__'
+    const hit = cache.get(key)
+    if (hit && now - hit.at < FILE_CACHE_TTL_MS) return hit.result
+
+    let resolvedPath = filePath
+    let result: DeviceTokenFileReadResult = { configured: true, sourcePath: filePath }
+    try {
+      const st = fs.statSync(filePath)
+      if (st.isDirectory()) {
+        const candidates = uid?.trim()
+          ? [path.join(filePath, `${uid.trim()}.txt`), path.join(filePath, uid.trim())]
+          : [path.join(filePath, 'default.txt')]
+        const found = candidates.find((p) => fs.existsSync(p))
+        if (!found) {
+          result = { configured: true, sourcePath: filePath, error: uid ? `缺少按号令牌文件` : '' }
+          cache.set(key, { at: now, result })
+          return result
+        }
+        resolvedPath = found
+      }
+      const fst = fs.statSync(resolvedPath)
+      if (fst.size > FILE_MAX_BYTES) {
+        result = { configured: true, sourcePath: resolvedPath, error: `令牌文件过大（${fst.size} B > ${FILE_MAX_BYTES} B）` }
+      } else {
+        const raw = fs.readFileSync(resolvedPath, 'utf8').replace(/^\uFEFF/, '').trim()
+        const firstLine = raw.split(/\r?\n/)[0]?.trim() ?? ''
+        if (!firstLine) {
+          result = { configured: true, sourcePath: resolvedPath, error: '令牌文件为空' }
+        } else if (!isValidDeviceToken(firstLine) || firstLine.length > DEVICE_TOKEN_MAX_LEN) {
+          result = { configured: true, sourcePath: resolvedPath, error: '令牌格式非法（需为 <=4096 字节单行可见 ASCII）' }
+        } else {
+          result = {
+            configured: true,
+            sourcePath: resolvedPath,
+            token: firstLine,
+            updatedAt: fst.mtimeMs,
+            stale: now - fst.mtimeMs > DEVICE_TOKEN_STALE_MS,
+          }
+        }
+      }
+    } catch (err) {
+      result = {
+        configured: true,
+        sourcePath: resolvedPath,
+        error: err instanceof Error ? err.message : String(err),
+      }
+    }
+    cache.set(key, { at: now, result })
+    return result
+  }
+  return readOne
+}
+
+export interface NodeDeviceTokenRuntime {
+  /** 供启动横幅展示的简明中文描述（不含任何明文令牌）。 */
+  label: string
+  /** 停机清理定时器、子进程与注册钩子。 */
+  dispose: () => void
+}
+
+/** 启动 Node.js 侧设备令牌运行时（文件热读 + Windows/Wine 自动刷票器）。 */
+export function installNodeDeviceTokenRuntime(env: Env): NodeDeviceTokenRuntime {
+  configureDeviceTokenEnv({
+    staticToken: env.DEVICE_TOKEN,
+    intlEnabled: parseEnabled(env.DEVICE_TOKEN_INTL, false),
+  })
+
+  const filePath = env.DEVICE_TOKEN_FILE?.trim() || ''
+  if (filePath) {
+    registerDeviceTokenFileReader(createFileReader(filePath))
+  } else {
+    registerDeviceTokenFileReader(undefined)
+  }
+
+  const autoFlag = parseEnabled(env.DEVICE_TOKEN_AUTO, true)
+  const explicitSdkDir = env.DEVICE_TOKEN_SDK_DIR?.trim() || ''
+  const customNode = env.DEVICE_TOKEN_NODE?.trim() || ''
+  const autoSdkDir =
+    !autoFlag
+      ? undefined
+      : explicitSdkDir
+        ? explicitSdkDir
+        : !filePath
+          ? detectWindowsWorkBuddySdkDir()
+          : undefined
+
+  let timer: ReturnType<typeof setTimeout> | undefined
+  let activeChild: ChildProcess | undefined
+  let inflight: Promise<boolean> | undefined
+  let disposed = false
+
+  const useWine = Boolean(autoSdkDir && process.platform !== 'win32' && /\.exe$/i.test(customNode))
+  const mode: DeviceTokenAutoStatus['mode'] = !autoSdkDir
+    ? 'off'
+    : useWine
+      ? 'wine'
+      : customNode
+        ? 'custom-node'
+        : 'win-local'
+
+  const autoStatus: DeviceTokenAutoStatus = {
+    enabled: Boolean(autoSdkDir),
+    mode,
+    ...(autoSdkDir ? { sdkDir: autoSdkDir } : {}),
+    lastAttemptAt: 0,
+    lastSuccessAt: 0,
+    nextAttemptAt: 0,
+    lastError: '',
+  }
+
+  const scheduleNext = (delayMs: number): void => {
+    if (disposed || !autoSdkDir) return
+    if (timer) clearTimeout(timer)
+    autoStatus.nextAttemptAt = Date.now() + delayMs
+    timer = setTimeout(() => {
+      void runOnce()
+    }, delayMs)
+    timer.unref?.()
+  }
+
+  const runOnce = async (): Promise<boolean> => {
+    if (disposed || !autoSdkDir) return false
+    if (inflight) return inflight
+
+    inflight = (async () => {
+      autoStatus.lastAttemptAt = Date.now()
+      let tempScript = ''
+      let tempOut = ''
+      try {
+        if (!findTuringSdkEntry(autoSdkDir)) {
+          throw new Error(`SDK 目录缺少入口文件: ${autoSdkDir}`)
+        }
+        const rawJson = await new Promise<string>((resolve, reject) => {
+          let cmd = customNode || process.execPath
+          let args: string[]
+          const childEnv: NodeJS.ProcessEnv = { ...process.env }
+
+          if (useWine) {
+            // Wine 管道易阻塞，改为临时脚本 + 临时输出文件
+            const tmpDir = os.tmpdir()
+            const tag = `${process.pid}-${Date.now()}`
+            tempScript = path.join(tmpDir, `flr-dt-${tag}.cjs`)
+            tempOut = path.join(tmpDir, `flr-dt-${tag}.json`)
+            fs.writeFileSync(tempScript, buildFetchScript(toWinePath(tempOut), 2), 'utf8')
+            const wineCandidates = ['/usr/bin/wine64', '/usr/lib/wine/wine64', '/usr/bin/wine']
+            cmd = wineCandidates.find((p) => fs.existsSync(p)) ?? 'wine64'
+            childEnv.WINEDEBUG = '-all'
+            args = [
+              customNode,
+              toWinePath(tempScript),
+              toWinePath(autoSdkDir),
+              String(DEFAULT_TURING_CHANNEL),
+              DEFAULT_TURING_PRODUCT,
+              CLIENT_VERSION,
+              '10000',
+            ]
+          } else {
+            // 若指定的是 WorkBuddy.exe（Electron 主程序），附加 ELECTRON_RUN_AS_NODE=1
+            if (/workbuddy.*\.exe$/i.test(path.basename(cmd))) {
+              childEnv.ELECTRON_RUN_AS_NODE = '1'
+            }
+            args = [
+              '-e',
+              buildFetchScript(),
+              autoSdkDir,
+              String(DEFAULT_TURING_CHANNEL),
+              DEFAULT_TURING_PRODUCT,
+              CLIENT_VERSION,
+              '10000',
+            ]
+          }
+
+          let stdout = ''
+          let stderr = ''
+          const child = spawn(cmd, args, {
+            env: childEnv,
+            stdio: ['ignore', 'pipe', 'pipe'],
+            windowsHide: true,
+          })
+          activeChild = child
+
+          const killTimer = setTimeout(() => {
+            try {
+              child.kill('SIGTERM')
+            } catch {
+              // ignore
+            }
+            reject(new Error('turing-sdk 取票子进程超时'))
+          }, AUTO_CHILD_TIMEOUT_MS)
+          killTimer.unref?.()
+
+          child.stdout?.on('data', (chunk: Buffer) => {
+            if (stdout.length < 16_384) stdout += chunk.toString('utf8')
+          })
+          child.stderr?.on('data', (chunk: Buffer) => {
+            if (stderr.length < 2_048) stderr += chunk.toString('utf8')
+          })
+          child.on('error', (err) => {
+            clearTimeout(killTimer)
+            activeChild = undefined
+            reject(err)
+          })
+          child.on('close', (code) => {
+            clearTimeout(killTimer)
+            activeChild = undefined
+            if (useWine && tempOut && fs.existsSync(tempOut)) {
+              const fileOut = fs.readFileSync(tempOut, 'utf8')
+              if (fileOut.trim()) {
+                resolve(fileOut.trim())
+                return
+              }
+            }
+            if (code !== 0 && !stdout.trim()) {
+              reject(new Error(stderr.trim() || `exit code ${code}`))
+              return
+            }
+            resolve(stdout.trim())
+          })
+        })
+
+        const parsed = JSON.parse(rawJson) as { ok?: boolean; token?: string; error?: string }
+        if (!parsed.ok || !parsed.token) {
+          throw new Error(parsed.error || 'SDK 未返回有效令牌')
+        }
+        const pushed = pushDeviceToken(parsed.token, {
+          ttlSeconds: AUTO_TOKEN_TTL_SECONDS,
+          source: 'auto',
+        })
+        if (!pushed.ok) {
+          throw new Error(pushed.error)
+        }
+        autoStatus.lastSuccessAt = Date.now()
+        autoStatus.lastError = ''
+        scheduleNext(AUTO_REFRESH_INTERVAL_MS)
+        return true
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err)
+        autoStatus.lastError = msg.slice(0, 200)
+        scheduleNext(AUTO_RETRY_INTERVAL_MS)
+        return false
+      } finally {
+        inflight = undefined
+        if (tempScript) {
+          try {
+            fs.rmSync(tempScript, { force: true })
+          } catch {
+            // ignore
+          }
+        }
+        if (tempOut) {
+          try {
+            fs.rmSync(tempOut, { force: true })
+          } catch {
+            // ignore
+          }
+        }
+      }
+    })()
+
+    return inflight
+  }
+
+  if (autoSdkDir) {
+    registerDeviceTokenAutoController({
+      getStatus: () => ({ ...autoStatus }),
+      triggerRefresh: runOnce,
+    })
+    // 启动立即后台取第一枚令牌（不阻塞 HTTP 监听）
+    void runOnce()
+  } else {
+    registerDeviceTokenAutoController(undefined)
+  }
+
+  const label = filePath
+    ? `文件热读 (${filePath})${autoSdkDir ? ` + 自动供给 (${mode})` : ''}`
+    : autoSdkDir
+      ? mode === 'win-local'
+        ? '本机 WorkBuddy 自动探测'
+        : `内置自动供给 (${mode})`
+      : env.DEVICE_TOKEN?.trim()
+        ? '静态环境变量'
+        : '未配置（可在面板推送或配置 DEVICE_TOKEN_FILE）'
+
+  return {
+    label,
+    dispose: () => {
+      disposed = true
+      if (timer) {
+        clearTimeout(timer)
+        timer = undefined
+      }
+      if (activeChild) {
+        try {
+          activeChild.kill('SIGTERM')
+        } catch {
+          // ignore
+        }
+        activeChild = undefined
+      }
+      registerDeviceTokenFileReader(undefined)
+      registerDeviceTokenAutoController(undefined)
+      clearDeviceToken({ all: true })
+    },
+  }
+}

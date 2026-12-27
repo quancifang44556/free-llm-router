@@ -1256,7 +1256,7 @@ test('🔴 不是客户端的错就不要回 400（否则客户端以为是自�
 test('⚠️ 客户端版本号必须与仓库内 5.13.1 分发包依据一致，且同仓库同源无自相矛盾', () => {
   // 国内桌面分发包升级至 5.13.1 / CLI 2.185.0，`realtime.ts` 引用同源 `DESKTOP_VERSION`。
   const src = readFileSync('src/upstream/headers.ts', 'utf8')
-  assert.ok(/export const CLIENT_VERSION = '5\.13\.1'/.test(src), 'CLIENT_VERSION 应为 5.13.1')
+  assert.ok(/export const CLIENT_VERSION = '5\.13\.2'/.test(src), 'CLIENT_VERSION 应为 5.13.2')
   assert.ok(/export const CLI_VERSION = '2\.185\.0'/.test(src), 'CLI_VERSION 应为 2.185.0')
   assert.ok(!/CLIENT_VERSION = '5\.5\.[46]'/.test(src), '不得残留旧的 5.5.4/5.5.6')
   // 同仓库内保持同源引用，不硬编码旧版本
@@ -1435,15 +1435,15 @@ test('🔴 国内版与国际版的 chat 头必须是各自对应的桌面端 5.
   const dom = referenceChatHeaders({ uid: 'u', accessToken: 'tok', variant: 'buddy' })
   const intl = referenceChatHeaders({ uid: 'u', accessToken: 'tok', variant: 'workbuddy' })
 
-  assert.equal(dom['User-Agent'], 'WorkBuddy/5.13.1 WorkBuddy/5.13.1 CLI/2.185.0', '国内版 UA 必须对齐 WorkBuddy CN 5.13.1')
+  assert.equal(dom['User-Agent'], 'WorkBuddy/5.13.2 WorkBuddy/5.13.2 CLI/2.185.0', '国内版 UA 必须对齐 WorkBuddy CN 5.13.2')
   assert.equal(
-    intl['User-Agent'], 'WorkBuddy/5.12.5 workbuddy-ai/5.12.5 CLI/2.181.0',
-    '国际版 UA 必须逐字对齐 5.12.5 桌面端分发包（含小写 workbuddy-ai 与 CLI/2.181.0）',
+    intl['User-Agent'], 'WorkBuddy/5.13.4 workbuddy-ai/5.13.4 CLI/2.185.0',
+    '国际版 UA 必须逐字对齐 5.13.4 桌面端分发包（含小写 workbuddy-ai 与 CLI/2.185.0）',
   )
-  assert.equal(dom['X-IDE-Version'], '5.13.1', '国内版版本是 5.13.1')
-  assert.equal(intl['X-IDE-Version'], '5.12.5', '国际版版本是 5.12.5')
-  assert.ok(dom['User-Agent']?.includes('5.13.1'), '国内 UA 与 X-IDE-Version 必须同版本')
-  assert.ok(intl['User-Agent']?.includes('5.12.5'), '国际 UA 与 X-IDE-Version 必须同版本')
+  assert.equal(dom['X-IDE-Version'], '5.13.2', '国内版版本是 5.13.2')
+  assert.equal(intl['X-IDE-Version'], '5.13.4', '国际版版本是 5.13.4')
+  assert.ok(dom['User-Agent']?.includes('5.13.2'), '国内 UA 与 X-IDE-Version 必须同版本')
+  assert.ok(intl['User-Agent']?.includes('5.13.4'), '国际 UA 与 X-IDE-Version 必须同版本')
 
   assert.equal(dom['X-IDE-Name'], 'WorkBuddy')
   assert.equal(dom['X-IDE-Type'], 'WorkBuddy')
@@ -1455,9 +1455,9 @@ test('🔴 国内版与国际版的 chat 头必须是各自对应的桌面端 5.
   assert.equal(intl['X-Domain'], 'www.workbuddy.ai')
   assert.equal(dom['X-Private-Data'], 'false')
   assert.equal(intl['X-Private-Data'], 'true')
-  assert.equal(dom['X-Client-Version'], '5.13.1')
+  assert.equal(dom['X-Client-Version'], '5.13.2')
   assert.equal(dom['X-Client-Product'], 'WorkBuddy')
-  assert.equal(intl['X-Client-Version'], '5.12.5')
+  assert.equal(intl['X-Client-Version'], '5.13.4')
   assert.equal(intl['X-Client-Product'], 'workbuddy-ai')
   assert.ok(!('X-Product-Code' in dom), '国内桌面端 chat 不再发 X-Product-Code')
   assert.ok(!('X-Product-Code' in intl), '国际服不再发 X-Product-Code')

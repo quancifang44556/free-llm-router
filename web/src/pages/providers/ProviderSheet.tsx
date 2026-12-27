@@ -14,6 +14,7 @@ import { cn, fmtInt } from '@/lib/utils'
 import { ImportForm } from './AddAccountDialog'
 import { LoginFlow, loginKindLabel } from './LoginFlow'
 import { AccountsTable, providerBalanceHint } from './ProvidersPage'
+import { DeviceTokenSection } from './DeviceTokenSection'
 import { ZcodeClaimSection } from './ZcodeClaimSection'
 
 const CAPS: {
@@ -184,6 +185,7 @@ function SheetBody({ provider, accounts, initialTab }: { provider: Provider; acc
         {tab === 'accounts' && (
           <>
             <PinSection provider={provider} accounts={accounts} />
+            {provider.id === 'buddy' && <DeviceTokenSection />}
             {provider.id === 'zcode' && accounts.length > 0 && <ZcodeClaimSection accounts={accounts} />}
             {reasons.length > 0 && (
               <div className="space-y-2 px-4 pt-5 sm:px-6">

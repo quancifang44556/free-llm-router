@@ -108,7 +108,7 @@ test('fetchClientTempKey：用国际版/企业版 accessToken 调 /v2/api-keys �
   assert.equal(captured[0]?.url, `https://www.workbuddy.ai${THREE_D_KEY_PATH}`)
   assert.equal(captured[0]?.headers.get('authorization'), 'Bearer oauth_intl_token')
   assert.equal(captured[0]?.headers.get('x-enterprise-id'), null)
-  assert.equal(captured[0]?.headers.get('x-client-version'), '5.12.5', '国际版应发 5.12.5（不得泄漏国内 5.13.1）')
+  assert.equal(captured[0]?.headers.get('x-client-version'), '5.13.4', '国际版应发 5.13.4（不得泄漏国内 5.13.2）')
   assert.equal(captured[0]?.headers.get('x-client-product'), 'workbuddy-ai', '国际版应发 workbuddy-ai（不得泄漏国内 WorkBuddy）')
   assert.deepEqual(captured[0]?.body, {
     name: THREE_D_KEY_NAME,

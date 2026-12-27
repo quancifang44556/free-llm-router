@@ -788,6 +788,11 @@ test('Bug 8：build-local-release.mjs 产出 ZIP 具备 Unix 0755/0644 权限位
       path.join(ROOT, 'scripts', 'build-local-release.mjs'),
       path.join(fakeRepo, 'scripts', 'build-local-release.mjs'),
     )
+    fs.mkdirSync(path.join(fakeRepo, 'scripts', 'device-token'), { recursive: true })
+    fs.copyFileSync(
+      path.join(ROOT, 'scripts', 'device-token', 'generate.cjs'),
+      path.join(fakeRepo, 'scripts', 'device-token', 'generate.cjs'),
+    )
     // 在假仓库根放敏感 .env 与 data/，断言它们绝不会被带进发布包
     fs.writeFileSync(path.join(fakeRepo, '.env'), 'API_KEY=sk-LiveSecretKey1234567890AbCdEfGhIjKl\n', 'utf8')
     fs.mkdirSync(path.join(fakeRepo, 'data'), { recursive: true })
@@ -810,6 +815,7 @@ test('Bug 8：build-local-release.mjs 产出 ZIP 具备 Unix 0755/0644 权限位
       'free-llm-router-local/README.txt',
       'free-llm-router-local/VERSION',
       'free-llm-router-local/dist/server.mjs',
+      'free-llm-router-local/scripts/device-token/generate.cjs',
       'free-llm-router-local/start-local.mjs',
       'free-llm-router-local/start-mac-linux.sh',
       'free-llm-router-local/start-windows.bat',

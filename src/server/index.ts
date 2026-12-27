@@ -27,6 +27,7 @@ import {
   type Env,
 } from '../env.js'
 import { createNodeRuntime } from './env.js'
+import { installNodeDeviceTokenRuntime, type NodeDeviceTokenRuntime } from './device-token-node.js'
 import { installUpstreamProxies, redactProxyUrl, type InstalledUpstreamProxies } from './cn-proxy.js'
 import worker, { checkWarmBalanceEligibility, executeAccountBalanceRefresh } from '../index.js'
 
@@ -323,7 +324,8 @@ export function startServer(options: ServerOptions = {}) {
   const runtime = createNodeRuntime(options.databasePath)
   const { env, db, taskRunnerNamespace } = runtime
 
-  // 0. 启动前准备（旧 Croli 多出口池已随 v2.3.0 移除，不再注入代理钩子）
+  // 0. 启动前准备：装配国内版 Buddy 设备令牌运行时（文件热读 / Windows 本机自动探测 / Wine）
+  let deviceTokenRuntime: NodeDeviceTokenRuntime | undefined = installNodeDeviceTokenRuntime(env)
 
   // 1. 恢复因重启中断的后台任务
   try {
@@ -658,7 +660,7 @@ export function startServer(options: ServerOptions = {}) {
       // 本地版启动器 start-local.mjs 已输出完整面板地址与口令框体，此处仅输出单行就绪确认，避免「VPS」字样双横幅冲突
       const displayHost = host === '0.0.0.0' || host === '::' ? '127.0.0.1' : host
       console.log(
-        `  ✅ 服务已就绪（监听 http://${displayHost}:${port} · 自动任务${autoCron ? '已启用' : '已禁用'}）\n`,
+        `  ✅ 服务已就绪（监听 http://${displayHost}:${port} · 自动任务${autoCron ? '已启用' : '已禁用'} · 设备令牌: ${deviceTokenRuntime?.label ?? '未配置'}）\n`,
       )
       return
     }
@@ -672,7 +674,8 @@ export function startServer(options: ServerOptions = {}) {
   ▸ 运行平台: Node.js ${process.version} (${process.arch} - ${process.platform})
   ▸ 数据库  : ${process.env.DATABASE_PATH || './data/router.db'}
   ▸ 鉴权密钥: ${env.API_KEY ? '已配置 (Bearer ****)' : '未设置 (所有请求都会返回 401)'}
-  ▸ 自动任务: ${autoCron ? '已启用 (每小时巡检与自动签到)' : '已禁用'}${installedProxies?.cnProxyLabel ? `\n  ▸ 国内出口: ${installedProxies.cnProxyLabel} (仅分流国内 Buddy 域)` : ''}${globalSummary ? `\n  ▸ 国际出口: ${globalSummary}` : ''}
+  ▸ 自动任务: ${autoCron ? '已启用 (每小时巡检与自动签到)' : '已禁用'}
+  ▸ 设备令牌: ${deviceTokenRuntime?.label ?? '未配置'}${installedProxies?.cnProxyLabel ? `\n  ▸ 国内出口: ${installedProxies.cnProxyLabel} (仅分流国内 Buddy 域)` : ''}${globalSummary ? `\n  ▸ 国际出口: ${globalSummary}` : ''}
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 `)
   })
@@ -683,6 +686,10 @@ export function startServer(options: ServerOptions = {}) {
     shuttingDown = true
     console.log('\n🛑 正在停止 free-llm-router 服务...')
     stopWarmSweep()
+    if (deviceTokenRuntime) {
+      deviceTokenRuntime.dispose()
+      deviceTokenRuntime = undefined
+    }
     if (installedProxies) {
       installedProxies.uninstall()
       installedProxies = undefined
@@ -733,6 +740,10 @@ export function startServer(options: ServerOptions = {}) {
   // 测试反复创建/关闭 server 时自动卸载信号监听与定时器，防止 MaxListenersExceededWarning
   server.once('close', () => {
     stopWarmSweep()
+    if (deviceTokenRuntime) {
+      deviceTokenRuntime.dispose()
+      deviceTokenRuntime = undefined
+    }
     if (cronInterval) clearInterval(cronInterval)
     clearInterval(pruneInterval)
     process.off('SIGINT', shutdown)

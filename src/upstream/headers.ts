@@ -35,15 +35,17 @@
  *   - 桌面三元组：`commit = fa0a0901906addaa1a4259f6df347388a5563ded`，`releaseDate = 1793288804029`
  *   - 共享 HTTP 层同样全链路追加 `X-Client-Version: 5.11.7` / `X-Client-Platform: windows` / `X-Client-Product: workbuddy-ai`
  */
+import { resolveDeviceToken } from './device-token.js'
+
 export type UpstreamRealm = 'cn' | 'global'
 
-export const CLIENT_VERSION = '5.13.1'
+export const CLIENT_VERSION = '5.13.2'
 export const CLI_VERSION = '2.185.0'
-/** 国内桌面端版本与内置 CLI（与 `CLIENT_VERSION` / `CLI_VERSION` 同源）。 */
-export const DESKTOP_VERSION = '5.13.1'
+/** 国内桌面端版本与内置 CLI（与 `CLIENT_VERSION` / `CLI_VERSION` 同源，2026-12-25 拆包）。 */
+export const DESKTOP_VERSION = '5.13.2'
 export const DESKTOP_CLI_VERSION = '2.185.0'
-export const DESKTOP_COMMIT_CN = '61cd03a9f38abd03b26b467a1606cd7ee9ebdf1b'
-export const DESKTOP_RELEASE_DATE_CN = 1796898248490
+export const DESKTOP_COMMIT_CN = '396a5079438f7c61f849c3728f92e6850e7a2b1c'
+export const DESKTOP_RELEASE_DATE_CN = 1797426483995
 
 /** 桌面端 `X-Client-*` 身份三头的固定字段（国内 `WorkBuddy` / 国际 `workbuddy-ai` 按 realm 区分）。 */
 export const CLIENT_IDENTITY_PLATFORM = 'windows'
@@ -131,20 +133,52 @@ export const CODEBUDDY_USER_AGENT = 'CodeBuddyIDE/1.106.1'
 export const CODEBUDDY_CLIENT_VERSION = '1.106.1'
 
 /**
- * 国际服**桌面端** `5.12.5` 分发包版本、内置 CLI 与三元组。
+ * 国际服**桌面端** `5.13.4` 分发包版本、内置 CLI 与三元组（2026-12-25 拆包，CLI 并档 2.185.0）。
  *
- * ## ⚠️ 中段必须是小写 `workbuddy-ai`，内置 CLI 随国际包同步为 `2.181.0`
+ * ## ⚠️ 中段必须是小写 `workbuddy-ai`
  *
  * 旧的大写 `WorkBuddy AI` 已失效（回 `11-128 request illegal`）；
- * 当前国际桌面端版本为 `5.12.5`（带 `CLI/2.181.0`），与 `X-IDE-Version: 5.12.5` / `X-Client-Version: 5.12.5` 完全同源。
+ * 当前国际桌面端版本为 `5.13.4`（带 `CLI/2.185.0`），与 `X-IDE-Version: 5.13.4` / `X-Client-Version: 5.13.4` 完全同源。
  */
-export const INTL_DESKTOP_VERSION = '5.12.5'
-export const INTL_CLI_VERSION = '2.181.0'
+export const INTL_DESKTOP_VERSION = '5.13.4'
+export const INTL_CLI_VERSION = '2.185.0'
 export const CLIENT_VERSION_INTL = INTL_DESKTOP_VERSION
 export const DESKTOP_VERSION_GL = INTL_DESKTOP_VERSION
-export const DESKTOP_COMMIT_GL = 'fa32a818e8923b79bf4e17240ef9391f9ed128cb'
-export const DESKTOP_RELEASE_DATE_GL = 1797266420316
+export const DESKTOP_COMMIT_GL = '82cc282b90c41e14b76e1f2d5e80b9a3c4176f02'
+export const DESKTOP_RELEASE_DATE_GL = 1798101950150
 export const INTL_DESKTOP_UA = `WorkBuddy/${INTL_DESKTOP_VERSION} workbuddy-ai/${INTL_DESKTOP_VERSION} CLI/${INTL_CLI_VERSION}`
+
+/**
+ * 构造 `X-Userinfo` 请求头（纯 Web Standard Base64，零 `Buffer` 依赖）。
+ *
+ * 对齐 CN `5.13.2` 真机抓包个人号形态：`base64({"uin":"<bareUid>","token_source":"bearer"})`；
+ * 企业号附加 `"owner_uin": enterpriseId`。
+ */
+export function buildUserinfoHeader(uid: string, enterpriseId?: string): string {
+  const bareUid = uid.replace(/^workbuddy:/, '').trim()
+  const payload: Record<string, string> = {
+    uin: bareUid,
+    token_source: 'bearer',
+  }
+  const eid = (enterpriseId ?? '').trim()
+  if (eid !== '') payload.owner_uin = eid
+  const bytes = new TextEncoder().encode(JSON.stringify(payload))
+  let bin = ''
+  for (let i = 0; i < bytes.length; i += 1) bin += String.fromCharCode(bytes[i]!)
+  return btoa(bin)
+}
+
+/** 按域与账号解析并注入 `X-Device-Token`（无可用令牌时优雅省略，不伪造）。 */
+function withDeviceToken(
+  headers: HeaderMap,
+  realm: UpstreamRealm,
+  uid?: string,
+  credentialDeviceToken?: string,
+): HeaderMap {
+  const tok = resolveDeviceToken({ realm, uid, credentialDeviceToken })
+  if (tok) headers['X-Device-Token'] = tok
+  return headers
+}
 
 /**
  * 国际服的**会话头族**（5 个）。
@@ -542,6 +576,8 @@ export function referenceChatHeaders(input: {
   sessionId?: string
   /** 国际服轮级 ID（重试须复用，否则上游视作新的一轮）。拿不到就省略。 */
   turnRequestId?: string
+  /** 账号凭据里自带的 `X-Device-Token`（优先级低于推送与文件热读）。 */
+  deviceToken?: string
   /**
    * 会话链（b3 三件套）开关，**按账号**取值（见 `SafetyConfig.sessionTrace`
    * 与 `AccountState.safetyOverride`）。
@@ -552,22 +588,26 @@ export function referenceChatHeaders(input: {
 }): HeaderMap {
   if (input.variant === 'workbuddy') return intlReferenceChatHeaders(input)
 
-  // 国内版（buddy）对齐官方 WorkBuddy CN 5.13.1 桌面端对话头真机报文：
+  // 国内版（buddy）对齐官方 WorkBuddy CN 5.13.2 桌面端对话头真机报文（2026-12-25 抓包）：
   // - Accept 精确发 `application/json`（上游照常返回 SSE 流）；
-  // - 补齐 OpenAI SDK 的 `X-Stainless-*` 与账号稳定派生的 `acp-connection-id`；
-  // - 严禁发送自造的 `X-Machine-ID` / `X-Session-ID`（官方 5.13.1 HTTP 头从未携带）；
-  // - 严禁调用 sessionTraceHeaders 或发送任何 `X-B3-*` / `b3` / `traceparent`（避免 CN 11-128 回归）。
+  // - `X-Stainless-Package-Version` 升级为 `7.39.0`；
+  // - 移除 `acp-connection-id`、`X-Requested-With`、`X-CodeBuddy-Request` 与自造 `X-Machine-ID`/`X-Session-ID`；
+  // - 补齐 `X-Auth-Method: bearer`、`X-Userinfo`、`X-Agent-Core: agent-cli`、`X-Feature-Module: local-task` 与 8 段 `baggage`；
+  // - 注入真实 `X-Device-Token`（有才发，无则省略）；
+  // - 严禁向 CN 发送 `X-B3-*` / `b3` / `traceparent`（避免历史 11-128 回归）。
   const conv = intlConversationHeaders({
     ...(input.conversationId === undefined ? {} : { conversationId: input.conversationId }),
     ...(input.turnRequestId === undefined ? {} : { turnRequestId: input.turnRequestId }),
   })
   const bareUid = input.uid.replace(/^workbuddy:/, '')
+  const convId = conv['X-Conversation-ID'] ?? ''
+  const reqId = conv['X-Conversation-Request-ID'] ?? ''
+  const traceId = deriveTraceId32(convId || reqId || bareUid)
   const headers: HeaderMap = {
     Accept: 'application/json',
     'Content-Type': 'application/json',
-    'X-Requested-With': 'XMLHttpRequest',
     'X-Stainless-Lang': 'js',
-    'X-Stainless-Package-Version': '6.25.0',
+    'X-Stainless-Package-Version': '7.39.0',
     'X-Stainless-OS': 'Windows',
     'X-Stainless-Arch': 'x64',
     'X-Stainless-Runtime': 'node',
@@ -581,20 +621,24 @@ export function referenceChatHeaders(input: {
     'X-IDE-Version': CLIENT_VERSION,
     'X-Agent-Purpose': 'conversation',
     'X-Agent-Type': 'main',
+    'X-Agent-Core': 'agent-cli',
     'X-Agent-Intent': 'craft',
     'X-Agent-Runtime': 'local-agent',
+    'X-Feature-Module': 'local-task',
     'X-Private-Data': 'false',
-    'X-CodeBuddy-Request': '1',
-    'acp-connection-id': deriveUuidLike(`acp:${bareUid}`),
     ...clientIdentityHeaders('cn'),
     ...conv,
-    baggage: `buddyId=,buddyName=,codebuddy.session_id=${conv['X-Conversation-ID']},codebuddy.conversation_request_id=${conv['X-Conversation-Request-ID']}`,
+    baggage: `buddyId=,buddyName=,workbuddy.prompt_request_id=${traceId},workbuddy.client_send_time=${Date.now()},codebuddy.session_id=${convId},workbuddy.client_platform=pc,codebuddy.conversation_request_id=${reqId},x-agent-intent=craft`,
   }
   if (input.accessToken !== '') {
     headers.Authorization = `Bearer ${input.accessToken}`
-    if (bareUid !== '') headers['X-User-Id'] = bareUid
+    headers['X-Auth-Method'] = 'bearer'
+    if (bareUid !== '') {
+      headers['X-User-Id'] = bareUid
+      headers['X-Userinfo'] = buildUserinfoHeader(bareUid)
+    }
   }
-  return headers
+  return withDeviceToken(headers, 'cn', bareUid, input.deviceToken)
 }
 
 /**
@@ -610,6 +654,7 @@ function intlReferenceChatHeaders(input: {
   turnRequestId?: string
   machineId?: string
   sessionId?: string
+  deviceToken?: string
   /** 该账号生效的会话链开关（不传则回落全局，见 `sessionTraceHeaders`）。 */
   sessionTrace?: boolean
 }): HeaderMap {
@@ -670,7 +715,7 @@ function intlReferenceChatHeaders(input: {
     const uid = input.uid.replace(/^workbuddy:/, '')
     if (uid !== '') headers['X-User-Id'] = uid
   }
-  return headers
+  return withDeviceToken(headers, 'global', input.uid, input.deviceToken)
 }
 
 /** chat 出站头：在 common 之上加鉴权与会话头族（`headers.go:198-268`）。 */
@@ -783,13 +828,13 @@ export function billingHeaders(input: {
     const uid = isGlobal ? input.uid.replace(/^workbuddy:/, '') : input.uid
     if (uid !== '') headers['X-User-Id'] = uid
   }
-  return headers
+  return withDeviceToken(headers, realm, input.uid)
 }
 
 /**
  * 桌面 RPC/上报头（用于任务列表 / 活动 / `/v2/report`）。
  *
- * 对齐官方 5.13.1/5.12.5 桌面端 RPC 形态：
+ * 对齐官方 5.13.2/5.13.4 桌面端 RPC 形态：
  * - `X-Domain` 统一为 `www.workbuddy.cn`（国际 `www.workbuddy.ai`），消除与请求主机名的矛盾；
  * - 去除 `Origin` / `Referer` / `X-Requested-With` / `X-CodeBuddy-Request` / `X-No-Enterprise-Id`，补齐 `X-Request-ID`。
  */
@@ -810,7 +855,7 @@ export function desktopHeaders(input: { uid: string; accessToken: string; realm?
   }
   if (uid !== '') headers['X-User-Id'] = uid
   if (input.accessToken !== '') headers.Authorization = `Bearer ${input.accessToken}`
-  return headers
+  return withDeviceToken(headers, realm, input.uid)
 }
 
 /**
@@ -848,7 +893,7 @@ export function catalogHeaders(input: {
       }
     }
   }
-  return headers
+  return withDeviceToken(headers, realm, bareUid)
 }
 
 /**

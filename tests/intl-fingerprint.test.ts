@@ -101,7 +101,7 @@ test('🔴 国际服所有出站头构造器均携带国际 5.12.5 的 workbuddy
     billingHeaders({ uid: 'workbuddy:u-1', accessToken: 'tok', realm: 'global' }),
   ]
   for (const h of glHeaders) {
-    assert.equal(h['X-Client-Version'], '5.12.5')
+    assert.equal(h['X-Client-Version'], '5.13.4')
     assert.equal(h['X-Client-Platform'], 'windows')
     assert.equal(h['X-Client-Product'], 'workbuddy-ai')
   }

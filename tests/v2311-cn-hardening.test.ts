@@ -17,10 +17,9 @@ import {
   referenceChatHeaders,
 } from '../src/upstream/headers.ts'
 
-const UUID_V4_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/
 const HEX_32_RE = /^[0-9a-f]{32}$/
 
-test('v2.3.11 CN chat 头精确对齐 5.13.1 真机报文且绝不发送自造设备头与 b3', () => {
+test('v2.3.11 CN chat 头精确对齐 5.13.2 真机报文且绝不发送自造设备头与 b3', () => {
   const h1 = referenceChatHeaders({
     uid: 'cn-user-1',
     accessToken: 'tok-cn',
@@ -30,30 +29,30 @@ test('v2.3.11 CN chat 头精确对齐 5.13.1 真机报文且绝不发送自造�
     conversationId: 'conv-1',
     turnRequestId: 'a'.repeat(32),
   })
-  const h2 = referenceChatHeaders({
-    uid: 'cn-user-1',
-    accessToken: 'tok-cn',
-    variant: 'buddy',
-  })
-  const hOther = referenceChatHeaders({
-    uid: 'cn-user-2',
-    accessToken: 'tok-cn-2',
-    variant: 'buddy',
-  })
 
   assert.equal(h1['Accept'], 'application/json')
   assert.equal(h1['X-Domain'], 'www.workbuddy.cn')
   assert.equal(h1['X-Stainless-Lang'], 'js')
-  assert.equal(h1['X-Stainless-Package-Version'], '6.25.0')
+  assert.equal(h1['X-Stainless-Package-Version'], '7.39.0')
   assert.equal(h1['X-Stainless-OS'], 'Windows')
   assert.equal(h1['X-Stainless-Arch'], 'x64')
   assert.equal(h1['X-Stainless-Runtime'], 'node')
   assert.equal(h1['X-Stainless-Runtime-Version'], 'v22.21.1')
   assert.equal(h1['X-Stainless-Retry-Count'], '0')
 
-  assert.match(h1['acp-connection-id'] ?? '', UUID_V4_RE)
-  assert.equal(h1['acp-connection-id'], h2['acp-connection-id'], '同账号 acp-connection-id 必须稳定')
-  assert.notEqual(h1['acp-connection-id'], hOther['acp-connection-id'], '不同账号 acp-connection-id 必须不同')
+  assert.equal(h1['acp-connection-id'], undefined)
+  assert.equal(h1['X-Requested-With'], undefined)
+  assert.equal(h1['X-CodeBuddy-Request'], undefined)
+  assert.equal(h1['X-Auth-Method'], 'bearer')
+  assert.equal(
+    h1['X-Userinfo'],
+    btoa(JSON.stringify({ uin: 'cn-user-1', token_source: 'bearer' })),
+  )
+  assert.equal(h1['X-Agent-Core'], 'agent-cli')
+  assert.equal(h1['X-Feature-Module'], 'local-task')
+  assert.equal((h1['baggage'] ?? '').split(',').length, 8)
+  assert.ok(h1['baggage']?.includes('workbuddy.client_platform=pc'))
+  assert.ok(h1['baggage']?.includes('x-agent-intent=craft'))
 
   assert.equal(h1['X-Machine-ID'], undefined)
   assert.equal(h1['X-Session-ID'], undefined)

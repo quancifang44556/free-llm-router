@@ -79,35 +79,35 @@ import type { ProviderCredential } from '../src/providers/types.ts'
 
 // ─────────────────────────── 1. headers.ts ───────────────────────────
 
-test('headers：国际版升级为 5.12.5 / CLI 2.181.0，国内版升级为 5.13.1 / CLI 2.185.0 且全链路携带 X-Client-* 三头', () => {
-  assert.equal(INTL_DESKTOP_VERSION, '5.12.5')
-  assert.equal(CLIENT_VERSION_INTL, '5.12.5')
-  assert.equal(DESKTOP_VERSION_GL, '5.12.5')
-  assert.equal(INTL_CLI_VERSION, '2.181.0')
+test('headers：国际版升级为 5.13.4 / CLI 2.185.0，国内版升级为 5.13.2 / CLI 2.185.0 且全链路携带 X-Client-* 三头', () => {
+  assert.equal(INTL_DESKTOP_VERSION, '5.13.4')
+  assert.equal(CLIENT_VERSION_INTL, '5.13.4')
+  assert.equal(DESKTOP_VERSION_GL, '5.13.4')
+  assert.equal(INTL_CLI_VERSION, '2.185.0')
   assert.equal(CLIENT_IDENTITY_PRODUCT_INTL, 'workbuddy-ai')
-  assert.equal(INTL_DESKTOP_UA, 'WorkBuddy/5.12.5 workbuddy-ai/5.12.5 CLI/2.181.0')
-  assert.equal(cliUserAgentIntl(), 'WorkBuddy/5.12.5 workbuddy-ai/5.12.5 CLI/2.181.0')
-  assert.equal(desktopUserAgent('global'), 'workbuddy-ai/5.12.5 workbuddy-ai/5.12.5 CLI/2.181.0')
+  assert.equal(INTL_DESKTOP_UA, 'WorkBuddy/5.13.4 workbuddy-ai/5.13.4 CLI/2.185.0')
+  assert.equal(cliUserAgentIntl(), 'WorkBuddy/5.13.4 workbuddy-ai/5.13.4 CLI/2.185.0')
+  assert.equal(desktopUserAgent('global'), 'workbuddy-ai/5.13.4 workbuddy-ai/5.13.4 CLI/2.185.0')
   assert.equal(billingUserAgent('global'), 'axios/1.16.1')
 
-  assert.equal(CLIENT_VERSION, '5.13.1')
+  assert.equal(CLIENT_VERSION, '5.13.2')
   assert.equal(CLI_VERSION, '2.185.0')
-  assert.equal(cliUserAgent(), 'WorkBuddy/5.13.1 WorkBuddy/5.13.1 CLI/2.185.0')
+  assert.equal(cliUserAgent(), 'WorkBuddy/5.13.2 WorkBuddy/5.13.2 CLI/2.185.0')
 
   assert.deepEqual(clientIdentityHeaders('cn'), {
-    'X-Client-Version': '5.13.1',
+    'X-Client-Version': '5.13.2',
     'X-Client-Platform': CLIENT_IDENTITY_PLATFORM,
     'X-Client-Product': CLIENT_IDENTITY_PRODUCT,
   })
   assert.deepEqual(clientIdentityHeaders('global'), {
-    'X-Client-Version': '5.12.5',
+    'X-Client-Version': '5.13.4',
     'X-Client-Platform': 'windows',
     'X-Client-Product': 'workbuddy-ai',
   })
 
   const glTriple = desktopVersionTriple('global')
-  assert.equal(glTriple.version, '5.12.5')
-  assert.equal(glTriple.cliVersion, '2.181.0')
+  assert.equal(glTriple.version, '5.13.4')
+  assert.equal(glTriple.cliVersion, '2.185.0')
 
   const intlBuilders: Array<[string, Record<string, string>]> = [
     ['referenceChatHeaders(workbuddy)', referenceChatHeaders({ uid: 'workbuddy:u1', accessToken: 'tok', variant: 'workbuddy' })],
@@ -129,15 +129,15 @@ test('headers：国际版升级为 5.12.5 / CLI 2.181.0，国内版升级为 5.1
   ]
 
   for (const [label, h] of intlBuilders) {
-    assert.equal(h['X-Client-Version'], '5.12.5', `${label} 缺少或错误的 X-Client-Version`)
+    assert.equal(h['X-Client-Version'], '5.13.4', `${label} 缺少或错误的 X-Client-Version`)
     assert.equal(h['X-Client-Platform'], 'windows', `${label} 缺少或错误的 X-Client-Platform`)
     assert.equal(h['X-Client-Product'], 'workbuddy-ai', `${label} 缺少或错误的 X-Client-Product`)
   }
 
-  // 国内 referenceChatHeaders 升级为 WorkBuddy CN 5.13.1 桌面口径；web/mp 维持各自平台头
+  // 国内 referenceChatHeaders 升级为 WorkBuddy CN 5.13.2 桌面口径；web/mp 维持各自平台头
   const cnRef = referenceChatHeaders({ uid: 'u-cn', accessToken: 'tok', variant: 'buddy' })
   assert.equal(cnRef['X-IDE-Name'], 'WorkBuddy')
-  assert.equal(cnRef['X-Client-Version'], '5.13.1')
+  assert.equal(cnRef['X-Client-Version'], '5.13.2')
   assert.equal(cnRef['X-Client-Product'], 'WorkBuddy')
   assert.equal(webHeaders({ uid: 'u-cn', accessToken: 'tok' })['x-client-platform'], 'web')
   assert.equal(mpHeaders({ uid: 'u-cn', accessToken: 'tok' })['X-Client-Platform'], 'mp-weixin')

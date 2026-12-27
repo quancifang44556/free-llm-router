@@ -1936,6 +1936,106 @@ export function prepareChatBody(input: unknown): PrepareResult {
 }
 
 /**
+ * 为 `buddy` / `workbuddy` 出站请求体注入官方 `5.13.x` 客户端形态字段（缺才补、已有不动）。
+ *
+ * 依据 2026-12-25 双版本真机抓包（CN `5.13.2` / GL `5.13.4`）：
+ * 1. `cache_retention`: 缺省 `'long'`；
+ * 2. `reasoning_summary`: 仅当显式存在 `reasoning_effort`（string）/ `reasoning.effort`（string）
+ *    或 `thinking.type === 'enabled'` 时补 `'auto'`；
+ * 3. `extra_vars`: 包含 `initiator`、`interactionType` 与 JSON 字符串 `harnessMetadata`
+ *    （含同会话稳定的合法 UUIDv7 `contextWindowId`）。
+ *
+ * ⚠️ 仅用于 `buddy` / `workbuddy`，严禁污染其他供应商请求体。
+ */
+const BUDDY_PROC_START_MS = Date.now()
+
+function fnv1aHex8(text: string): string {
+  let h = 0x811c9dc5
+  for (let i = 0; i < text.length; i += 1) {
+    h ^= text.charCodeAt(i)
+    h = Math.imul(h, 0x01000193) >>> 0
+  }
+  h = (h ^ (h >>> 15)) >>> 0
+  h = Math.imul(h, 0x2545f491) >>> 0
+  h = (h ^ (h >>> 13)) >>> 0
+  return h.toString(16).padStart(8, '0')
+}
+
+function deriveBuddyContextWindowId(seed: string): string {
+  const safeSeed = seed || 'no-conversation'
+  const hexTail = `${fnv1aHex8(`ctxwin:${safeSeed}#a`)}${fnv1aHex8(`ctxwin:${safeSeed}#b`)}${fnv1aHex8(`ctxwin:${safeSeed}#c`)}`
+  const msHex = Math.max(0, Math.floor(BUDDY_PROC_START_MS)).toString(16).padStart(12, '0').slice(-12)
+  const raw = `${msHex}${hexTail}`.slice(0, 32)
+  const versioned = `${raw.slice(0, 12)}7${raw.slice(13)}`
+  const variant = (Number.parseInt(versioned.slice(16, 18), 16) & 0x3f) | 0x80
+  const v = `${versioned.slice(0, 16)}${variant.toString(16).padStart(2, '0')}${versioned.slice(18)}`
+  return [v.slice(0, 8), v.slice(8, 12), v.slice(12, 16), v.slice(16, 20), v.slice(20)].join('-')
+}
+
+function buddyReasoningRequested(obj: Record<string, unknown>): boolean {
+  if (typeof obj.reasoning_effort === 'string' || typeof obj.reasoningEffort === 'string') return true
+  const reasoning = obj.reasoning
+  if (reasoning && typeof reasoning === 'object' && !Array.isArray(reasoning)) {
+    if (typeof (reasoning as Record<string, unknown>).effort === 'string') return true
+  }
+  const thinking = obj.thinking
+  if (thinking && typeof thinking === 'object' && !Array.isArray(thinking)) {
+    const typ = (thinking as Record<string, unknown>).type
+    if (typeof typ === 'string' && typ.trim().toLowerCase() === 'enabled') return true
+  }
+  return false
+}
+
+export function injectBuddyClientExtras(
+  rawBody: string,
+  opts: { cliVersion?: string; conversationId?: string; turnRequestId?: string } = {},
+): string {
+  let obj: unknown
+  try {
+    obj = JSON.parse(rawBody)
+  } catch {
+    return rawBody
+  }
+  if (obj === null || typeof obj !== 'object' || Array.isArray(obj)) return rawBody
+  const rec = obj as Record<string, unknown>
+  let changed = false
+
+  if (rec.cache_retention === undefined) {
+    rec.cache_retention = 'long'
+    changed = true
+  }
+  if (rec.reasoning_summary === undefined && buddyReasoningRequested(rec)) {
+    rec.reasoning_summary = 'auto'
+    changed = true
+  }
+  if (rec.extra_vars === undefined) {
+    const msgs = Array.isArray(rec.messages) ? rec.messages : []
+    const lastMsg = msgs.length > 0 ? msgs[msgs.length - 1] : undefined
+    const lastRole =
+      lastMsg && typeof lastMsg === 'object' && !Array.isArray(lastMsg)
+        ? String((lastMsg as Record<string, unknown>).role ?? '').trim().toLowerCase()
+        : 'user'
+    const initiator = lastRole === '' || lastRole === 'user' ? 'user' : 'agent'
+    const cliVersion = opts.cliVersion?.trim() || '2.185.0'
+    const seed = opts.conversationId?.trim() || opts.turnRequestId?.trim() || ''
+    rec.extra_vars = {
+      harnessMetadata: JSON.stringify({
+        schemaVersion: 1,
+        harnessVersion: cliVersion,
+        stepIndex: 0,
+        contextWindowId: deriveBuddyContextWindowId(seed),
+        agent: { depth: 0 },
+      }),
+      initiator,
+      interactionType: 'prompt',
+    }
+    changed = true
+  }
+
+  return changed ? JSON.stringify(rec) : rawBody
+}
+
+/**
  * 反探测脱敏（AGENTS.md §6.6）—— 整体请求体上的兜底一遍。
  *
  * 裸 5 位拦截码已在 `scrubFingerprintText` 里按**文本字段**改写（正文 / 推理 / 工具参数，

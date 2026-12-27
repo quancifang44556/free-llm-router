@@ -72,6 +72,11 @@ for (const f of FILES) {
 
 mkdirSync(join(OUT, 'dist'), { recursive: true })
 cpSync(join(ROOT, 'dist', 'server.mjs'), join(OUT, 'dist', 'server.mjs'))
+const HAS_GENERATE_SCRIPT = existsSync(join(ROOT, 'scripts', 'device-token', 'generate.cjs'))
+if (HAS_GENERATE_SCRIPT) {
+  mkdirSync(join(OUT, 'scripts', 'device-token'), { recursive: true })
+  cpSync(join(ROOT, 'scripts', 'device-token', 'generate.cjs'), join(OUT, 'scripts', 'device-token', 'generate.cjs'))
+}
 
 // ④ 写入纯文本 VERSION 与详尽 README.txt
 const version = String(JSON.parse(readFileSync(join(ROOT, 'package.json'), 'utf8')).version).trim()
@@ -176,6 +181,18 @@ writeFileSync(
     node start-local.mjs --port 8080      # 指定固定端口（也可在 .env 中写 PORT=8080）
     node start-local.mjs --host 0.0.0.0   # 允许局域网其他设备访问
     node start-local.mjs --no-open        # 启动后不自动弹出浏览器
+
+
+国内版 Buddy 设备令牌（X-Device-Token）说明
+-------------------------------------------
+  自 2026-12 下旬起，国内版 Buddy 在连续对话后会对缺失真实设备令牌的会话触发 12153 吊销。
+  - Windows 本地部署：若本机已安装官方 WorkBuddy 客户端，启动后会自动探测其自带的
+    native/turing-sdk，每 4 分钟以独立子进程刷新内存令牌，无需任何额外配置（若要关闭可在
+    .env 中设置 DEVICE_TOKEN_AUTO=0）。
+  - macOS / Linux / 未装官方客户端：可将官方 native/turing-sdk 拷贝后配合本包自带的
+    scripts/device-token/generate.cjs 定时写入文件（在 .env 设置 DEVICE_TOKEN_FILE=<路径>）
+    或通过 --push 推送到本机管理接口 /admin/device-token。
+  - 就绪后（可在控制台「Buddy（国内版）」抽屉查看脱敏状态），旧的无设备会话请重新微信扫码登录一次。
 `,
   'utf8',
 )
@@ -207,6 +224,7 @@ const TEXT_CHECK_FILES = [
   'VERSION',
   'README.txt',
   'dist/server.mjs',
+  ...(HAS_GENERATE_SCRIPT ? ['scripts/device-token/generate.cjs'] : []),
 ]
 
 for (const f of TEXT_CHECK_FILES) {
