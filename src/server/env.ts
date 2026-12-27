@@ -161,6 +161,11 @@ export function createNodeRuntime(databasePath?: string): NodeRuntimeContext {
     DEVICE_TOKEN_SDK_DIR: process.env.DEVICE_TOKEN_SDK_DIR?.trim(),
     DEVICE_TOKEN_NODE: process.env.DEVICE_TOKEN_NODE?.trim(),
     DEVICE_TOKEN_AUTO: process.env.DEVICE_TOKEN_AUTO?.trim(),
+    SELF_UPDATE_ENABLED: process.env.SELF_UPDATE_ENABLED?.trim(),
+    SELF_UPDATE_MODE: process.env.SELF_UPDATE_MODE?.trim(),
+    SELF_UPDATE_REPO: process.env.SELF_UPDATE_REPO?.trim(),
+    SELF_UPDATE_MIRROR: process.env.SELF_UPDATE_MIRROR?.trim(),
+    SELF_UPDATE_PUBKEY: process.env.SELF_UPDATE_PUBKEY?.trim(),
   }
 
   const accountPoolNamespace = new NodeDurableObjectNamespace<AccountPoolDO>(

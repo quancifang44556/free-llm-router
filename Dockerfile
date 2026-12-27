@@ -14,6 +14,7 @@ ENV NODE_ENV=production \
 RUN mkdir -p /app/data && chown -R node:node /app
 
 COPY --chown=node:node dist/server.mjs ./dist/server.mjs
+COPY --chown=node:node scripts/bootstrap-server.mjs ./bootstrap.mjs
 
 USER node
 
@@ -21,4 +22,4 @@ EXPOSE 11451
 
 VOLUME ["/app/data"]
 
-CMD ["node", "dist/server.mjs"]
+CMD ["node", "bootstrap.mjs"]

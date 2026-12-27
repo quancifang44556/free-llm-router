@@ -27,6 +27,7 @@ import { useEffect, useMemo, useState, type ReactNode } from 'react'
 import { toast } from 'sonner'
 import { PageHeader } from '@/components/layout/PageHeader'
 import { AggregateOrderCard } from '@/components/AggregateOrderCard'
+import { SystemUpdateCard } from '@/components/SystemUpdateCard'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Card, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
@@ -95,8 +96,33 @@ interface SearchableCardItem {
 }
 
 export function ConfigPage() {
-  const [activeGroup, setActiveGroup] = useState<GroupId>('connect')
+  const [activeGroup, setActiveGroup] = useState<GroupId>(() => {
+    const hash = typeof window !== 'undefined' ? window.location.hash : ''
+    const qIdx = hash.indexOf('?')
+    if (qIdx >= 0) {
+      const g = new URLSearchParams(hash.slice(qIdx + 1)).get('group')
+      if (g && ['connect', 'routing', 'automation', 'security', 'status'].includes(g)) {
+        return g as GroupId
+      }
+    }
+    return 'connect'
+  })
   const [search, setSearch] = useState('')
+
+  useEffect(() => {
+    const onHash = () => {
+      const hash = window.location.hash
+      const qIdx = hash.indexOf('?')
+      if (qIdx >= 0) {
+        const g = new URLSearchParams(hash.slice(qIdx + 1)).get('group')
+        if (g && ['connect', 'routing', 'automation', 'security', 'status'].includes(g)) {
+          setActiveGroup(g as GroupId)
+        }
+      }
+    }
+    window.addEventListener('hashchange', onHash)
+    return () => window.removeEventListener('hashchange', onHash)
+  }, [])
 
   const items: SearchableCardItem[] = useMemo(
     () => [
@@ -153,6 +179,12 @@ export function ConfigPage() {
         group: 'security',
         keywords: '永久积分锁 锁 积分保留线 0倍率 免费模型 豁免 permanent-locks 保护',
         render: () => <LocksCard />,
+      },
+      {
+        id: 'system-update',
+        group: 'status',
+        keywords: '系统更新 自动更新 手动更新 升级 回滚 版本 release 检查更新 自更新',
+        render: () => <SystemUpdateCard />,
       },
       {
         id: 'runtime-status',

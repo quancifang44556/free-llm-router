@@ -44,6 +44,7 @@ const DEFAULT_HERE = dirname(fileURLToPath(import.meta.url))
 /** 允许更新的程序本体文件清单（含升级器自更新）。 */
 export const REPLACE_FILES = [
   'dist/server.mjs',
+  'scripts/device-token/generate.cjs',
   'VERSION',
   'start-local.mjs',
   'start-windows.bat',

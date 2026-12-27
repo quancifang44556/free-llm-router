@@ -32,7 +32,9 @@ services:
       # 账号凭据 + 用量都在 data/ 里，**务必持久化**
       # ⚠️ router.db 里的 system_kv 存着 credential_key —— 丢了这个文件等于所有账号要重新登录
       - ./data:/app/data
-      - ./dist/server.mjs:/app/dist/server.mjs
+      # 改为目录挂载以支持容器内在线自更新（原子 rename 替换 server.mjs，避开单文件挂载 EBUSY / inode 滞留）
+      # 宿主机需确保 ./dist 对容器内 UID 1000（node）具备读写权限
+      - ./dist:/app/dist
     # ⚠️ 不限制日志大小会无限增长（线上曾出现「日志把有用信息埋没」）
     logging:
       driver: json-file

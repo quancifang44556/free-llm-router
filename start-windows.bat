@@ -26,8 +26,19 @@ if errorlevel 1 goto oldnode
 
 echo   正在检查环境并启动服务，请稍候...
 echo.
+set "FLR_SUPERVISED=1"
+
+:launch_loop
 node --no-warnings "%~dp0start-local.mjs" %*
 set "EXIT_CODE=%ERRORLEVEL%"
+
+if "%EXIT_CODE%"=="75" (
+  echo.
+  echo   正在重启以应用新版本...
+  echo.
+  timeout /t 1 /nobreak >nul 2>nul
+  goto launch_loop
+)
 
 if not "%EXIT_CODE%"=="0" (
   if not "%EXIT_CODE%"=="130" (

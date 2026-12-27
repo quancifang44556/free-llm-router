@@ -330,6 +330,13 @@ import {
   jsonError,
 } from './gateway/http.js'
 import { APP_VERSION } from './version.js'
+import {
+  applySelfUpdate,
+  checkSelfUpdate,
+  getSelfUpdateStatus,
+  rollbackSelfUpdate,
+  saveSelfUpdateConfig,
+} from './gateway/self-update.js'
 import { bindBuddy, WORKBUDDY_INTL } from './providers/buddy.js'
 import {
   DEFAULT_PROVIDER,
@@ -4151,6 +4158,74 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
       clearDeviceToken({ uid: targetUid })
       return json({ ok: true, status: getDeviceTokenStatus() })
     }
+  }
+
+  // ── 系统自带更新管理（仅限主密钥 Bearer 鉴权，子密钥已被上方鉴权拦截） ──
+  if (path === '/admin/update/status' && request.method === 'GET') {
+    return json({ ok: true, status: getSelfUpdateStatus() })
+  }
+  if (path === '/admin/update/check' && request.method === 'POST') {
+    const res = await checkSelfUpdate()
+    return json(
+      { ok: res.ok, status: res.state, ...(res.error ? { error: { message: res.error, code: res.code } } : {}) },
+      res.ok ? 200 : (res.status ?? 502),
+    )
+  }
+  if (path === '/admin/update/config' && request.method === 'PUT') {
+    let body: Record<string, unknown>
+    try {
+      body = (await readJsonCapped(request, 8 * 1024)) as Record<string, unknown>
+    } catch (err) {
+      if (err instanceof BodyTooLargeError) {
+        return json({ error: { message: '请求体过大（上限 8 KiB）' } }, 413)
+      }
+      return json({ error: { message: '请求体必须是合法 JSON' } }, 400)
+    }
+    const res = await saveSelfUpdateConfig(body)
+    return json(
+      { ok: res.ok, status: res.state, ...(res.error ? { error: { message: res.error, code: res.code } } : {}) },
+      res.ok ? 200 : (res.status ?? 400),
+    )
+  }
+  if (path === '/admin/update/apply' && request.method === 'POST') {
+    let body: Record<string, unknown> = {}
+    try {
+      const text = await request.text()
+      if (text.trim()) body = JSON.parse(text) as Record<string, unknown>
+    } catch {
+      return json({ error: { message: '请求体必须是合法 JSON' } }, 400)
+    }
+    const res = await applySelfUpdate({ force: body.force === true })
+    return json(
+      {
+        ok: res.ok,
+        restarting: Boolean(res.restarting),
+        status: res.state,
+        ...(res.activeRequests !== undefined ? { activeRequests: res.activeRequests } : {}),
+        ...(res.error ? { error: { message: res.error, code: res.code } } : {}),
+      },
+      res.ok ? 200 : (res.status ?? 400),
+    )
+  }
+  if (path === '/admin/update/rollback' && request.method === 'POST') {
+    let body: Record<string, unknown> = {}
+    try {
+      const text = await request.text()
+      if (text.trim()) body = JSON.parse(text) as Record<string, unknown>
+    } catch {
+      return json({ error: { message: '请求体必须是合法 JSON' } }, 400)
+    }
+    const backup = typeof body.backup === 'string' ? body.backup : undefined
+    const res = await rollbackSelfUpdate({ backup })
+    return json(
+      {
+        ok: res.ok,
+        restarting: Boolean(res.restarting),
+        status: res.state,
+        ...(res.error ? { error: { message: res.error, code: res.code } } : {}),
+      },
+      res.ok ? 200 : (res.status ?? 400),
+    )
   }
 
   // ── 防封（风控规避）配置 ──

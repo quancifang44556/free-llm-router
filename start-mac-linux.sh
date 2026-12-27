@@ -25,4 +25,18 @@ if ! node -e 'const v=process.env.FLR_TEST_NODE_VERSION||process.versions.node;c
   exit 1
 fi
 
-exec node --no-warnings "./start-local.mjs" "$@"
+export FLR_SUPERVISED=1
+while true; do
+  set +e
+  node --no-warnings "./start-local.mjs" "$@"
+  EXIT_CODE=$?
+  set -e
+  if [ "$EXIT_CODE" -eq 75 ]; then
+    echo ""
+    echo "  正在重启以应用新版本..."
+    echo ""
+    sleep 1
+    continue
+  fi
+  exit "$EXIT_CODE"
+done
