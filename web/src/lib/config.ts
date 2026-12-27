@@ -124,6 +124,188 @@ export function useSaveUnifiedModels() {
   })
 }
 
+export interface HistoryTrimConfig {
+  enabled: boolean
+  maxToolLength: number
+  compressToolResults: boolean
+  truncationMode: 'head' | 'head-tail'
+  preserveSystemPrompt: boolean
+  preserveToolErrors: boolean
+  foldContentBlocks: boolean
+}
+
+export interface ParamOverrideRule {
+  name?: string
+  enabled?: boolean
+  provider?: string
+  model?: string
+  set?: Record<string, unknown>
+  delete?: string[]
+}
+
+export interface SystemPromptRule {
+  name?: string
+  enabled?: boolean
+  provider?: string
+  model?: string
+  mode: 'prepend' | 'append' | 'replace'
+  prompt: string
+}
+
+export interface GatewayMiddlewareConfig {
+  enabled: boolean
+  historyTrim: HistoryTrimConfig
+  paramOverride: { enabled: boolean; rules: ParamOverrideRule[] }
+  systemPrompt: { enabled: boolean; rules: SystemPromptRule[] }
+  thinkTags: {
+    enabled: boolean
+    mode: 'extract' | 'merge'
+    providers?: string[]
+    models?: string[]
+  }
+  swapDetect: {
+    enabled: boolean
+    extraWhitelist: string[]
+  }
+}
+
+export interface SwapAlertEntry {
+  id: string
+  at: number
+  provider: string
+  uid: string
+  requestedModel: string
+  servedModel: string
+}
+
+export interface SwapPairStat {
+  provider: string
+  requestedModel: string
+  servedModel: string
+  count: number
+  lastSeenAt: number
+  lastUid: string
+}
+
+export interface SwapStatsSnapshot {
+  totalChecked: number
+  totalSwapped: number
+  pairs: SwapPairStat[]
+  recentAlerts: SwapAlertEntry[]
+  updatedAt: number
+}
+
+export interface GatewayMiddlewareResponse {
+  ok?: boolean
+  config: GatewayMiddlewareConfig
+  swapStats: SwapStatsSnapshot
+  builtinWhitelist: string[]
+}
+
+const DEFAULT_MIDDLEWARE_CONFIG: GatewayMiddlewareConfig = {
+  enabled: false,
+  historyTrim: {
+    enabled: false,
+    maxToolLength: 2000,
+    compressToolResults: true,
+    truncationMode: 'head',
+    preserveSystemPrompt: false,
+    preserveToolErrors: false,
+    foldContentBlocks: false,
+  },
+  paramOverride: { enabled: false, rules: [] },
+  systemPrompt: { enabled: false, rules: [] },
+  thinkTags: { enabled: false, mode: 'extract', providers: [], models: [] },
+  swapDetect: { enabled: false, extraWhitelist: [] },
+}
+
+const EMPTY_SWAP_STATS: SwapStatsSnapshot = {
+  totalChecked: 0,
+  totalSwapped: 0,
+  pairs: [],
+  recentAlerts: [],
+  updatedAt: 0,
+}
+
+function unwrapGatewayMiddleware(raw: Partial<GatewayMiddlewareResponse>): GatewayMiddlewareResponse {
+  const c = raw.config ?? DEFAULT_MIDDLEWARE_CONFIG
+  return {
+    ok: raw.ok ?? true,
+    config: {
+      enabled: Boolean(c.enabled),
+      historyTrim: {
+        ...DEFAULT_MIDDLEWARE_CONFIG.historyTrim,
+        ...(c.historyTrim ?? {}),
+      },
+      paramOverride: {
+        enabled: Boolean(c.paramOverride?.enabled),
+        rules: Array.isArray(c.paramOverride?.rules) ? c.paramOverride.rules : [],
+      },
+      systemPrompt: {
+        enabled: Boolean(c.systemPrompt?.enabled),
+        rules: Array.isArray(c.systemPrompt?.rules) ? c.systemPrompt.rules : [],
+      },
+      thinkTags: {
+        enabled: Boolean(c.thinkTags?.enabled),
+        mode: c.thinkTags?.mode === 'merge' ? 'merge' : 'extract',
+        providers: Array.isArray(c.thinkTags?.providers) ? c.thinkTags.providers : [],
+        models: Array.isArray(c.thinkTags?.models) ? c.thinkTags.models : [],
+      },
+      swapDetect: {
+        enabled: Boolean(c.swapDetect?.enabled),
+        extraWhitelist: Array.isArray(c.swapDetect?.extraWhitelist) ? c.swapDetect.extraWhitelist : [],
+      },
+    },
+    swapStats: raw.swapStats ?? EMPTY_SWAP_STATS,
+    builtinWhitelist: Array.isArray(raw.builtinWhitelist) ? raw.builtinWhitelist : [],
+  }
+}
+
+export function useGatewayMiddlewareConfig() {
+  return useQuery({
+    queryKey: ['gateway-middleware'],
+    queryFn: () =>
+      api<Partial<GatewayMiddlewareResponse>>('/admin/config/gateway-middleware').then(unwrapGatewayMiddleware),
+    staleTime: 30_000,
+  })
+}
+
+export function useSaveGatewayMiddleware() {
+  const qc = useQueryClient()
+  return useMutation<GatewayMiddlewareResponse, Error, GatewayMiddlewareConfig>({
+    mutationFn: (config) =>
+      api<Partial<GatewayMiddlewareResponse>>('/admin/config/gateway-middleware', {
+        method: 'PUT',
+        json: config,
+      }).then(unwrapGatewayMiddleware),
+    onSuccess: (res) => {
+      qc.setQueryData(['gateway-middleware'], res)
+      toast.success('网关中间件配置已保存', {
+        description: res.config.enabled ? '规则流水线与实时监测已双分片生效。' : '网关中间件总开关当前处于关闭状态。',
+      })
+    },
+    onError: (e) => toast.error('保存网关中间件配置失败', { description: e.message }),
+  })
+}
+
+export function useClearSwapStats() {
+  const qc = useQueryClient()
+  return useMutation<{ ok: boolean; swapStats: SwapStatsSnapshot }, Error, void>({
+    mutationFn: () =>
+      api<{ ok: boolean; swapStats: SwapStatsSnapshot }>('/admin/config/gateway-middleware/swap-stats/clear', {
+        method: 'POST',
+        json: {},
+      }),
+    onSuccess: (res) => {
+      qc.setQueryData<GatewayMiddlewareResponse | undefined>(['gateway-middleware'], (prev) =>
+        prev ? { ...prev, swapStats: res.swapStats } : prev,
+      )
+      toast.success('已清空偷换模型监测统计')
+    },
+    onError: (e) => toast.error('清空监测统计失败', { description: e.message }),
+  })
+}
+
 export function useRoutingConfig() {
   return useQuery({
     queryKey: ['routing'],

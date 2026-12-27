@@ -27,6 +27,7 @@ import { useEffect, useMemo, useState, type ReactNode } from 'react'
 import { toast } from 'sonner'
 import { PageHeader } from '@/components/layout/PageHeader'
 import { AggregateOrderCard } from '@/components/AggregateOrderCard'
+import { GatewayMiddlewareCard } from '@/components/GatewayMiddlewareCard'
 import { SystemUpdateCard } from '@/components/SystemUpdateCard'
 import { useHashParam } from '@/lib/router'
 import { Badge } from '@/components/ui/badge'
@@ -139,6 +140,12 @@ export function ConfigPage() {
         group: 'routing',
         keywords: '统一模型映射 出口感知别名 unified-models alias 别名 映射 claude sonnet opus deepseek glm buddy workbuddy codearts modelscope 国内版 国际版',
         render: () => <UnifiedModelsCard />,
+      },
+      {
+        id: 'gateway-middleware',
+        group: 'routing',
+        keywords: '网关中间件 规则化中间件流水线 hook pipeline history-trim 上下文瘦身 param-override 参数覆写 system-prompt 系统提示词 think-tags 思考标签 reasoning_content swap-detect 暗中偷换模型 监测 白名单 hy4.1-flash',
+        render: () => <GatewayMiddlewareCard />,
       },
       {
         id: 'automation-schedule',

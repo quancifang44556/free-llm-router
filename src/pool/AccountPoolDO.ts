@@ -34,6 +34,15 @@ import {
   sanitizeUnifiedModelsConfig,
   type UnifiedModelsConfig,
 } from '../gateway/unified-models.js'
+import {
+  defaultGatewayMiddlewareConfig,
+  mergeGatewayMiddlewareConfig,
+  sanitizeGatewayMiddlewareConfig,
+  SwapStatsCollector,
+  type GatewayMiddlewareConfig,
+  type SwapAlertEntry,
+  type SwapStatsSnapshot,
+} from '../gateway/middleware.js'
 import { sanitizeModelFallbackMap } from '../gateway/model-fallback.js'
 import {
   sanitizeAggregateCustomGroups,
@@ -1128,6 +1137,9 @@ export class AccountPoolDO extends DurableObject<Env> {
   private cachedExclusiveModels?: string[] | null
   private cachedCorsConfig?: PersistedCorsConfig | null
   private cachedUnifiedModelsConfig?: UnifiedModelsConfig
+  private cachedGatewayMiddlewareConfig?: GatewayMiddlewareConfig
+  /** 「暗中偷换模型」有界内存统计器（纯内存汇聚，不落 SQLite，避免高频写盘）。 */
+  private readonly swapStatsCollector = new SwapStatsCollector()
 
   /** 读取当前分片已同步的动态 Pro 专属模型列表（未同步过返回 `undefined`，触发冷启动兜底表）。 */
   async getExclusiveModels(): Promise<string[] | undefined> {
@@ -1391,6 +1403,54 @@ export class AccountPoolDO extends DurableObject<Env> {
     await this.ctx.storage.put('systemUnifiedModels', next)
     this.cachedUnifiedModelsConfig = next
     return next
+  }
+
+  /**
+   * 读取持久化的网关规则化中间件配置（`systemGatewayMiddleware`）。
+   *
+   * 总开关及全部子能力默认关闭（opt-in），不改变任何既有请求/响应行为。
+   */
+  async getGatewayMiddlewareConfig(): Promise<GatewayMiddlewareConfig> {
+    if (this.cachedGatewayMiddlewareConfig !== undefined) {
+      return this.cachedGatewayMiddlewareConfig
+    }
+    const raw = await this.ctx.storage.get<unknown>('systemGatewayMiddleware')
+    const config = raw === undefined ? defaultGatewayMiddlewareConfig() : sanitizeGatewayMiddlewareConfig(raw)
+    this.cachedGatewayMiddlewareConfig = config
+    return config
+  }
+
+  /**
+   * 写入持久化的网关规则化中间件配置（`systemGatewayMiddleware`），支持整表更新、局部合并或 `null` 重置。
+   */
+  async setGatewayMiddlewareConfig(input: unknown): Promise<GatewayMiddlewareConfig> {
+    if (input === null) {
+      const empty = defaultGatewayMiddlewareConfig()
+      await this.ctx.storage.put('systemGatewayMiddleware', empty)
+      this.cachedGatewayMiddlewareConfig = empty
+      return empty
+    }
+    const cur = await this.getGatewayMiddlewareConfig()
+    const next = mergeGatewayMiddlewareConfig(cur, input)
+    await this.ctx.storage.put('systemGatewayMiddleware', next)
+    this.cachedGatewayMiddlewareConfig = next
+    return next
+  }
+
+  /** 记录一次「暗中偷换模型」纯观测告警（有界内存汇聚，绝不阻塞主链路或写入惩罚）。 */
+  async recordSwapAlert(alert: SwapAlertEntry): Promise<void> {
+    this.swapStatsCollector.recordAlert(alert, { countAsChecked: true })
+  }
+
+  /** 读取当前分片汇聚的「暗中偷换模型」统计与最近告警快照。 */
+  async getSwapStats(): Promise<SwapStatsSnapshot> {
+    return this.swapStatsCollector.snapshot()
+  }
+
+  /** 清空「暗中偷换模型」有界内存统计与最近告警。 */
+  async clearSwapStats(): Promise<SwapStatsSnapshot> {
+    this.swapStatsCollector.clear()
+    return this.swapStatsCollector.snapshot()
   }
 
   /**
