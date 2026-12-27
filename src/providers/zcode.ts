@@ -779,13 +779,13 @@ export function buildZcodeInferPayload(
   const entry = ZCODE_FALLBACK_MODELS.find((m) => m.id.toLowerCase() === wireModel.toLowerCase())
   const body: Record<string, unknown> = {
     model: wireModel,
-    // ⚠️ `max_tokens` 是 Anthropic 的**必填**字段。缺省用 8192
-    // （参考实现 `zcode-adapter.ts:715` 的 `options.maxTokens ?? 8192`）。
+    // ⚠️ `max_tokens` 是 Anthropic 的**必填**字段。深度思考模型（如 GLM-5.4）
+    // 思维链常超过 8K token，缺省用 16384 避免未吐正文就被截断（上游上限 128000）。
     max_tokens: typeof openAiBody.max_tokens === 'number'
       && Number.isSafeInteger(openAiBody.max_tokens)
       && openAiBody.max_tokens > 0
       ? openAiBody.max_tokens
-      : 8192,
+      : 16_384,
     system: buildZcodeSystemBlocks(callerSystem, {
       // ⚠️ Workers 里没有真实工作目录。官方声明「cwd is never "unknown" in
       // real traffic」，但这里**只能**给一个占位值 —— 编造一个像真的路径

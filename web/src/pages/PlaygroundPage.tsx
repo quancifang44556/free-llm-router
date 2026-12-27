@@ -46,6 +46,8 @@ interface Telemetry {
   protocol: Protocol
   model: string
   effort?: string
+  finishReason?: string
+  maxTokensUsed?: number | null
 }
 
 interface ToolCallItem {
@@ -615,7 +617,14 @@ export function PlaygroundPage() {
   const [systemPrompt, setSystemPrompt] = useState('')
   const [reasoningEffort, setReasoningEffort] = useState<string>('')
   const [temperature, setTemperature] = useState<number>(0.7)
-  const [maxTokens, setMaxTokens] = useState<number>(4096)
+  // 留空表示「自动」：OpenAI 默认不强传 max_tokens，Anthropic 协议必填则默认 16384，避免长思考模型在 4096 被提前截断
+  const [maxTokensInput, setMaxTokensInput] = useState<string>('')
+  const parsedMaxTokens = useMemo(() => {
+    const raw = maxTokensInput.trim()
+    if (!raw) return null
+    const n = Number(raw)
+    return Number.isFinite(n) && n >= 64 ? Math.min(131072, Math.floor(n)) : null
+  }, [maxTokensInput])
 
   const [turns, setTurns] = useState<ChatTurn[]>([])
   const [input, setInput] = useState('')
@@ -653,9 +662,11 @@ export function PlaygroundPage() {
     setTurns([])
   }
 
-  const sendPrompt = async (promptText: string, baseHistory?: ChatTurn[]) => {
+  const sendPrompt = async (promptText: string, baseHistory?: ChatTurn[], overrideMaxTokens?: number | null) => {
     const trimmed = promptText.trim()
     if (!trimmed || streaming) return
+
+    const effectiveMaxTokens = overrideMaxTokens !== undefined ? overrideMaxTokens : parsedMaxTokens
 
     const history = (baseHistory ?? turns).filter((t) => !t.error || t.content)
     const userTurn: ChatTurn = { id: makeId(), role: 'user', content: trimmed, reasoning: '' }
@@ -683,6 +694,7 @@ export function PlaygroundPage() {
     let activeAnthropicToolIdx = -1
     let inputTokens: number | null = null
     let outputTokens: number | null = null
+    let finishReason: string | null = null
 
     const markFirstToken = () => {
       if (ttftMs === null) {
@@ -725,7 +737,7 @@ export function PlaygroundPage() {
               stream: true,
               stream_options: { include_usage: true },
               temperature,
-              max_tokens: maxTokens,
+              ...(effectiveMaxTokens !== null ? { max_tokens: effectiveMaxTokens } : {}),
               ...(reasoningEffort ? { reasoning_effort: reasoningEffort } : {}),
               messages: [
                 ...(systemPrompt.trim() ? [{ role: 'system', content: systemPrompt.trim() }] : []),
@@ -743,7 +755,7 @@ export function PlaygroundPage() {
           : {
               model,
               stream: true,
-              max_tokens: Math.max(1, maxTokens || 4096),
+              max_tokens: effectiveMaxTokens ?? 16384,
               temperature,
               ...(reasoningEffort === 'none'
                 ? { thinking: { type: 'disabled' } }
@@ -786,7 +798,11 @@ export function PlaygroundPage() {
         markFirstToken()
         if (protocol === 'openai') {
           const choices = Array.isArray(json.choices) ? json.choices : []
-          const first = (choices[0] as { message?: Record<string, unknown> } | undefined)?.message
+          const firstChoice = choices[0] as { message?: Record<string, unknown>; finish_reason?: unknown } | undefined
+          if (typeof firstChoice?.finish_reason === 'string' && firstChoice.finish_reason) {
+            finishReason = firstChoice.finish_reason
+          }
+          const first = firstChoice?.message
           if (first) {
             if (typeof first.reasoning_content === 'string') accReasoning += first.reasoning_content
             if (typeof first.content === 'string') accContent += first.content
@@ -806,6 +822,9 @@ export function PlaygroundPage() {
           if (typeof usage?.prompt_tokens === 'number') inputTokens = usage.prompt_tokens
           if (typeof usage?.completion_tokens === 'number') outputTokens = usage.completion_tokens
         } else {
+          if (typeof json.stop_reason === 'string' && json.stop_reason) {
+            finishReason = json.stop_reason
+          }
           const blocks = Array.isArray(json.content) ? json.content : []
           for (const b of blocks) {
             if (!b || typeof b !== 'object') continue
@@ -856,7 +875,14 @@ export function PlaygroundPage() {
             const choices = Array.isArray(parsed.choices) ? parsed.choices : []
             for (const rawChoice of choices) {
               if (!rawChoice || typeof rawChoice !== 'object') continue
-              const choice = rawChoice as { delta?: Record<string, unknown>; message?: Record<string, unknown> }
+              const choice = rawChoice as {
+                delta?: Record<string, unknown>
+                message?: Record<string, unknown>
+                finish_reason?: unknown
+              }
+              if (typeof choice.finish_reason === 'string' && choice.finish_reason) {
+                finishReason = choice.finish_reason
+              }
               const carrier = choice.delta ?? choice.message
               if (!carrier) continue
               const r =
@@ -956,6 +982,10 @@ export function PlaygroundPage() {
             } else if (evType === 'content_block_stop') {
               activeAnthropicToolIdx = -1
             } else if (evType === 'message_delta') {
+              const delta = parsed.delta as { stop_reason?: unknown } | undefined
+              if (typeof delta?.stop_reason === 'string' && delta.stop_reason) {
+                finishReason = delta.stop_reason
+              }
               const usage = parsed.usage as { input_tokens?: number; output_tokens?: number } | undefined
               if (typeof usage?.input_tokens === 'number' && usage.input_tokens > 0) inputTokens = usage.input_tokens
               if (typeof usage?.output_tokens === 'number' && usage.output_tokens > 0) outputTokens = usage.output_tokens
@@ -1006,6 +1036,8 @@ export function PlaygroundPage() {
           protocol,
           model,
           ...(reasoningEffort ? { effort: reasoningEffort } : {}),
+          ...(finishReason ? { finishReason } : {}),
+          maxTokensUsed: protocol === 'anthropic' ? (effectiveMaxTokens ?? 16384) : effectiveMaxTokens,
         },
       })
     } catch (e) {
@@ -1026,6 +1058,8 @@ export function PlaygroundPage() {
                   protocol,
                   model,
                   ...(reasoningEffort ? { effort: reasoningEffort } : {}),
+                  ...(finishReason ? { finishReason } : {}),
+                  maxTokensUsed: protocol === 'anthropic' ? (effectiveMaxTokens ?? 16384) : effectiveMaxTokens,
                 }
               : undefined,
         })
@@ -1041,7 +1075,7 @@ export function PlaygroundPage() {
     }
   }
 
-  const retryLast = () => {
+  const retryLast = (overrideMaxTokens?: number | null) => {
     if (streaming) return
     let lastUserIdx = -1
     for (let i = turns.length - 1; i >= 0; i--) {
@@ -1053,7 +1087,7 @@ export function PlaygroundPage() {
     if (lastUserIdx < 0) return
     const targetUser = turns[lastUserIdx]!
     const prior = turns.slice(0, lastUserIdx)
-    void sendPrompt(targetUser.content, prior)
+    void sendPrompt(targetUser.content, prior, overrideMaxTokens)
   }
 
   const copyReply = async (turn: ChatTurn) => {
@@ -1079,7 +1113,7 @@ export function PlaygroundPage() {
       ? [...BASE_EFFORT_OPTIONS, { value: 'max', label: 'Max' }]
       : [...BASE_EFFORT_OPTIONS]
   }, [selectedModelMeta])
-  const hasCustomParams = Boolean(systemPrompt.trim() || reasoningEffort || temperature !== 0.7 || maxTokens !== 4096)
+  const hasCustomParams = Boolean(systemPrompt.trim() || reasoningEffort || temperature !== 0.7 || parsedMaxTokens !== null)
 
   return (
     <div className="flex min-w-0 flex-col">
@@ -1225,15 +1259,18 @@ export function PlaygroundPage() {
                   </div>
                 </div>
                 <div className="min-w-0">
-                  <Label htmlFor="pg-max">Max Tokens</Label>
+                  <Label htmlFor="pg-max" hint={parsedMaxTokens ? fmtInt(parsedMaxTokens) : '自动'}>
+                    Max Tokens
+                  </Label>
                   <Input
                     id="pg-max"
                     type="number"
                     min={64}
-                    max={65536}
+                    max={131072}
                     step={256}
-                    value={maxTokens}
-                    onChange={(e) => setMaxTokens(Math.max(64, Number(e.target.value) || 4096))}
+                    value={maxTokensInput}
+                    onChange={(e) => setMaxTokensInput(e.target.value)}
+                    placeholder="自动 (不限)"
                     className="px-2.5 font-sans text-base tabular-nums sm:text-[13px]"
                   />
                 </div>
@@ -1288,6 +1325,9 @@ export function PlaygroundPage() {
                 const isLast = idx === turns.length - 1
                 const tel = turn.telemetry
                 const hasToolCalls = Boolean(turn.toolCalls && turn.toolCalls.length > 0)
+                const isLengthTruncated = tel?.finishReason === 'length' || tel?.finishReason === 'max_tokens'
+                const currentCap = tel?.maxTokensUsed ?? tel?.outputTokens ?? 4096
+                const nextCap = currentCap < 16384 ? 16384 : currentCap < 32768 ? 32768 : currentCap < 65536 ? 65536 : 131072
                 return (
                   <div key={turn.id} className="flex min-w-0 items-start gap-2.5 sm:gap-3">
                     <div className="mt-0.5 hidden size-7 shrink-0 items-center justify-center rounded-full border border-black/[0.07] bg-[#0071E3]/[0.09] text-[#0071E3] sm:flex dark:border-white/[0.1] dark:bg-[#0A84FF]/[0.16] dark:text-[#409CFF]">
@@ -1316,6 +1356,47 @@ export function PlaygroundPage() {
                         <div className="text-muted-foreground inline-flex max-w-full items-center gap-2 rounded-xl border border-black/[0.06] bg-[#FAFAFC] px-3.5 py-2.5 text-xs dark:border-white/[0.07] dark:bg-[#17171C]">
                           <span className="size-2 shrink-0 animate-ping rounded-full bg-[#0071E3] dark:bg-[#0A84FF]" />
                           <span className="truncate">正在等待上游首字响应…</span>
+                        </div>
+                      ) : turn.reasoning ? (
+                        <div className="max-w-full min-w-0 overflow-hidden rounded-xl border border-[#FF9F0A]/30 bg-[#FF9F0A]/[0.08] px-3.5 py-3 text-[13px] text-[#B25000] sm:px-4 dark:border-[#FF9F0A]/35 dark:bg-[#FF9F0A]/[0.12] dark:text-[#FFD60A]">
+                          <div className="flex min-w-0 items-start gap-2">
+                            <AlertCircle className="mt-0.5 size-4 shrink-0" strokeWidth={1.75} />
+                            <div className="min-w-0 flex-1 space-y-2 break-words [overflow-wrap:anywhere]">
+                              <div>
+                                {isLengthTruncated
+                                  ? `思考过程已耗尽本次输出上限（${fmtInt(tel?.maxTokensUsed ?? tel?.outputTokens ?? 0)} tok），未及输出正文。`
+                                  : `模型本次仅输出了思考过程，未返回可见正文（结束原因：${tel?.finishReason || '未知'}）。`}
+                              </div>
+                              {isLengthTruncated && isLast && (
+                                <div className="flex flex-wrap items-center gap-2">
+                                  <Button
+                                    type="button"
+                                    variant="outline"
+                                    size="sm"
+                                    onClick={() => {
+                                      setMaxTokensInput(String(nextCap))
+                                      retryLast(nextCap)
+                                    }}
+                                    className="border-[#FF9F0A]/40 bg-white/80 text-[#B25000] hover:bg-white dark:border-[#FF9F0A]/45 dark:bg-black/25 dark:text-[#FFD60A] dark:hover:bg-black/40"
+                                  >
+                                    提高至 {fmtInt(nextCap)} 并重试
+                                  </Button>
+                                  {protocol === 'openai' && parsedMaxTokens !== null && (
+                                    <button
+                                      type="button"
+                                      onClick={() => {
+                                        setMaxTokensInput('')
+                                        retryLast(null)
+                                      }}
+                                      className="cursor-pointer rounded-md px-2 py-1 text-xs font-medium underline-offset-2 transition-colors hover:underline"
+                                    >
+                                      设为自动并重试
+                                    </button>
+                                  )}
+                                </div>
+                              )}
+                            </div>
+                          </div>
                         </div>
                       ) : null}
 
@@ -1347,6 +1428,12 @@ export function PlaygroundPage() {
                                   {fmtInt(tel.outputTokens)} tok
                                 </span>
                               )}
+                              {isLengthTruncated && (
+                                <span className="inline-flex items-center gap-1 rounded-md border border-[#FF9F0A]/30 bg-[#FF9F0A]/[0.1] px-2 py-0.5 font-sans text-[#B25000] dark:border-[#FF9F0A]/35 dark:bg-[#FF9F0A]/[0.15] dark:text-[#FFD60A]">
+                                  <AlertCircle className="size-3" strokeWidth={1.75} />
+                                  已达上限截断 ({tel.finishReason})
+                                </span>
+                              )}
                               {tel.effort && (
                                 <span className="text-muted-foreground inline-flex items-center gap-1 rounded-md border border-black/[0.06] bg-black/[0.025] px-2 py-0.5 font-mono text-[10.5px] dark:border-white/[0.07] dark:bg-white/[0.04]">
                                   <Brain className="size-3 text-[#0071E3] dark:text-[#409CFF]" strokeWidth={1.75} />
@@ -1357,6 +1444,19 @@ export function PlaygroundPage() {
                           )}
 
                           <div className="ml-auto flex shrink-0 items-center gap-1">
+                            {isLengthTruncated && turn.content && isLast && (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setMaxTokensInput(String(nextCap))
+                                  retryLast(nextCap)
+                                }}
+                                className="inline-flex cursor-pointer items-center gap-1 rounded-md px-2 py-1 text-[#B25000] transition-all duration-150 hover:bg-[#FF9F0A]/[0.12] active:scale-[0.98] dark:text-[#FFD60A] dark:hover:bg-[#FF9F0A]/[0.18]"
+                              >
+                                <RotateCcw className="size-3" strokeWidth={1.75} />
+                                <span>调高至 {fmtInt(nextCap)} 重试</span>
+                              </button>
+                            )}
                             {turn.content && (
                               <button
                                 type="button"
@@ -1374,7 +1474,7 @@ export function PlaygroundPage() {
                             {isLast && (
                               <button
                                 type="button"
-                                onClick={retryLast}
+                                onClick={() => retryLast()}
                                 className="text-muted-foreground hover:text-foreground inline-flex cursor-pointer items-center gap-1 rounded-md px-2 py-1 transition-all duration-150 active:scale-[0.98] hover:bg-black/[0.05] dark:hover:bg-white/[0.07]"
                               >
                                 <RotateCcw className="size-3" strokeWidth={1.75} />

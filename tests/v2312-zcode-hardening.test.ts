@@ -619,3 +619,17 @@ test('src/index.ts：/admin/providers/login/start 对 zcode 透传 authProvider 
   assert.deepEqual([...ZCODE_AUTH_PROVIDERS], ['bigmodel', 'zai', 'zai_cn'])
   assert.equal(normalizeZcodeAuthProvider('zai'), 'zai')
 })
+
+test('buildZcodeInferPayload：未传 max_tokens 默认 16384，显式传入 32768 原样透传', () => {
+  const cred = makeCredential('mid-max-tokens', 'u-max-tokens')
+  const defaultPayload = buildZcodeInferPayload(cred, 'GLM-5.4', {
+    messages: [{ role: 'user', content: 'hi' }],
+  })
+  assert.equal(defaultPayload.body.max_tokens, 16_384)
+
+  const explicitPayload = buildZcodeInferPayload(cred, 'GLM-5.4', {
+    messages: [{ role: 'user', content: 'hi' }],
+    max_tokens: 32_768,
+  })
+  assert.equal(explicitPayload.body.max_tokens, 32_768)
+})
