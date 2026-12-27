@@ -147,6 +147,17 @@ import {
   setUnifiedModelsConfigCache,
 } from './gateway/server.js'
 import {
+  resetGatewayMiddlewareConfigCache,
+  setGatewayMiddlewareConfigCache,
+} from './gateway/hook-pipeline.js'
+import {
+  BUILTIN_SWAP_WHITELIST_PAIRS,
+  clearLocalSwapStats,
+  emptySwapStats,
+  getLocalSwapStats,
+  mergeSwapStats,
+} from './gateway/middleware.js'
+import {
   buildUnifiedModelEntries,
   isSubkeyModelAllowedWithUnified,
 } from './gateway/unified-models.js'
@@ -420,12 +431,13 @@ function json(value: unknown, status = 200, extraHeaders: Record<string, string>
 const CORS_CACHE_TTL_MS = 10_000
 let corsConfigCache: { poolNs: unknown; at: number; value: PersistedCorsConfig | undefined } | undefined
 
-/** 重置运行时 CORS、自动续写与统一模型映射缓存（供写接口即时失效与单测隔离状态使用）。 */
+/** 重置运行时 CORS、自动续写、统一模型映射与网关中间件缓存（供写接口即时失效与单测隔离状态使用）。 */
 export function resetCorsConfigCache(): void {
   corsConfigCache = undefined
   setAutoContinuationOverride(undefined)
   resetAutoContinuationCache()
   resetUnifiedModelsConfigCache()
+  resetGatewayMiddlewareConfigCache()
 }
 
 async function readPersistedCorsConfig(env: Env, now = Date.now()): Promise<PersistedCorsConfig | undefined> {
@@ -4591,6 +4603,61 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
     await globalPool.setUnifiedModelsConfig(saved)
     setUnifiedModelsConfigCache(env, saved)
     return json({ ok: true, config: saved })
+  }
+
+  // ── 网关规则化中间件流水线 + 暗中偷换模型监测配置（双分片同步 + 主密钥鉴权） ──
+  if (path === '/admin/config/gateway-middleware' && request.method === 'GET') {
+    const cnPool = env.ACCOUNT_POOL.get(env.ACCOUNT_POOL.idFromName('cn'))
+    const config = await cnPool.getGatewayMiddlewareConfig()
+    setGatewayMiddlewareConfigCache(env, config)
+    const doStats = await cnPool.getSwapStats().catch(() => emptySwapStats())
+    const swapStats = mergeSwapStats(doStats, getLocalSwapStats())
+    return json({
+      ok: true,
+      config,
+      swapStats,
+      builtinWhitelist: BUILTIN_SWAP_WHITELIST_PAIRS,
+    })
+  }
+  if (
+    path === '/admin/config/gateway-middleware' &&
+    (request.method === 'PUT' || request.method === 'POST')
+  ) {
+    let body: unknown
+    try {
+      body = await readJsonCapped(request)
+    } catch (error) {
+      if (error instanceof BodyTooLargeError) {
+        return jsonError(413, error.message, 'payload_too_large')
+      }
+      return jsonError(400, '请求体必须是合法 JSON', 'invalid_request_error')
+    }
+    if (body !== null && (typeof body !== 'object' || Array.isArray(body))) {
+      return jsonError(400, '网关中间件配置必须是 JSON 对象或 null', 'invalid_request_error')
+    }
+    const payload = body !== null && (body as { reset?: unknown }).reset === true ? null : body
+    const cnPool = env.ACCOUNT_POOL.get(env.ACCOUNT_POOL.idFromName('cn'))
+    const saved = await cnPool.setGatewayMiddlewareConfig(payload)
+    const globalPool = env.ACCOUNT_POOL.get(env.ACCOUNT_POOL.idFromName('global'))
+    await globalPool.setGatewayMiddlewareConfig(saved)
+    setGatewayMiddlewareConfigCache(env, saved)
+    const doStats = await cnPool.getSwapStats().catch(() => emptySwapStats())
+    const swapStats = mergeSwapStats(doStats, getLocalSwapStats())
+    return json({
+      ok: true,
+      config: saved,
+      swapStats,
+      builtinWhitelist: BUILTIN_SWAP_WHITELIST_PAIRS,
+    })
+  }
+  if (path === '/admin/config/gateway-middleware/swap-stats/clear' && request.method === 'POST') {
+    clearLocalSwapStats()
+    const cnPool = env.ACCOUNT_POOL.get(env.ACCOUNT_POOL.idFromName('cn'))
+    await cnPool.clearSwapStats().catch(() => emptySwapStats())
+    const globalPool = env.ACCOUNT_POOL.get(env.ACCOUNT_POOL.idFromName('global'))
+    await globalPool.clearSwapStats().catch(() => emptySwapStats())
+    resetGatewayMiddlewareConfigCache()
+    return json({ ok: true, swapStats: emptySwapStats() })
   }
 
   // ── 系统内置已知模型目录 ──

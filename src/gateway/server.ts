@@ -114,6 +114,15 @@ import {
   type UnifiedModelRule,
   type UnifiedModelsConfig,
 } from './unified-models.js'
+import {
+  createInboundHookContext,
+  readGatewayMiddlewareConfig,
+  resetGatewayMiddlewareConfigCache,
+  runNonStreamingHooks,
+  runOutboundHooks,
+  wrapInboundStreamHooks,
+  type InboundHookContext,
+} from './hook-pipeline.js'
 
 /** 统一模型映射配置（`systemUnifiedModels`）的进程内短 TTL 缓存，按 `poolNs` 隔离多套运行时。 */
 const UNIFIED_MODELS_TTL_MS = 10_000
@@ -272,6 +281,7 @@ export function resetMaxRotateCache(): void {
   maxRotateCache = undefined
   autoContinuationCache = undefined
   unifiedModelsConfigCache = undefined
+  resetGatewayMiddlewareConfigCache()
 }
 
 /**
@@ -1533,10 +1543,20 @@ export async function handleChatCompletions(
   // `expiring/` 前缀剥掉后 provider 仍是默认供应商，但 `model` 已经从
   // `expiring/kimi-k3.1-pro` 变成 `kimi-k3.1-pro` —— 那时**必须**改写请求体，
   // 否则上游照样收到带 `expiring/` 的模型名（2026-11-07 线上事故：traceId=246c9152）。
-  const upstreamBody =
-    model !== rawModel && rawBody !== null && typeof rawBody === 'object' && !Array.isArray(rawBody)
-      ? { ...(rawBody as Record<string, unknown>), model }
+  // 统一处理链 Outbound Hooks（位于路由解析之后、隐私脱敏与上游载荷构造之前；默认关闭时 O(1) 原引用返回）
+  const buddyMwConfig = await readGatewayMiddlewareConfig(env)
+  const mwRawBody =
+    rawBody !== null && typeof rawBody === 'object' && !Array.isArray(rawBody)
+      ? runOutboundHooks(rawBody as Record<string, unknown>, {
+          providerId: DEFAULT_PROVIDER,
+          model,
+          config: buddyMwConfig,
+        })
       : rawBody
+  const upstreamBody =
+    model !== rawModel && mwRawBody !== null && typeof mwRawBody === 'object' && !Array.isArray(mwRawBody)
+      ? { ...(mwRawBody as Record<string, unknown>), model }
+      : mwRawBody
 
   let prepared: string
   try {
@@ -2483,8 +2503,20 @@ export async function handleChatCompletions(
         })
       : screenedBuddy.stream
 
+    // 统一处理链 Inbound Hooks（严格排在 peekStreamForError / 11-128 抢救 / zero-output 改道 / wrapContinuationStream 之后；
+    // swap-detect 仅作用于单次成功上游响应确认产出后的纯观测，按最终实际派发模型 `model` 比对，绝不触发换号或绕过冷却/熔断）
+    const buddyInboundCtx = createInboundHookContext({
+      env,
+      config: buddyMwConfig,
+      providerId: DEFAULT_PROVIDER,
+      dispatchedModel: model,
+      uid: candidate.uid,
+      ctx,
+    })
+    const finalBuddyStream = wantsStream ? wrapInboundStreamHooks(buddyStream, buddyInboundCtx) : buddyStream
+
     return {
-      response: await streamResponse(buddyStream, {
+      response: await streamResponse(finalBuddyStream, {
         // ⚠️ 诊断 + 记账分界：客户端断开**不得**记成账号失败
         //（否则用户的取消动作会熔断健康账号，见 `nonStreamingResponse` 的说明）。
         clientGone: () => request.signal.aborted,
@@ -2609,7 +2641,7 @@ export async function handleChatCompletions(
             ctx,
           )
         },
-      }, wantsStream ? undefined : { model }),
+      }, wantsStream ? undefined : { model }, !wantsStream && buddyInboundCtx !== undefined ? { inboundHookContext: buddyInboundCtx } : undefined),
     }
   }
 
@@ -2673,8 +2705,8 @@ export function streamResponse(
    * JSON 响应（见 `aggregateSse` 的说明）。
    */
   nonStreaming?: { model: string },
-  /** 测试可覆写心跳间隔；生产默认 {@link SSE_IDLE_KEEPALIVE_INTERVAL_MS}。 */
-  options?: { keepaliveIntervalMs?: number },
+  /** 测试可覆写心跳间隔，生产/单测可透传入站钩子上下文（默认关闭零开销）。 */
+  options?: { keepaliveIntervalMs?: number; inboundHookContext?: InboundHookContext },
 ): Response | Promise<Response> {
   let notified = false
 
@@ -2682,8 +2714,14 @@ export function streamResponse(
   // 与流式路径的取舍相反 —— 那条路径逐帧透传是为了省 CPU（10ms 纪律），
   // 而这条只在客户端显式要非流式时走。
   if (nonStreaming !== undefined) {
-    return nonStreamingResponse(upstreamBody, nonStreaming.model, hooks)
+    return nonStreamingResponse(upstreamBody, nonStreaming.model, hooks, options?.inboundHookContext)
   }
+
+  // 直接调用 streamResponse 且传入 inboundHookContext 时委托独立 Hook Pipeline 包装（默认关闭 O(1) 原流返回）
+  const effectiveUpstreamBody =
+    options?.inboundHookContext !== undefined
+      ? wrapInboundStreamHooks(upstreamBody, options.inboundHookContext)
+      : upstreamBody
 
   const keepaliveIntervalMs =
     options?.keepaliveIntervalMs !== undefined && options.keepaliveIntervalMs > 0
@@ -2694,7 +2732,7 @@ export function streamResponse(
     async start(controller) {
       const encoder = new TextEncoder()
       const decoder = new TextDecoder()
-      const reader = upstreamBody.getReader()
+      const reader = effectiveUpstreamBody.getReader()
       let buffer = ''
       let sawChunk = false
       let sawDone = false
@@ -3178,10 +3216,42 @@ export async function handleProviderChat(input: {
   // ⚠️ 与 WorkBuddy 路径同理：请求体里的 `model` 必须换成**去前缀**的裸名。
   // 各 provider 的 `chat()` 会把它直接放进上游请求，带前缀会被上游判为
   // 「没有这个模型」—— 而这个错误又会被记成模型级冷却（见上面的长注释）。
-  const body =
+  const rawProviderBody =
     rawBody !== null && typeof rawBody === 'object' && !Array.isArray(rawBody)
       ? { ...(rawBody as Record<string, unknown>), model }
       : (rawBody as Record<string, unknown>)
+  // 统一处理链 Outbound Hooks（默认关闭时 O(1) 原引用返回）
+  const providerMwConfig = await readGatewayMiddlewareConfig(env)
+  const body =
+    rawProviderBody !== null && typeof rawProviderBody === 'object' && !Array.isArray(rawProviderBody)
+      ? runOutboundHooks(rawProviderBody, {
+          providerId,
+          model,
+          config: providerMwConfig,
+        })
+      : rawProviderBody
+  // 统一处理链 Inbound Hooks 薄挂载入口（使用最终实际派发模型 `dispatchedModel`，严格排在自愈机制之后）
+  const prepareProviderInbound = (
+    upstreamStream: ReadableStream<Uint8Array>,
+    dispatchedModel: string,
+    uid: string,
+  ): {
+    stream: ReadableStream<Uint8Array>
+    opts: { inboundHookContext: InboundHookContext } | undefined
+  } => {
+    const inboundCtx = createInboundHookContext({
+      env,
+      config: providerMwConfig,
+      providerId,
+      dispatchedModel,
+      uid,
+      ctx,
+    })
+    return {
+      stream: wantsStream ? wrapInboundStreamHooks(upstreamStream, inboundCtx) : upstreamStream,
+      opts: !wantsStream && inboundCtx !== undefined ? { inboundHookContext: inboundCtx } : undefined,
+    }
+  }
   const tried = input.tried
   const requestStartedAt = Date.now()
   let lastError: { status: number; message: string; kind?: string } | undefined
@@ -3578,8 +3648,9 @@ export async function handleProviderChat(input: {
               continue
             }
             const startedAt2 = Date.now()
+            const retryInbound1 = prepareProviderInbound(peekedRetry.stream, modelForAttempt, picked.uid)
             return {
-              response: await streamResponse(peekedRetry.stream, {
+              response: await streamResponse(retryInbound1.stream, {
                 // ⚠️ 诊断 + 记账分界：客户端断开**不得**记成账号失败
                 //（否则用户的取消动作会熔断健康账号，见 `nonStreamingResponse` 的说明）。
                 clientGone: () => request.signal.aborted,
@@ -3650,7 +3721,7 @@ export async function handleProviderChat(input: {
                     ctx,
                   )
                 },
-              }, wantsStream ? undefined : { model }),
+              }, wantsStream ? undefined : { model }, retryInbound1.opts),
             }
           }
         } catch (refreshError) {
@@ -3972,8 +4043,9 @@ export async function handleProviderChat(input: {
               continue
             }
             const startedAt2 = Date.now()
+            const retryInbound2 = prepareProviderInbound(peekedRetry.stream, modelForAttempt, picked.uid)
             return {
-              response: await streamResponse(peekedRetry.stream, {
+              response: await streamResponse(retryInbound2.stream, {
                 onFirstChunk: () => {
                   const t = pool.noteSuccess(picked.uid, Date.now(), undefined, modelForAttempt, undefined, false).catch(logPoolError('noteSuccess'))
                   if (ctx !== undefined) ctx.waitUntil(t)
@@ -4051,7 +4123,7 @@ export async function handleProviderChat(input: {
                     ctx,
                   )
                 },
-              }, wantsStream ? undefined : { model }),
+              }, wantsStream ? undefined : { model }, retryInbound2.opts),
             }
           }
         } catch (error) {
@@ -4383,8 +4455,10 @@ export async function handleProviderChat(input: {
         })
       : screened.stream
 
+    const providerInbound = prepareProviderInbound(providerStream, modelForAttempt, picked.uid)
+
     return {
-      response: await streamResponse(providerStream, {
+      response: await streamResponse(providerInbound.stream, {
         // ⚠️ 诊断 + 记账分界：客户端断开**不得**记成账号失败
         //（否则用户的取消动作会熔断健康账号，见 `nonStreamingResponse` 的说明）。
         clientGone: () => request.signal.aborted,
@@ -4482,7 +4556,7 @@ export async function handleProviderChat(input: {
             ctx,
           )
         },
-      }, wantsStream ? undefined : { model }),
+      }, wantsStream ? undefined : { model }, providerInbound.opts),
     }
   }
 
@@ -4774,6 +4848,7 @@ async function nonStreamingResponse(
      */
     clientGone?: () => boolean
   },
+  inboundHookContext?: InboundHookContext,
 ): Promise<Response> {
   const reader = upstreamBody.getReader()
   const decoder = new TextDecoder()
@@ -4990,6 +5065,8 @@ async function nonStreamingResponse(
   }
 
   hooks.onFirstChunk()
+  // 统一处理链非流式 Inbound Hooks（仅在确认非空且无错误帧后执行，含 think-tags 与纯观测 swap-detect）
+  runNonStreamingHooks(completion, raw, inboundHookContext)
   const usage = completion.usage as { prompt_tokens?: number; completion_tokens?: number; credit?: unknown; credits?: unknown } | undefined
   const rawCredit = usage?.credit ?? usage?.credits
   const credit = typeof rawCredit === 'number' && Number.isFinite(rawCredit) ? rawCredit : undefined
