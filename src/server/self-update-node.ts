@@ -88,7 +88,7 @@ export interface NodeSelfUpdateOptions {
 export interface NodeSelfUpdateRuntime {
   label: string
   readonly isRestarting: boolean
-  dispose: () => void
+  dispose(opts?: { cancelRestart?: boolean }): void
 }
 
 const crcTable = (() => {
@@ -668,12 +668,15 @@ export function installNodeSelfUpdateRuntime(opts: NodeSelfUpdateOptions): NodeS
   }
 
   let restartTimer: NodeJS.Timeout | undefined
+  let restartTriggered = false
   const scheduleRestart = (exitCode: number): void => {
+    restartTriggered = true
     restartTimer = setTimeout(() => {
+      // 释放 timer 引用避免后续测试/边界检查误判，同时 restartTriggered 保持 true 维持 isRestarting=true 直到进程退出
       restartTimer = undefined
-      if (!disposed) onRequestRestart(exitCode)
+      const effectiveCode = exitCode === 0 && process.env.FLR_RESTART_ON_EXIT === '1' ? LOCAL_RESTART_EXIT_CODE : exitCode
+      onRequestRestart(effectiveCode)
     }, 350)
-    restartTimer.unref?.()
   }
 
   const activeRequestsConflict = (activeRequests: number): SelfUpdateActionResult => ({
@@ -952,11 +955,15 @@ export function installNodeSelfUpdateRuntime(opts: NodeSelfUpdateOptions): NodeS
   return {
     label,
     get isRestarting() {
-      return restartTimer !== undefined
+      return restartTriggered || restartTimer !== undefined
     },
-    dispose() {
+    dispose(disposeOpts?: { cancelRestart?: boolean }) {
       disposed = true
-      if (restartTimer) clearTimeout(restartTimer)
+      if (disposeOpts?.cancelRestart !== false && restartTimer) {
+        clearTimeout(restartTimer)
+        restartTimer = undefined
+        restartTriggered = false
+      }
       if (verifyTimer) {
         clearTimeout(verifyTimer)
         verifyTimer = undefined

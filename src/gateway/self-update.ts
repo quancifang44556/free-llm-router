@@ -347,7 +347,7 @@ export function parseGithubExpandedAssetsHtml(
   while ((liMatch = liRegex.exec(html)) !== null) {
     const block = liMatch[0]
     let assetName = ''
-    const hrefRegex = /<a\b[^>]*\bhref="([^"]+)"/gi
+    const hrefRegex = /<a\b[^>]*\bhref\s*=\s*["']([^"']+)["']/gi
     let hrefMatch: RegExpExecArray | null
     while ((hrefMatch = hrefRegex.exec(block)) !== null) {
       const rawHref = (hrefMatch[1] ?? '').split(/[?#]/, 1)[0] ?? ''
@@ -401,6 +401,7 @@ export async function fetchLatestGithubReleaseViaWeb(opts: {
 }): Promise<{ ok: true; release: SelfUpdateReleaseInfo; updateAvailable: boolean } | { ok: false; error: string }> {
   const fetchFn = opts.fetchImpl ?? globalThis.fetch
   const webBase = (opts.webBaseUrl ?? 'https://github.com').replace(/\/+$/, '')
+  const webOrigin = new URL(webBase).origin
   const ua = `free-llm-router/${opts.currentVersion ?? APP_VERSION}`
 
   const latestRes = await fetchFn(`${webBase}/${opts.repo}/releases/latest`, {
@@ -412,6 +413,10 @@ export async function fetchLatestGithubReleaseViaWeb(opts: {
   })
   if (!latestRes.ok) {
     return { ok: false, error: `GitHub Releases 网页回退失败（HTTP ${latestRes.status}）` }
+  }
+  // 严格检查重定向后的 origin，禁止跨域跳转或降级到非预期源
+  if (latestRes.url && new URL(latestRes.url).origin !== webOrigin) {
+    return { ok: false, error: `GitHub Releases 网页回退发生跨源跳转（${new URL(latestRes.url).origin}）` }
   }
 
   let tagName = ''
@@ -434,8 +439,9 @@ export async function fetchLatestGithubReleaseViaWeb(opts: {
       }
     }
   }
-  if (!tagName) {
-    return { ok: false, error: 'GitHub Releases 网页回退未能解析最新版本号' }
+  // 校验 tagName 合法安全字符（仅允许常规 tag 字符，拒绝空格与特殊 HTML 注入字符）
+  if (!tagName || !/^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$/.test(tagName)) {
+    return { ok: false, error: 'GitHub Releases 网页回退未能解析安全的最新版本号' }
   }
 
   const assetsRes = await fetchFn(
@@ -448,9 +454,13 @@ export async function fetchLatestGithubReleaseViaWeb(opts: {
       signal: AbortSignal.timeout(15_000),
     },
   )
-  const expanded = assetsRes.ok
-    ? parseGithubExpandedAssetsHtml(await assetsRes.text(), { repo: opts.repo, tagName })
-    : { assets: [], publishedAt: '' }
+  if (!assetsRes.ok) {
+    return { ok: false, error: `GitHub Releases expanded_assets 请求失败（HTTP ${assetsRes.status}）` }
+  }
+  if (assetsRes.url && new URL(assetsRes.url).origin !== webOrigin) {
+    return { ok: false, error: `expanded_assets 发生跨源跳转（${new URL(assetsRes.url).origin}）` }
+  }
+  const expanded = parseGithubExpandedAssetsHtml(await assetsRes.text(), { repo: opts.repo, tagName })
 
   const parsed = parseGithubReleasePayload(
     {

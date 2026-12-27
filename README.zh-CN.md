@@ -93,6 +93,11 @@
 
 ## 快速开始
 
+> **国内版 `Buddy` 设备令牌（`X-Device-Token`）说明**：国内版 `Buddy` 需要官方 `v3:` 设备令牌并**每 3–4 分钟持续刷新**（并非推一次即可长期有效），该令牌来自官方桌面版 WorkBuddy 的闭源 `native/turing-sdk`（官方不提供 Linux/ARM 原生库）。
+> - **Windows 本机部署**：安装官方 WorkBuddy 后网关自动探测并每 4 分钟自动刷新，零配置；
+> - **Linux / Docker / ARM64 / 安卓 chroot 部署**：网关本体无需安装官方 WorkBuddy。只需在**任意一台已安装官方 WorkBuddy 的 Windows 电脑**上定时运行本地包自带的 `scripts/device-token/generate.cjs` 远程推送（加 `--push <网关地址> --api-key <主密钥> --ttl 900`，每 3–4 分钟执行一次），或在 VPS 上用 wine 定时写 `DEVICE_TOKEN_FILE` 即可；
+> - **国际版 `WorkBuddy` 与其余 16 家渠道**：无需安装官方 WorkBuddy，无需此令牌。
+
 ### 方式 A：本地版（无需服务器）
 
 1. 安装 **Node.js 22.13+**（使用原生内置 `node:sqlite`，免编译零外部依赖）。
@@ -102,23 +107,52 @@
    - **macOS / Linux**：`chmod +x start-mac-linux.sh && ./start-mac-linux.sh`
 4. 启动后自动弹出浏览器面板并打印登录口令。后续升级可直接把新 `.zip` 拖到 `update-windows.bat` 上（或执行 `./update-mac-linux.sh`），`.env` 与 `data/router.db` 逐字节无损保留。
 
-### 方式 B：VPS / NAS / Docker
+### 方式 B：VPS / NAS / Docker（支持 x86_64 与 ARM64 / aarch64）
+
+支持所有 `x86_64`（amd64）与 **`arm64`（aarch64）** Linux 设备：包括 ARM 云服务器（Oracle A1 等）、树莓派 4/5、香橙派、RK3588、ARM NAS 以及 **Android 手机 chroot Ubuntu 24.04**。
+
+**1. Docker（原生按宿主机 CPU 架构构建 `linux/amd64` 或 `linux/arm64` 镜像）**
 
 ```bash
 git clone https://github.com/NandaNg314/free-llm-router.git
 cd free-llm-router
-npm install
+npm install --legacy-peer-deps
 npm run build:web
 npm run build:node
 
-# 准备环境变量（API_KEY 与可选 CREDENTIAL_KEY）
-cp .env.example .env
+# 准备 .env（写入 API_KEY；已有正式 .env 请不要覆盖）
+printf 'API_KEY=sk-your-admin-key\n' > .env
+chmod 600 .env
 
-# 启动容器（建议容器仅监听回环端口，由 Caddy/Nginx 提供 HTTPS）
-docker compose up -d
+# 构建当前机器架构（amd64 或 arm64）的镜像并启动
+docker compose up -d --build
 ```
 
-### 方式 C：裸跑 Node.js / Cloudflare Workers
+也可以免构建直接从 Release 下载预编译的 `server.mjs` 放到 `dist/server.mjs`，执行 `bash run.sh --rebuild-image`（已内置目录挂载与 ARM64 适配，支持面板在线自更新）。
+
+**2. ARM64 裸机 / 安卓 chroot Ubuntu 24.04（无需 Docker、无需 systemd）**
+
+前往 [GitHub Releases](https://github.com/NandaNg314/free-llm-router/releases) 下载 `free-llm-router-android-chroot-arm64-vX.Y.Z.tar.gz`（保留 Unix 可执行权限位），在 chroot Ubuntu 24.04（root 终端）执行：
+
+```bash
+mkdir -p /opt/free-llm-router
+tar -xzf free-llm-router-android-chroot-arm64-v*.tar.gz -C /opt/free-llm-router --strip-components=1
+cd /opt/free-llm-router
+
+# 一键后台启动（若系统只有 Ubuntu 默认 Node 18，会自动下载并校验官方 Node 22.21.1 linux-arm64 到本地 .runtime/）
+./start-android-chroot.sh start
+cat .env | grep API_KEY   # 查看控制台登录口令
+```
+
+- 浏览器访问 `http://127.0.0.1:11451/panel/`（本机浏览器或手机 App 直连）。
+- 常用命令：`./start-android-chroot.sh {start|start-fg|stop|restart|status|logs}`。
+- **安卓 chroot 专属适配**：
+  - 自动检测并修复 `/etc/resolv.conf`（缺失、为空或仅含 `127.x.x.x` 回环 DNS 时自动补充公网 DNS，原文件自动备份；可用 `FLR_DNS_SERVERS` 自定义）；
+  - 极简 Ubuntu 24.04 rootfs 缺少 `curl`/`wget` 时自动用 `apt-get` 安装（国内网络可加 `FLR_APT_MIRROR=https://mirrors.aliyun.com/ubuntu` 走 `ubuntu-ports` 镜像）；
+  - 拒绝在 `/sdcard`、`/storage/emulated` 下启动（FUSE/sdcardfs 不支持 SQLite WAL 锁与原子替换），请放在 chroot 内部 ext4/f2fs 路径如 `/opt/free-llm-router`；
+  - 安卓 12+ 若 Termux 切后台后进程被杀，请在开发者选项关闭「停用子进程限制」或执行 `settings put global settings_enable_monitor_phantom_procs false`。
+
+### 方式 C：裸跑 Node.js（x86_64 / ARM64 通用）/ Cloudflare Workers
 
 ```bash
 # 单文件 Node 服务（零运行时外部 npm 依赖）

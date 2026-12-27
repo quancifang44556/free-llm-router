@@ -13,9 +13,48 @@
 import { spawn, spawnSync } from 'node:child_process'
 import fs from 'node:fs'
 import path from 'node:path'
+import { fileURLToPath } from 'node:url'
 
 const entryFile = path.resolve(process.env.FLR_ENTRY_FILE || path.join(process.cwd(), 'dist', 'server.mjs'))
 const distDir = path.dirname(entryFile)
+
+// 当入口不存在或为 0 字节空文件（上传中断残留）时，尝试从镜像内置 bundled-dist 补齐
+const entryMissingOrEmpty = () => {
+  try {
+    return !fs.existsSync(entryFile) || fs.statSync(entryFile).size === 0
+  } catch {
+    return true
+  }
+}
+
+if (entryMissingOrEmpty()) {
+  const scriptDir = path.dirname(fileURLToPath(import.meta.url))
+  const bundledCandidates = [
+    path.join(scriptDir, 'bundled-dist', 'server.mjs'),
+    '/app/bundled-dist/server.mjs',
+  ]
+  for (const bundled of bundledCandidates) {
+    if (!fs.existsSync(bundled)) continue
+    const tmp = path.join(distDir, `.seed-${process.pid}-${Date.now()}.tmp`)
+    try {
+      fs.mkdirSync(distDir, { recursive: true })
+      fs.copyFileSync(bundled, tmp)
+      fs.chmodSync(tmp, 0o644)
+      fs.renameSync(tmp, entryFile)
+      console.log(`[watchdog] 入口文件缺失或为空，已从内置产物补齐 ${entryFile}`)
+      break
+    } catch (err) {
+      try { fs.unlinkSync(tmp) } catch {}
+      console.error(`[watchdog] 从内置产物补齐入口失败（${bundled}）：${err?.message || String(err)}`)
+    }
+  }
+}
+
+// 环境/权限导致入口仍不可用时直接退出，绝不计入新版本启动崩溃（bootFailures）
+if (entryMissingOrEmpty()) {
+  console.error(`[watchdog] 致命错误：入口文件不存在或不可读（${entryFile}），未启动子进程（不计入更新回滚计数）。`)
+  process.exit(1)
+}
 const dbPath = path.resolve(process.env.DATABASE_PATH || path.join(process.cwd(), 'data', 'router.db'))
 const dataDir = path.resolve(process.env.FLR_DATA_DIR || path.dirname(dbPath))
 const statePath = path.join(dataDir, 'update-state.json')
@@ -105,6 +144,18 @@ process.on('SIGTERM', () => forward('SIGTERM'))
 child.on('exit', (code, signal) => {
   const exitCode = typeof code === 'number' ? code : signal ? 1 : 0
   const elapsed = Date.now() - startedAt
+  // 退出码 75（主动更新重启）：若在 15s 验证期内仍处于 pending_verify，仍计入启动异常计数防绕过回滚
+  if (exitCode === 75 && !shuttingDown) {
+    const state = readState()
+    const justApplied = state && typeof state.appliedAt === 'number' && (Date.now() - state.appliedAt) < 10_000
+    if (state && state.status === 'pending_verify' && elapsed < verifyMs && !justApplied) {
+      const nextFailures = Number(state.bootFailures || 0) + 1
+      writeState({ ...state, bootFailures: nextFailures })
+      console.error(`[watchdog] 验证期内异常退出码 75（${elapsed}ms），失败计数 ${nextFailures}/${maxFailures}`)
+    }
+    process.exit(75)
+    return
+  }
   if (!shuttingDown && exitCode !== 0 && elapsed < verifyMs) {
     const state = readState()
     if (state && state.status === 'pending_verify') {

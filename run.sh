@@ -17,11 +17,19 @@
 set -euo pipefail
 
 cd "$(dirname "$0")"
+mkdir -p "$PWD/dist" "$PWD/data"
 
-# 挂载整个 dist/ 以支持原子替换，目录会遮盖镜像内的产物，启动前需检查入口文件。
+# 挂载整个 dist/ 以支持原子替换。若宿主机 dist/ 为空，自动从镜像内置 /app/bundled-dist 复制一份。
 if [ ! -f dist/server.mjs ]; then
-  echo "❌ dist/server.mjs 不存在 —— 先在本地跑 npm run build:node 并上传" >&2
-  exit 1
+  if [ "${1:-}" != "--rebuild-image" ] && sudo docker image inspect free-llm-router:latest >/dev/null 2>&1; then
+    echo "dist/server.mjs 尚不存在，正在从镜像内置 bundled-dist 初始化..."
+    sudo docker run --rm -v "$PWD/dist:/app/dist" --entrypoint cp free-llm-router:latest /app/bundled-dist/server.mjs /app/dist/server.mjs
+    sudo chown 1000:1000 "$PWD/dist" "$PWD/dist/server.mjs" 2>/dev/null || true
+    chmod 755 "$PWD/dist" && chmod 664 "$PWD/dist/server.mjs"
+  else
+    echo "❌ dist/server.mjs 不存在 —— 先在本地跑 npm run build:node 并上传到 dist/" >&2
+    exit 1
+  fi
 fi
 
 if [ "${1:-}" = "--rebuild-image" ]; then

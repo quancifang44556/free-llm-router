@@ -1,8 +1,48 @@
+# ── 凭据、密钥与运行时数据（严禁进入 Docker 构建上下文）──
+.env
+.env.*
+.envrc
+.dev.vars
+*.dev.vars
+data
+backups
+*.db
+*.db-*
+*.credentials.yaml
+creds*.json
+real_cred*.json
+HANDOFF.md
+MEMORY.md
+*memory*.md
+AGENT_NOTES.md
+AGENTS.md
+
+# ── 依赖、缓存与构建中间产物 ──
 node_modules
+web/node_modules
+web/dist
 .git
 .github
+.wrangler
 .build
 .playwright-mcp
-data
 tests
+release-local
+
+# 内部审计笔记、个人调试脚本与工具目录
+review
+docs
+probe
+tools
+.claude
+.zcode
+.zcodeignore
+scripts/inspect-models.cjs
+scripts/inspect_models.js
+web/shot.mjs
+web/interact.mjs
+
+# 本地备份与临时文件
+dist/*.bak*
+dist/.server.mjs.*
 *.log

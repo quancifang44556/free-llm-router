@@ -147,10 +147,15 @@ export function DeviceTokenSection() {
             自动供给异常：{status.auto.lastError}
           </div>
         )}
+        {status?.ready && status.stale && (
+          <div className="mt-2 rounded-lg border border-[#FF9F0A]/30 bg-[#FF9F0A]/[0.08] px-2.5 py-1.5 text-[11.5px] text-[#B25000] break-words [overflow-wrap:anywhere] dark:text-[#FFD60A]">
+            令牌已超过 15 分钟未刷新。请检查刷票来源是否在线（官方 WorkBuddy 是否已安装、定时推送脚本或 systemd timer 是否每 3–4 分钟正常运行）。
+          </div>
+        )}
         <p className="text-muted-foreground mt-2 text-[11.5px] leading-relaxed break-words">
           {status?.ready
-            ? '仅对国内版 Buddy 生效（登录 / 续期 / 对话 / 计费全链路注入）。旧的无设备会话不会自动恢复，请重新微信扫码登录一次。'
-            : 'Windows 本地部署装有官方 WorkBuddy 客户端会自动探测启用；Linux VPS 可配置 DEVICE_TOKEN_FILE 或推送 API（就绪后需重新微信扫码登录国内版）。'}
+            ? '仅对国内版 Buddy 生效（登录 / 续期 / 对话 / 计费全链路注入）。设备令牌需每 3–4 分钟定时刷新（非一次即可）；首次启用后请重新微信扫码登录一次。'
+            : '国内版 Buddy 需持续刷新的官方设备令牌（官方无 Linux 原生 SDK）。Windows 安装官方 WorkBuddy 客户端可本机零配置自动探测；Linux / Docker / ARM 部署可在任意装有官方 WorkBuddy 的 Windows 电脑用本地包 scripts/device-token/generate.cjs 加 --push 与 --ttl 900 每 3–4 分钟定时远程推送（或用 wine 写 DEVICE_TOKEN_FILE）。国际版与其他渠道无需安装。'}
         </p>
       </div>
     </div>

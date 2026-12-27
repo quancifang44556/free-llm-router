@@ -348,7 +348,8 @@ export function loadOrCreateEnv(envFile = ENV_FILE) {
       `CREDENTIAL_KEY=${values.CREDENTIAL_KEY}`,
       '',
     ].join('\n')
-    writeFileSync(envFile, body, 'utf8')
+    writeFileSync(envFile, body, { encoding: 'utf8', mode: 0o600 })
+    try { chmodSync(envFile, 0o600) } catch {}
     return values
   }
 
@@ -369,9 +370,9 @@ export function loadOrCreateEnv(envFile = ENV_FILE) {
     const eol = rawText.includes('\r\n') ? '\r\n' : '\n'
     const cleanExisting = rawText.replace(/^\uFEFF/, '')
     const sep = cleanExisting === '' || cleanExisting.endsWith('\n') ? '' : eol
-    writeFileSync(envFile, cleanExisting + sep + missingLines.join(eol) + eol, 'utf8')
+    writeFileSync(envFile, cleanExisting + sep + missingLines.join(eol) + eol, { encoding: 'utf8', mode: 0o600 })
   }
-
+  try { chmodSync(envFile, 0o600) } catch {}
   return values
 }
 

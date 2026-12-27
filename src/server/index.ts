@@ -355,10 +355,16 @@ export function startServer(options: ServerOptions = {}) {
 
   // 2. 创建 HTTP 服务器
   const server = http.createServer(async (req, res) => {
-    const rawPathname = (req.url || '/').split('?')[0] ?? '/'
+    // 规范化 pathname（消除 `/foo/../v1/chat` 绕过数据面统计与重启期 503 拦截的窗口）
+    let rawPathname = '/'
+    try {
+      rawPathname = new URL(req.url || '/', 'http://127.0.0.1').pathname
+    } catch {
+      rawPathname = (req.url || '/').split('?')[0] ?? '/'
+    }
     const isDataPlane = isDataPlaneAuthPath(rawPathname)
     // 完成替换后还要留出管理接口返回响应的时间，这段时间内不再接收新的长连接。
-    if (isDataPlane && selfUpdateRuntime?.isRestarting) {
+    if (isDataPlane && (shuttingDown || selfUpdateRuntime?.isRestarting)) {
       res.writeHead(503, { 'content-type': 'application/json', 'retry-after': '1' })
       res.end(JSON.stringify({ error: { message: '服务正在重启，请稍后重试' } }))
       return
@@ -723,7 +729,7 @@ export function startServer(options: ServerOptions = {}) {
     console.log(code === 75 ? '\n🔄 正在停止旧实例以应用新版本...' : '\n🛑 正在停止 free-llm-router 服务...')
     stopWarmSweep()
     if (selfUpdateRuntime) {
-      selfUpdateRuntime.dispose()
+      selfUpdateRuntime.dispose({ cancelRestart: code !== 75 })
       selfUpdateRuntime = undefined
     }
     if (deviceTokenRuntime) {
@@ -783,7 +789,7 @@ export function startServer(options: ServerOptions = {}) {
   server.once('close', () => {
     stopWarmSweep()
     if (selfUpdateRuntime) {
-      selfUpdateRuntime.dispose()
+      selfUpdateRuntime.dispose({ cancelRestart: true })
       selfUpdateRuntime = undefined
     }
     if (deviceTokenRuntime) {

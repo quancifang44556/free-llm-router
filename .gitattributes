@@ -1,2 +1,7 @@
 # 面板构建产物（npm run build:web 生成），在 GitHub 上折叠 diff、不计入语言统计
 src/panel/web/** linguist-generated=true
+
+# 跨平台换行符统一：Shell 脚本与 Linux 脚本强制 LF（避免 Windows 克隆后 Android chroot / Linux bash -n 报错），bat 强制 CRLF
+*.sh text eol=lf
+*.bat text eol=crlf
+*.mjs text eol=lf

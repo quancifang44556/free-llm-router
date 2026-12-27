@@ -117,7 +117,21 @@ docker run -d --name free-llm-router --restart unless-stopped \
 
 其他变量同样用 `-e` 传入。不要用 `--env-file .env`，否则 `.env` 里的 `HOST=127.0.0.1` 会让容器外连不上。
 
-调试时可以把产物挂载进容器，改完重新构建后 `docker restart` 即可生效，不用重建镜像：`-v "$PWD/dist/server.mjs:/app/dist/server.mjs:ro"`。
+调试时可以把产物挂载进容器，改完重新构建后 `docker restart` 即可生效，不用重建镜像：`-v "$PWD/dist/server.mjs:/app/dist/server.mjs:ro"`（注意：若希望使用面板在线自更新功能，请保持 `-v "$PWD/dist:/app/dist"` 目录挂载）。
+
+#### 4.2.1 ARM64（aarch64）服务器、树莓派、NAS 与安卓 chroot Ubuntu 24.04
+
+本项目服务端核心为纯 JS 单文件（`dist/server.mjs`）+ Node 内置 `node:sqlite` + 跨架构 WASM，**同一产物原生兼容 `linux/amd64` 与 `linux/arm64`**（上游客户端 UA 中的 `x64` 仅为模拟 Windows 桌面客户端的协议标识，与宿主机真实 CPU 无关）。
+
+- **Docker on ARM64**：`node:22-alpine` 官方基础镜像原生支持 `arm64`，在 ARM64 宿主机执行 `npm run build:node && docker compose up -d --build` 或 `bash run.sh --rebuild-image` 即得到原生 `arm64` 镜像。
+- **安卓手机/平板 chroot Ubuntu 24.04（或 ARM64 板子无 systemd）**：直接下载 Release 中的 `free-llm-router-android-chroot-arm64-vX.Y.Z.tar.gz`，解压到 chroot 内部目录（如 `/opt/free-llm-router`，**严禁 `/sdcard`**）：
+  ```bash
+  ./start-android-chroot.sh start     # 自动补 DNS、自动安装官方 Node 22.21.1 arm64 到 .runtime/、后台守护启动
+  ./start-android-chroot.sh status    # 查看状态
+  ./start-android-chroot.sh logs      # 查看日志
+  ./start-android-chroot.sh stop      # 优雅停止落盘
+  ```
+  无 systemd 环境下在线自更新同样可用：`FLR_RESTART_ON_EXIT=1` 配合外层循环在收到 `exit(75)` 时自动拉起新二进制，并由 `bootstrap-server.mjs` 提供 15s 启动看门狗与连续失败自动回滚。
 
 #### 4.3 systemd
 
