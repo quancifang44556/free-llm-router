@@ -97,6 +97,7 @@ All 17 providers are implemented with **100% Web Standard APIs** (zero `node:*` 
 > - **On Windows**: Install official WorkBuddy — the gateway auto-detects it and refreshes in memory every 4 minutes with zero config.
 > - **Linux / Docker / ARM64 / Android chroot**: No WorkBuddy installation needed on the gateway host. On **any Windows machine with official WorkBuddy installed**, run the bundled `scripts/device-token/generate.cjs --sdk "<sdk-dir>" --push "http://<host>:11451" --api-key "<API_KEY>" --ttl 900` on a 3–4 minute schedule (or feed `DEVICE_TOKEN_FILE` via Wine).
 > - **International WorkBuddy & all other 16 providers**: Require neither WorkBuddy installation nor this token.
+> - **Android-only phone (no PC, root-free Token Helper APK)**: Install official WorkBuddy on your phone and download `free-llm-router-token-helper-v1.0.1.apk` from Releases. Enter your gateway URL and `API_KEY` to push locally generated `v3:` tokens every 3 minutes — either to a local chroot gateway (`http://127.0.0.1:11451`) or to a PC gateway on the same LAN (`http://192.168.x.x:11451`) / remote server. The Token Helper itself **requires no login** (tokens are device-bound); however, if any CN account in your gateway was previously revoked or needs re-login, re-scan its WeChat QR code once in the panel after the first successful push. This is completely independent of Windows `generate.cjs` auto-provisioning.
 
 ### Option A: Local Desktop Edition (No Server Needed)
 

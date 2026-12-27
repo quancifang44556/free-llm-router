@@ -41,6 +41,8 @@ const SOURCE_LABELS: Record<DeviceTokenStatus['source'], string> = {
   none: '未配置',
 }
 
+const ANDROID_HELPER_DESC = '手机需已安装官方 WorkBuddy App（Token 助手无需登录任何账号）。下载安装后，既可填 http://127.0.0.1:11451 推给本机 chroot 网关，也可填电脑局域网 IP（如 http://192.168.x.x:11451）或公网域名，把手机生成的令牌推给电脑或远程网关使用。'
+
 function fmtRelativeTime(ts: number): string {
   if (!ts || ts <= 0) return '—'
   const sec = Math.max(0, Math.round((Date.now() - ts) / 1000))
@@ -157,6 +159,26 @@ export function DeviceTokenSection() {
             ? '仅对国内版 Buddy 生效（登录 / 续期 / 对话 / 计费全链路注入）。设备令牌需每 3–4 分钟定时刷新（非一次即可）；首次启用后请重新微信扫码登录一次。'
             : '国内版 Buddy 需持续刷新的官方设备令牌（官方无 Linux 原生 SDK）。Windows 安装官方 WorkBuddy 客户端可本机零配置自动探测；Linux / Docker / ARM 部署可在任意装有官方 WorkBuddy 的 Windows 电脑用本地包 scripts/device-token/generate.cjs 加 --push 与 --ttl 900 每 3–4 分钟定时远程推送（或用 wine 写 DEVICE_TOKEN_FILE）。国际版与其他渠道无需安装。'}
         </p>
+
+        <div className="mt-2.5 rounded-lg border border-black/[0.06] bg-white/70 p-2.5 text-[11.5px] leading-relaxed dark:border-white/[0.07] dark:bg-white/[0.02]">
+          <div className="text-foreground font-medium">只有安卓手机、没有电脑？用免 Root「Token 助手」App</div>
+            <p className="text-muted-foreground mt-1">
+            {ANDROID_HELPER_DESC}
+          </p>
+          <p className="text-muted-foreground mt-1">
+            <span className="text-foreground font-medium">需要登录吗？</span> Token 助手本身无需登录任何账号（令牌只与手机设备指纹有关）。但若网关里的国内版账号此前已失效/被吊销，首次推送成功后仍需在面板重新微信扫码登录一次以绑定有效令牌。
+          </p>
+          <div className="mt-2 flex flex-wrap items-center gap-2">
+            <a
+              href="https://github.com/NandaNg314/free-llm-router/releases/latest"
+              target="_blank"
+              rel="noreferrer"
+              className="inline-flex items-center rounded-md border border-black/[0.08] bg-white px-2.5 py-1 text-[11.5px] font-medium text-foreground transition hover:bg-black/[0.03] dark:border-white/[0.1] dark:bg-[#18181C] dark:hover:bg-white/[0.06]"
+            >
+              前往 Releases 下载 Token 助手 APK
+            </a>
+          </div>
+        </div>
       </div>
     </div>
   )

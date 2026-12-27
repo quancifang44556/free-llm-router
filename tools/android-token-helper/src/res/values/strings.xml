@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Token 助手</string>
+    <string name="channel_name">自动刷新守护</string>
+    <string name="notification_title">Token 助手正在后台运行</string>
+</resources>
