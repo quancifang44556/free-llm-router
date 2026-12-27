@@ -219,10 +219,23 @@ export function GatewayMiddlewareCard() {
   const [draft, setDraft] = useState<MiddlewareFormDraft | null>(null)
   const [touched, setTouched] = useState<Record<string, boolean>>({})
   const [submitted, setSubmitted] = useState(false)
+  const draftRef = useRef(draft)
+  draftRef.current = draft
+  const baselineRef = useRef('')
 
   useEffect(() => {
-    if (q.data?.config) {
-      setDraft(toDraft(q.data.config))
+    const cfg = q.data?.config
+    if (!cfg) return
+    const next = toDraft(cfg)
+    const nextJson = JSON.stringify(next)
+    const prevBaseline = baselineRef.current
+    baselineRef.current = nextJson
+    const cur = draftRef.current
+    const curJson = cur ? JSON.stringify(cur) : null
+    // 首次初始化、草稿未被修改、或服务端已等于当前草稿（保存成功）时才同步；
+    // 窗口切回触发的后台 refetch 不会静默抹掉用户正在编辑的草稿。
+    if (cur === null || curJson === prevBaseline || curJson === nextJson) {
+      setDraft(next)
       setTouched({})
       setSubmitted(false)
     }
@@ -421,6 +434,7 @@ export function GatewayMiddlewareCard() {
                   <span className="mb-1 block text-xs font-medium">工具结果截断方式</span>
                   <p className="text-muted-foreground mb-1 text-[11px]">head-tail 可同时保留首部与尾部报错栈</p>
                   <Segmented
+                    className="h-auto min-h-8 max-w-full flex-wrap"
                     value={draft.historyTrim.truncationMode}
                     onChange={(truncationMode) =>
                       setDraft((p) => (p ? { ...p, historyTrim: { ...p.historyTrim, truncationMode } } : p))
@@ -843,6 +857,7 @@ export function GatewayMiddlewareCard() {
 
               <div className="space-y-2">
                 <Segmented
+                  className="h-auto min-h-8 max-w-full flex-wrap"
                   value={draft.thinkTags.mode}
                   onChange={(mode) =>
                     setDraft((p) => (p ? { ...p, thinkTags: { ...p.thinkTags, mode } } : p))
