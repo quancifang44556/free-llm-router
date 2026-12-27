@@ -34,6 +34,11 @@ import {
   sanitizeUnifiedModelsConfig,
   type UnifiedModelsConfig,
 } from '../gateway/unified-models.js'
+import {
+  defaultIntentRoutingConfig,
+  sanitizeIntentRoutingConfig,
+  type IntentRoutingStoredConfig,
+} from '../gateway/intent-routing.js'
 import { sanitizeModelFallbackMap } from '../gateway/model-fallback.js'
 import {
   sanitizeAggregateCustomGroups,
@@ -1128,6 +1133,7 @@ export class AccountPoolDO extends DurableObject<Env> {
   private cachedExclusiveModels?: string[] | null
   private cachedCorsConfig?: PersistedCorsConfig | null
   private cachedUnifiedModelsConfig?: UnifiedModelsConfig
+  private cachedIntentRoutingConfig?: IntentRoutingStoredConfig
 
   /** 读取当前分片已同步的动态 Pro 专属模型列表（未同步过返回 `undefined`，触发冷启动兜底表）。 */
   async getExclusiveModels(): Promise<string[] | undefined> {
@@ -1390,6 +1396,23 @@ export class AccountPoolDO extends DurableObject<Env> {
     const next = sanitizeUnifiedModelsConfig(mergedInput)
     await this.ctx.storage.put('systemUnifiedModels', next)
     this.cachedUnifiedModelsConfig = next
+    return next
+  }
+
+  /** 读取持久化的意图路由配置（独立存储键 `systemIntentRouting`，默认关闭）。 */
+  async getIntentRoutingConfig(): Promise<IntentRoutingStoredConfig> {
+    if (this.cachedIntentRoutingConfig !== undefined) return this.cachedIntentRoutingConfig
+    const raw = await this.ctx.storage.get<unknown>('systemIntentRouting')
+    const config = raw === undefined ? defaultIntentRoutingConfig() : sanitizeIntentRoutingConfig(raw)
+    this.cachedIntentRoutingConfig = config
+    return config
+  }
+
+  /** 写入持久化的意图路由配置（已加密字段由调用方处理后传入）。 */
+  async setIntentRoutingConfig(input: IntentRoutingStoredConfig | null): Promise<IntentRoutingStoredConfig> {
+    const next = input === null ? defaultIntentRoutingConfig() : sanitizeIntentRoutingConfig(input)
+    await this.ctx.storage.put('systemIntentRouting', next)
+    this.cachedIntentRoutingConfig = next
     return next
   }
 

@@ -150,6 +150,18 @@ import {
   buildUnifiedModelEntries,
   isSubkeyModelAllowedWithUnified,
 } from './gateway/unified-models.js'
+import {
+  applyIntentRoutingPatch,
+  clearIntentDecisions,
+  configuredIntentTargets,
+  isSubkeyModelAllowedWithIntent,
+  listIntentDecisions,
+  readIntentRoutingConfig,
+  resetIntentRoutingConfigCache,
+  setIntentRoutingConfigCache,
+  toPublicIntentRoutingConfig,
+} from './gateway/intent-routing.js'
+import { CredentialCryptoError } from './store/crypto.js'
 import { resolveNextFallbackModel, splitModelPrefix } from './gateway/model-fallback.js'
 import { handleMcp } from './gateway/mcp.js'
 import { WEB_TOOL_MODELS } from './gateway/web-tools.js'
@@ -426,6 +438,7 @@ export function resetCorsConfigCache(): void {
   setAutoContinuationOverride(undefined)
   resetAutoContinuationCache()
   resetUnifiedModelsConfigCache()
+  resetIntentRoutingConfigCache()
 }
 
 async function readPersistedCorsConfig(env: Env, now = Date.now()): Promise<PersistedCorsConfig | undefined> {
@@ -4593,6 +4606,52 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
     return json({ ok: true, config: saved })
   }
 
+  // ── 意图路由配置与决策日志（双分片同步；分类小模型 API Key 经 AES-GCM 加密落库，永不回显明文） ──
+  if (path === '/admin/config/intent-routing' && request.method === 'GET') {
+    const cnPool = env.ACCOUNT_POOL.get(env.ACCOUNT_POOL.idFromName('cn'))
+    const stored = await cnPool.getIntentRoutingConfig()
+    setIntentRoutingConfigCache(env, stored)
+    return json({ ok: true, config: toPublicIntentRoutingConfig(stored) })
+  }
+  if (path === '/admin/config/intent-routing' && request.method === 'POST') {
+    let body: unknown
+    try {
+      body = await readJsonCapped(request)
+    } catch (error) {
+      if (error instanceof BodyTooLargeError) return jsonError(413, error.message, 'payload_too_large')
+      return jsonError(400, '请求体必须是合法 JSON', 'invalid_request_error')
+    }
+    if (body !== null && (typeof body !== 'object' || Array.isArray(body))) {
+      return jsonError(400, '意图路由配置必须是 JSON 对象或 null', 'invalid_request_error')
+    }
+    const cnPool = env.ACCOUNT_POOL.get(env.ACCOUNT_POOL.idFromName('cn'))
+    const current = await cnPool.getIntentRoutingConfig()
+    let next
+    try {
+      const payload = body !== null && (body as { reset?: unknown }).reset === true ? null : body
+      next = await applyIntentRoutingPatch(env, payload, current)
+    } catch (error) {
+      if (error instanceof CredentialCryptoError) {
+        return jsonError(500, error.message, 'credential_key_required')
+      }
+      return jsonError(400, error instanceof Error ? error.message : String(error), 'invalid_request_error')
+    }
+    const saved = await cnPool.setIntentRoutingConfig(next)
+    const globalPool = env.ACCOUNT_POOL.get(env.ACCOUNT_POOL.idFromName('global'))
+    await globalPool.setIntentRoutingConfig(saved)
+    setIntentRoutingConfigCache(env, saved)
+    return json({ ok: true, config: toPublicIntentRoutingConfig(saved) })
+  }
+  if (path === '/admin/config/intent-routing/decisions' && request.method === 'GET') {
+    const rawLimit = Number(url.searchParams.get('limit') ?? '50')
+    const limit = Number.isFinite(rawLimit) && rawLimit > 0 ? rawLimit : 50
+    return json({ ok: true, decisions: listIntentDecisions(limit) })
+  }
+  if (path === '/admin/config/intent-routing/decisions/clear' && request.method === 'POST') {
+    const cleared = clearIntentDecisions()
+    return json({ ok: true, cleared })
+  }
+
   // ── 系统内置已知模型目录 ──
   if (path === '/admin/models/builtin' && request.method === 'GET') {
     const models = getBuiltinModels()
@@ -6156,6 +6215,26 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
       }
     }
 
+    // ── 意图路由虚拟模型条目（仅当启用且至少配置了一个目标模型时暴露） ──
+    const intentCfg = await readIntentRoutingConfig(env)
+    const intentTargets = configuredIntentTargets(intentCfg)
+    if (intentCfg.enabled && intentTargets.length > 0) {
+      const hasSameId = data.some((m) => String(m.id ?? '').toLowerCase() === intentCfg.virtualModel.toLowerCase())
+      if (!hasSameId) {
+        data.push(
+          annotateModelEntry(
+            {
+              id: intentCfg.virtualModel,
+              object: 'model',
+              owned_by: 'intent',
+              name: '智能意图路由（自动分流）',
+            },
+            'intent',
+          ),
+        )
+      }
+    }
+
     if (data.length === 0 && errors.length === 0) {
       return jsonError(
         503,
@@ -6213,7 +6292,13 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
     const allowlist = subkeyRecord?.limits.models ?? []
     const visible = allowlist.length === 0
       ? data
-      : data.filter((m) => isSubkeyModelAllowedWithUnified(String(m.id ?? ''), allowlist, unifiedCfg))
+      : data.filter((m) => {
+          const mid = String(m.id ?? '')
+          return (
+            isSubkeyModelAllowedWithUnified(mid, allowlist, unifiedCfg) ||
+            isSubkeyModelAllowedWithIntent(mid, allowlist, intentCfg)
+          )
+        })
 
     return json({
       object: 'list',
@@ -6273,7 +6358,12 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
     if (subkeyRecord !== undefined && subkeyRecord.limits.models.length > 0) {
       const m = await peekOptionalModel(request)
       const unifiedCfg = m === '' ? undefined : await readUnifiedModelsConfig(env)
-      if (m !== '' && !isSubkeyModelAllowedWithUnified(m, subkeyRecord.limits.models, unifiedCfg)) {
+      const intentCfg = m === '' ? undefined : await readIntentRoutingConfig(env)
+      if (
+        m !== '' &&
+        !isSubkeyModelAllowedWithUnified(m, subkeyRecord.limits.models, unifiedCfg) &&
+        !isSubkeyModelAllowedWithIntent(m, subkeyRecord.limits.models, intentCfg)
+      ) {
         return anthropicErrorJson(`该 API Key 不被允许使用模型「${m}」`, 403, 'permission_error')
       }
     }
@@ -6973,6 +7063,8 @@ async function subkeyModelDenied(
   }
   const unifiedCfg = await readUnifiedModelsConfig(env)
   if (isSubkeyModelAllowedWithUnified(model, rules, unifiedCfg)) return undefined
+  const intentCfg = await readIntentRoutingConfig(env)
+  if (isSubkeyModelAllowedWithIntent(model, rules, intentCfg)) return undefined
   if (options?.anthropic === true) {
     return anthropicErrorJson(`该 API Key 不被允许使用模型「${model}」`, 403, 'permission_error')
   }

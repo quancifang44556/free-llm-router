@@ -27,6 +27,7 @@ import { useEffect, useMemo, useState, type ReactNode } from 'react'
 import { toast } from 'sonner'
 import { PageHeader } from '@/components/layout/PageHeader'
 import { AggregateOrderCard } from '@/components/AggregateOrderCard'
+import { IntentRoutingCard } from '@/components/IntentRoutingCard'
 import { SystemUpdateCard } from '@/components/SystemUpdateCard'
 import { useHashParam } from '@/lib/router'
 import { Badge } from '@/components/ui/badge'
@@ -139,6 +140,12 @@ export function ConfigPage() {
         group: 'routing',
         keywords: '统一模型映射 出口感知别名 unified-models alias 别名 映射 claude sonnet opus deepseek glm buddy workbuddy codearts modelscope 国内版 国际版',
         render: () => <UnifiedModelsCard />,
+      },
+      {
+        id: 'intent-routing',
+        group: 'routing',
+        keywords: '意图路由 intent/auto intent-routing 启发式 分类小模型 简单问答 编码 推理 自动分流 决策追踪',
+        render: () => <IntentRoutingCard />,
       },
       {
         id: 'automation-schedule',

@@ -114,6 +114,14 @@ import {
   type UnifiedModelRule,
   type UnifiedModelsConfig,
 } from './unified-models.js'
+import {
+  isIntentVirtualModelExplicitlyAllowed,
+  matchesIntentVirtualModel,
+  readIntentRoutingConfig,
+  resetIntentRoutingConfigCache,
+  resolveIntentRoute,
+} from './intent-routing.js'
+import { modelAllowed } from '../store/apikeys.js'
 
 /** 统一模型映射配置（`systemUnifiedModels`）的进程内短 TTL 缓存，按 `poolNs` 隔离多套运行时。 */
 const UNIFIED_MODELS_TTL_MS = 10_000
@@ -268,6 +276,7 @@ export function resetMaxRotateCache(): void {
   maxRotateCache = undefined
   autoContinuationCache = undefined
   unifiedModelsConfigCache = undefined
+  resetIntentRoutingConfigCache()
 }
 
 /**
@@ -1309,6 +1318,69 @@ export async function handleChatCompletions(
       : rawModel
   const effectiveModel = strippedModel
   const effectiveLower = effectiveModel.toLowerCase()
+
+  // ── 意图路由（Intent Routing，`intent-routing.ts`，默认关闭）──
+  // 明确挂载在模型路由最外层（`failoverDepth === 0` 且命中可配虚拟模型如 `intent/auto` 时解析目标模型），
+  // 零延迟启发式规则或可选轻量小模型分类后改写目标模型并递归派发（自动覆盖 Chat / Responses / Messages）。
+  // 关闭时仅命 10s 内存缓存并直接跳过，热路径零开销。
+  if (failoverDepth === 0) {
+    const intentCfg = await readIntentRoutingConfig(env)
+    if (matchesIntentVirtualModel(rawModel, intentCfg)) {
+      const resolved = await resolveIntentRoute({
+        rawBody,
+        rawModel,
+        config: intentCfg,
+        env,
+        signal: request.signal,
+      })
+      if (resolved !== undefined) {
+        if ('error' in resolved) {
+          return { response: jsonError(resolved.status, resolved.error, 'intent_routing_error') }
+        }
+        // 受限子密钥二次防越权校验：仅当未显式授权虚拟模型本身时，必须校验最终分流目标模型在白名单内
+        const subkeyModels = subkeyRecordForScope?.limits.models
+        if (
+          subkeyModels !== undefined &&
+          subkeyModels.length > 0 &&
+          !isIntentVirtualModelExplicitlyAllowed(intentCfg.virtualModel, subkeyModels) &&
+          !modelAllowed(resolved.canonicalTarget, subkeyModels)
+        ) {
+          return {
+            response: jsonError(
+              403,
+              `该 API Key 不被允许使用意图路由「${intentCfg.virtualModel}」分流到的目标模型「${resolved.canonicalTarget}」`,
+              'permission_error',
+            ),
+          }
+        }
+        const nextBody =
+          rawBody !== null && typeof rawBody === 'object' && !Array.isArray(rawBody)
+            ? { ...(rawBody as Record<string, unknown>), model: resolved.targetModel }
+            : rawBody
+        const headers = new Headers(request.headers)
+        headers.delete('content-length')
+        headers.set('content-type', 'application/json')
+        const subReq = new Request(request.url, {
+          method: 'POST',
+          headers,
+          body: JSON.stringify(nextBody),
+          signal: request.signal,
+        })
+        const inner = await handleChatCompletions(subReq, env, realm, ctx, 1)
+        const respHeaders = new Headers(inner.response.headers)
+        respHeaders.set('X-FLR-Intent', resolved.intent)
+        respHeaders.set('X-FLR-Intent-Model', resolved.targetModel)
+        return {
+          ...inner,
+          response: new Response(inner.response.body, {
+            status: inner.response.status,
+            statusText: inner.response.statusText,
+            headers: respHeaders,
+          }),
+        }
+      }
+    }
+  }
 
   // ── 出口感知统一模型映射（`unified-models.ts`，对标 `v2.2.2`）──
   // 仅在顶层请求（`failoverDepth === 0`）解析自定义统一别名，按在线可用供应商顺序路由至真实 `provider/model`，

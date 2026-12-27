@@ -517,3 +517,97 @@ export function useSaveAccountSafety() {
     onError: (e) => toast.error('保存失败', { description: e.message }),
   })
 }
+
+// ── 意图路由（Intent Routing） ──
+
+export type IntentCategory = 'simple' | 'coding' | 'reasoning' | 'default'
+
+export interface IntentRoutingConfig {
+  enabled: boolean
+  virtualModel: string
+  routes: Record<IntentCategory, string>
+  classifier: {
+    enabled: boolean
+    endpoint: string
+    model: string
+    timeoutMs: number
+    hasApiKey: boolean
+  }
+}
+
+export interface IntentRoutingSaveInput {
+  enabled: boolean
+  virtualModel: string
+  routes: Record<IntentCategory, string>
+  classifier: {
+    enabled: boolean
+    endpoint: string
+    model: string
+    timeoutMs: number
+    apiKey?: string
+    clearApiKey?: boolean
+  }
+}
+
+export interface IntentDecisionRecord {
+  id: string
+  at: number
+  virtualModel: string
+  intent: IntentCategory
+  targetModel: string
+  classifier: 'heuristic' | 'llm' | 'fallback'
+  latencyMs: number
+  reason: string
+  promptChars: number
+}
+
+export function useIntentRoutingConfig() {
+  return useQuery({
+    queryKey: ['intent-routing'],
+    queryFn: () =>
+      api<{ ok?: boolean; config: IntentRoutingConfig }>('/admin/config/intent-routing').then((r) => r.config),
+    staleTime: 60_000,
+  })
+}
+
+export function useSaveIntentRouting() {
+  const qc = useQueryClient()
+  return useMutation<IntentRoutingConfig, Error, IntentRoutingSaveInput>({
+    mutationFn: (v) =>
+      api<{ ok?: boolean; config: IntentRoutingConfig }>('/admin/config/intent-routing', { json: v }).then(
+        (r) => r.config,
+      ),
+    onSuccess: (cfg) => {
+      qc.setQueryData(['intent-routing'], cfg)
+      qc.invalidateQueries({ queryKey: ['models'] })
+      toast.success('意图路由配置已保存', {
+        description: cfg.enabled ? `虚拟模型 ${cfg.virtualModel} 已在双分片生效。` : '意图路由当前处于关闭状态。',
+      })
+    },
+    onError: (e) => toast.error('保存意图路由失败', { description: e.message }),
+  })
+}
+
+export function useIntentDecisions(enabled = true) {
+  return useQuery({
+    queryKey: ['intent-decisions'],
+    enabled,
+    queryFn: () =>
+      api<{ ok?: boolean; decisions: IntentDecisionRecord[] }>(
+        '/admin/config/intent-routing/decisions?limit=20',
+      ).then((r) => r.decisions ?? []),
+    staleTime: 10_000,
+  })
+}
+
+export function useClearIntentDecisions() {
+  const qc = useQueryClient()
+  return useMutation<{ cleared: number }, Error, void>({
+    mutationFn: () => api<{ cleared: number }>('/admin/config/intent-routing/decisions/clear', { json: {} }),
+    onSuccess: (r) => {
+      qc.setQueryData(['intent-decisions'], [])
+      toast.success('已清空意图决策记录', { description: `共清理 ${r.cleared} 条内存追踪记录。` })
+    },
+    onError: (e) => toast.error('清空失败', { description: e.message }),
+  })
+}
