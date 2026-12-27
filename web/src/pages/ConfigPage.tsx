@@ -125,7 +125,8 @@ export function ConfigPage() {
       {
         id: 'routing-strategy',
         group: 'routing',
-        keywords: '路由与调度 选号策略 临期优先 轮询 随机 expiry roundrobin random 失败换号 maxRetries 限流冷却 softCooldownSeconds 流式截断自动续写 悬停救援 autoContinuation',
+        keywords:
+          '路由与调度 选号策略 临期优先 轮询 随机 速率平滑 上限保留 expiry roundrobin random pace ceiling ceilingPct paceWindowHours 配额 水位 失败换号 maxRetries 限流冷却 softCooldownSeconds 流式截断自动续写 悬停救援 autoContinuation',
         render: () => <RoutingCard />,
       },
       {
@@ -604,6 +605,8 @@ const STRATEGIES: { value: Strategy; title: string; desc: string }[] = [
   },
   { value: 'roundrobin', title: '轮询', desc: '最久没用的账号先用，负载均匀' },
   { value: 'random', title: '随机', desc: '每次随机挑一个可用账号' },
+  { value: 'pace', title: '速率平滑', desc: '按距过期剩余小时数的额度速率均匀消化' },
+  { value: 'ceiling', title: '上限保留', desc: '单号消耗达上限占比时自动排后保留余量' },
 ]
 
 function formatFallbackMap(map?: Record<string, string[]>): string {
@@ -653,6 +656,8 @@ function RoutingCard() {
     !!form &&
     !!q.data &&
     (form.strategy !== q.data.strategy ||
+      (form.ceilingPct ?? 80) !== (q.data.ceilingPct ?? 80) ||
+      (form.paceWindowHours ?? 24) !== (q.data.paceWindowHours ?? 24) ||
       form.maxRetries !== q.data.maxRetries ||
       form.softCooldownSeconds !== q.data.softCooldownSeconds ||
       Boolean(form.autoContinuation) !== Boolean(q.data.autoContinuation) ||
@@ -662,6 +667,14 @@ function RoutingCard() {
   const set = <K extends keyof RoutingConfig>(k: K, v: RoutingConfig[K]) => setForm((f) => (f ? { ...f, [k]: v } : f))
   const retriesOk = !!form && Number.isInteger(form.maxRetries) && form.maxRetries >= 0 && form.maxRetries <= 10
   const softOk = !!form && Number.isInteger(form.softCooldownSeconds) && form.softCooldownSeconds >= 10 && form.softCooldownSeconds <= 3600
+  const ceilingVal = form?.ceilingPct ?? 80
+  const ceilingOk = Number.isInteger(ceilingVal) && ceilingVal >= 1 && ceilingVal <= 99
+  const paceVal = form?.paceWindowHours ?? 24
+  const paceOk = Number.isInteger(paceVal) && paceVal >= 1 && paceVal <= 720
+  const activeStrategyParamsOk =
+    !!form &&
+    (form.strategy !== 'ceiling' || ceilingOk) &&
+    (form.strategy !== 'pace' || paceOk)
 
   return (
     <Card className="min-w-0 overflow-hidden">
@@ -688,10 +701,12 @@ function RoutingCard() {
               )}
               <Button
                 size="sm"
-                disabled={!dirty || !retriesOk || !softOk || save.isPending}
+                disabled={!dirty || !retriesOk || !softOk || !activeStrategyParamsOk || save.isPending}
                 onClick={() =>
                   save.mutate({
                     strategy: form.strategy,
+                    ceilingPct: ceilingOk ? ceilingVal : (q.data?.ceilingPct ?? 80),
+                    paceWindowHours: paceOk ? paceVal : (q.data?.paceWindowHours ?? 24),
                     maxRetries: form.maxRetries,
                     softCooldownSeconds: form.softCooldownSeconds,
                     autoContinuation: form.autoContinuation === true,
@@ -715,7 +730,7 @@ function RoutingCard() {
         <div className="space-y-5 px-5 pb-5">
           <div>
             <div className="mb-2 text-[13px] font-medium">选号策略</div>
-            <div className="grid gap-2 sm:grid-cols-3" role="radiogroup" aria-label="选号策略">
+            <div className="grid gap-2 sm:grid-cols-2 lg:grid-cols-3" role="radiogroup" aria-label="选号策略">
               {STRATEGIES.map((s) => (
                 <button
                   key={s.value}
@@ -733,7 +748,33 @@ function RoutingCard() {
                 </button>
               ))}
             </div>
-            <div className="text-muted-foreground mt-1.5 text-[11.5px]">面板里「指定账号」与永久积分锁优先于策略生效。</div>
+            <div className="text-muted-foreground mt-1.5 text-[11.5px]">面板里「指定账号」与永久积分锁优先于策略生效；带 <code className="font-mono">expiring/</code> 前缀的请求仍固定按临期优先排序。</div>
+            {form.strategy === 'ceiling' && (
+              <div className="mt-3 rounded-xl border bg-black/[0.015] p-3.5 dark:bg-white/[0.02]">
+                <NumField
+                  label="单号消耗上限占比（%）"
+                  hint="单号已消耗比例达到该阈值时自动降级排后保留余量，全池均触顶时按剩余余量最多兜底（1–99，默认 80）"
+                  value={ceilingVal}
+                  min={1}
+                  max={99}
+                  ok={ceilingOk}
+                  onChange={(v) => set('ceilingPct', v)}
+                />
+              </div>
+            )}
+            {form.strategy === 'pace' && (
+              <div className="mt-3 rounded-xl border bg-black/[0.015] p-3.5 dark:bg-white/[0.02]">
+                <NumField
+                  label="速率兜底估算窗口（小时）"
+                  hint="账号无明确过期时刻时用于估算待消化速率的默认窗口时长（1–720，默认 24）"
+                  value={paceVal}
+                  min={1}
+                  max={720}
+                  ok={paceOk}
+                  onChange={(v) => set('paceWindowHours', v)}
+                />
+              </div>
+            )}
           </div>
 
           <div className="grid gap-4 sm:grid-cols-2">
@@ -1163,6 +1204,7 @@ function NumField({
   onChange: (v: number) => void
 }) {
   const id = `num-${label}`
+  const hintId = `${id}-hint`
   const decimal = step === 'any' || !Number.isInteger(step)
   return (
     <div className="min-w-0">
@@ -1181,8 +1223,9 @@ function NumField({
         onChange={(e) => onChange(e.target.value === '' ? Number.NaN : Number(e.target.value))}
         className={cn('tabular w-full font-sans tabular-nums sm:w-36', !ok && 'border-danger focus-visible:border-danger')}
         aria-invalid={!ok}
+        aria-describedby={hintId}
       />
-      <div className={cn('mt-1 text-[11.5px] leading-relaxed break-words', ok ? 'text-muted-foreground' : 'text-danger')}>{hint}</div>
+      <div id={hintId} className={cn('mt-1 text-[11.5px] leading-relaxed break-words', ok ? 'text-muted-foreground' : 'text-danger')}>{hint}</div>
     </div>
   )
 }

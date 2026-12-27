@@ -42,6 +42,16 @@ import {
   type CustomAggregateGroup,
 } from '../gateway/aggregate.js'
 import { appendBalanceSample, detectBurnRate } from './burn-rate.js'
+import {
+  DEFAULT_CEILING_PCT,
+  DEFAULT_PACE_WINDOW_HOURS,
+  isRoutingStrategy,
+  rankAccountsByCeiling,
+  rankAccountsByPace,
+  sanitizeCeilingPct,
+  sanitizePaceWindowHours,
+  type RoutingStrategy,
+} from './schedule.js'
 import { advanceRefreshBackoff } from '../upstream/auth.js'
 import { nextBeijingMidnightMs } from '../upstream/checkin.js'
 import {
@@ -533,7 +543,11 @@ function unavailableReason(
 
 /** 账号池的对外 RPC 面（Worker 通过 stub 调用）。 */
 export interface RoutingConfig {
-  strategy: 'expiry' | 'roundrobin' | 'random'
+  strategy: RoutingStrategy
+  /** `ceiling` 策略的单号消耗占比上限百分比（1–99，默认 80）。 */
+  ceilingPct?: number
+  /** `pace` 策略无明确过期时刻时的默认兜底估算窗口（小时，1–720，默认 24）。 */
+  paceWindowHours?: number
   maxRetries: number
   softCooldownSeconds: number
   autoTaskCron: boolean
@@ -1059,9 +1073,12 @@ export class AccountPoolDO extends DurableObject<Env> {
 
     // ⚠️ 必须 await 读取（缓存未命中就读 storage）：此前只读内存缓存，
     // DO 重启 / Node 进程重启后缓存为空就静默回落到轮询，面板上选的策略形同虚设。
-    const strategy = (await this.routingConfig()).strategy
+    const routingCfg = await this.routingConfig()
+    const strategy = routingCfg.strategy
+    // `expiring/` 与 `expiringonly/` 前缀始终强制走临期优先排序，不受全局策略覆盖。
+    const forceExpiryPrefix = request.expiringOnly === true || request.expiringStrict === true
 
-    if (strategy === 'random') {
+    if (!forceExpiryPrefix && strategy === 'random') {
       const weights = pool.map((s) => 1 + Math.max(0, s.credits) / 100)
       const total = weights.reduce((a, b) => a + b, 0)
       let roll = Math.random() * total
@@ -1074,6 +1091,29 @@ export class AccountPoolDO extends DurableObject<Env> {
             return { uid: pickedFallback.uid, state: pickedFallback }
           }
         }
+      }
+    } else if (!forceExpiryPrefix && strategy === 'pace') {
+      const sorted = rankAccountsByPace(
+        pool,
+        now,
+        (uid) => this.notePickedAt(uid),
+        routingCfg.paceWindowHours,
+      )
+      const chosen = sorted[0]
+      if (chosen !== undefined) {
+        this.notePicked(chosen.uid, now)
+        return { uid: chosen.uid, state: chosen }
+      }
+    } else if (!forceExpiryPrefix && strategy === 'ceiling') {
+      const sorted = rankAccountsByCeiling(
+        pool,
+        (uid) => this.notePickedAt(uid),
+        routingCfg.ceilingPct,
+      )
+      const chosen = sorted[0]
+      if (chosen !== undefined) {
+        this.notePicked(chosen.uid, now)
+        return { uid: chosen.uid, state: chosen }
       }
     } else {
       // ⚠️ 真实 Round-Robin 轮换与负载均衡：
@@ -1088,10 +1128,9 @@ export class AccountPoolDO extends DurableObject<Env> {
       // 没有快过期积分的账号视为最晚（Number.POSITIVE_INFINITY），彼此之间按最久未用轮换。
       // `roundrobin`：只按最久未用轮换。
       //
-      // ⚠️ `expiringOnly`（`expiring/` 前缀）**强制走临期优先排序**（即使全局策略是 roundrobin），
+      // ⚠️ `expiringOnly`（`expiring/` 前缀）**强制走临期优先排序**（即使全局策略是 roundrobin / pace / ceiling），
       // 但仍**不排除**无临期额度的账号 —— 见上面「软降级」那段说明。
-      const useExpiryRanking =
-        strategy === 'expiry' || request.expiringOnly === true || request.expiringStrict === true
+      const useExpiryRanking = strategy === 'expiry' || forceExpiryPrefix
       const hasExpiring = (s: AccountState): boolean =>
         s.creditsExpiring > 0 && s.creditsEarliestExpiry > now
       const expiryOf = (s: AccountState): number =>
@@ -1289,7 +1328,9 @@ export class AccountPoolDO extends DurableObject<Env> {
   async getRoutingConfig(): Promise<RoutingConfig> {
     const raw = await this.ctx.storage.get<Partial<RoutingConfig>>('systemRoutingConfig')
     const config: RoutingConfig = {
-      strategy: raw?.strategy === 'roundrobin' || raw?.strategy === 'random' ? raw.strategy : 'expiry',
+      strategy: isRoutingStrategy(raw?.strategy) ? raw.strategy : 'expiry',
+      ceilingPct: sanitizeCeilingPct(raw?.ceilingPct, DEFAULT_CEILING_PCT),
+      paceWindowHours: sanitizePaceWindowHours(raw?.paceWindowHours, DEFAULT_PACE_WINDOW_HOURS),
       maxRetries: typeof raw?.maxRetries === 'number' && raw.maxRetries >= 0 && raw.maxRetries <= 10 ? raw.maxRetries : 3,
       softCooldownSeconds: typeof raw?.softCooldownSeconds === 'number' && raw.softCooldownSeconds >= 10 && raw.softCooldownSeconds <= 3600 ? raw.softCooldownSeconds : 60,
       autoTaskCron: raw?.autoTaskCron !== false,
@@ -1321,7 +1362,15 @@ export class AccountPoolDO extends DurableObject<Env> {
           ? input.autoContinuation
           : cur.autoContinuation
     const next: RoutingConfig = {
-      strategy: input.strategy === 'roundrobin' || input.strategy === 'random' || input.strategy === 'expiry' ? input.strategy : cur.strategy,
+      strategy: isRoutingStrategy(input.strategy) ? input.strategy : cur.strategy,
+      ceilingPct:
+        input.ceilingPct !== undefined
+          ? sanitizeCeilingPct(input.ceilingPct, cur.ceilingPct ?? DEFAULT_CEILING_PCT)
+          : (cur.ceilingPct ?? DEFAULT_CEILING_PCT),
+      paceWindowHours:
+        input.paceWindowHours !== undefined
+          ? sanitizePaceWindowHours(input.paceWindowHours, cur.paceWindowHours ?? DEFAULT_PACE_WINDOW_HOURS)
+          : (cur.paceWindowHours ?? DEFAULT_PACE_WINDOW_HOURS),
       maxRetries: typeof input.maxRetries === 'number' && input.maxRetries >= 0 && input.maxRetries <= 10 ? input.maxRetries : cur.maxRetries,
       softCooldownSeconds: typeof input.softCooldownSeconds === 'number' && input.softCooldownSeconds >= 10 && input.softCooldownSeconds <= 3600 ? input.softCooldownSeconds : cur.softCooldownSeconds,
       autoTaskCron: typeof input.autoTaskCron === 'boolean' ? input.autoTaskCron : cur.autoTaskCron,
