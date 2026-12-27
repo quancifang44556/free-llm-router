@@ -235,7 +235,7 @@ export function TasksPage() {
 
     const manualNoticeProviders = [...new Set(
       checkinAccounts
-        .filter((a) => a.provider === 'raccoon' || a.provider === 'doubaowork')
+        .filter((a) => a.provider === 'raccoon' || a.provider === 'doubaowork' || a.provider === 'bailucode')
         .map((a) => providerMap.get(a.provider)?.name ?? a.provider),
     )]
 

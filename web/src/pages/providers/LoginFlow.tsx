@@ -17,6 +17,10 @@ const KIND_LABEL: Record<string, string> = {
   loomy: '短信 / 微信登录',
   doubaowork: '豆包扫码登录',
   zcode: '浏览器授权登录',
+  comate: '设备授权登录',
+  catpaw: '网页授权登录',
+  qwenwork: '设备码登录',
+  'qwenwork-intl': '设备码登录',
 }
 export const loginKindLabel = (id: string) => KIND_LABEL[id] ?? '设备码登录'
 
@@ -25,6 +29,8 @@ const CALLBACK_HINT: Record<string, string> = {
   codearts: '完成华为登录后浏览器会跳到本服务的提示页，回到这里等待即可，凭据会自动保存。',
   trae: '完成 TRAE 登录后浏览器会跳到本服务的提示页，回到这里等待即可，凭据会自动保存。',
   zcode: '国内手机号优先使用「Z.ai 国内」；旧版 BigModel 若触发 3004 会自动引导先关联 Z.ai 国内再完成授权。若微信二维码灰框提示阻止访问本地网络，可点页面底部短信/密码图标，或将 open.weixin.qq.com 设为代理直连。',
+  comate: '在打开的百度文心快码页面完成登录并点击确认授权设备，系统会自动取得 License 并保存（无需复制 Cookie）。',
+  catpaw: '在打开的妙手登录页完成登录后，系统会通过服务端 poll-token 通道自动获取登录态，回到此处等待几秒即可。',
 }
 
 interface StartBody {

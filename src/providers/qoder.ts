@@ -208,13 +208,48 @@ export const QODER_CN_FALLBACK_MODELS: readonly QoderFallbackModel[] = [
   { id: 'mmodel', name: 'MiniMax-M2.7', contextWindow: 200_000, priceFactor: 0.2 },
 ]
 
-/** Qoder 产品配置（两个变体共用同一套协议实现）。 */
+export type QoderVariant = 'qoder' | 'qodercn' | 'qwenwork' | 'qwenwork-intl'
+
+/** QwenWork（千问办公，国内公有云 `gateway.qwenwork.cn`）兜底模型目录。 */
+export const QWENWORK_FALLBACK_MODELS: readonly QoderFallbackModel[] = [
+  { id: 'flash', name: '标准', contextWindow: 131_072, supportsImage: false, supportsThinking: false, isFree: true, priceFactor: 0 },
+  { id: 'pro', name: '高级', contextWindow: 131_072, supportsImage: false, supportsThinking: false },
+  { id: 'qwen3.8-max-preview', name: 'Qwen3.8-Max', contextWindow: 131_072, supportsImage: false, supportsThinking: false },
+]
+
+/** QwenWork Intl（国际版 `qwenwork.ai` / `gateway.qwenwork.ai`）三档路由池目录。 */
+export const QWENWORK_INTL_FALLBACK_MODELS: readonly QoderFallbackModel[] = [
+  { id: 'qwork-auto', name: 'Standard｜Qwen3.8-Flash', contextWindow: 200_000, supportsImage: true, isFree: false },
+  { id: 'qwork-advanced', name: 'Pro', contextWindow: 400_000, supportsImage: true, isFree: false },
+  { id: 'qwork-ultimate', name: 'Flagship', contextWindow: 1_000_000, supportsImage: true, isFree: false },
+]
+
+const QWENWORK_APP_VERSION = '1.2.1'
+const QWENWORK_APP_RELEASE = '1.2.1-26092107'
+const QWENWORK_COSY_VERSION = '1.1.59'
+const QWENWORK_SYSTEM_PROMPT =
+  'You are QwenWork (qw), a helpful assistant. Use the instructions below and the tools available to you to assist the user.'
+
+function qwenworkClientHeaders(): Record<string, string> {
+  return {
+    'User-Agent': `qoderwork/${QWENWORK_APP_VERSION}`,
+    'X-Request-Id': crypto.randomUUID(),
+    'X-QwenWork-Version': QWENWORK_APP_VERSION,
+    'X-QwenWork-Release-Version': QWENWORK_APP_RELEASE,
+    'X-QwenWork-Build': QWENWORK_APP_RELEASE.split('-')[1] ?? '26092107',
+    'X-QwenWork-Platform': 'linux',
+    'X-QwenWork-Arch': 'x64',
+    'X-QwenWork-Channel': 'stable',
+  }
+}
+
+/** Qoder / QwenWork 产品配置（同一套 COSY 协议实现，差异收敛为配置字段）。 */
 export interface QoderProduct {
-  id: 'qoder' | 'qodercn'
+  id: QoderVariant
   displayName: string
   /** 登录与 OAuth 基址。 */
   authBase: string
-  /** OpenAPI 基址（轮询、续期、userinfo、`/sash/` 都走它）。 */
+  /** OpenAPI 基址（轮询、续期、userinfo、`/sash/` 或 `/api/v1/adapter/` 都走它）。 */
   openApiBase: string
   /**
    * **加密推理**基址（`agent_chat_generation` 所在 host）。
@@ -262,15 +297,84 @@ export interface QoderProduct {
   checkinRequiresMachine: boolean
   userAgentPrefix: string
   fallbackModels: readonly QoderFallbackModel[]
+  /** 可选覆盖的 COSY 协议版本（QwenWork 要求 `1.1.59`）。 */
+  cosyVersion?: string
+  /** 可选覆盖的推理 `session_type`（QwenWork 要求 `qoder_work`）。 */
+  sessionType?: string
+  /** 可选覆盖的推理 `business.product`（QwenWork 要求 `qoder_work`）。 */
+  businessProduct?: string
+  /** 可选固定系统提示前缀（QwenWork 注入官方 QwenWork 身份，防止触发 Qoder 队列拦截）。 */
+  systemPrompt?: string
+  /** 可选模型目录场景键（QwenWork 只读 `qwork` 场景）。 */
+  modelScene?: string
+  /** 国际版 QwenWork 设为 `false`：三档均带 `price_factor=0` 但仍扣积分，只认 `is_free`。 */
+  freePricing?: boolean
+  /** 设备码授权与续期携带的 `redirect_uri`（QwenWork 国内版 `qwenwork-cn://`，国际版 `qwenwork://`）。 */
+  deviceRedirect?: string
+  /** 是否为 QwenWork 站点（使用 `qwenworkClientHeaders`、`account-context`+`wallets` 余额、无签到）。 */
+  isQwenWork?: boolean
 }
 
 /**
- * 构造一份产品配置。
- *
- * 参数化的**唯一**目的就是让 `qodercn` 可被平凡构造出来（差异全是字段值，
- * 见 `src/qoder-product.ts:584-631` 的 `QODER_CN`）。
+ * 构造一份产品配置（支持 `qoder` / `qodercn` / `qwenwork` / `qwenwork-intl`）。
  */
-export function buildQoderProduct(variant: 'qoder' | 'qodercn'): QoderProduct {
+export function buildQoderProduct(variant: QoderVariant): QoderProduct {
+  if (variant === 'qwenwork') {
+    return {
+      id: 'qwenwork',
+      displayName: 'QwenWork (千问办公)',
+      authBase: 'https://gateway.qwenwork.cn',
+      openApiBase: 'https://gateway.qwenwork.cn',
+      encryptedInferBase: 'https://gateway.qwenwork.cn',
+      clientId: 'e883ade2-e6e3-4d6d-adf7-f92ceff5fdcb',
+      clientMetadata: {
+        client_type: '6',
+        business_product: 'qoder_work',
+        business_type: 'agent',
+        scene: 'qwork',
+      },
+      sashClientType: '6',
+      checkinRequiresMachine: false,
+      userAgentPrefix: 'qoderwork',
+      fallbackModels: QWENWORK_FALLBACK_MODELS,
+      cosyVersion: QWENWORK_COSY_VERSION,
+      sessionType: 'qoder_work',
+      businessProduct: 'qoder_work',
+      systemPrompt: QWENWORK_SYSTEM_PROMPT,
+      modelScene: 'qwork',
+      deviceRedirect: 'qwenwork-cn://',
+      isQwenWork: true,
+    }
+  }
+  if (variant === 'qwenwork-intl') {
+    return {
+      id: 'qwenwork-intl',
+      displayName: 'QwenWork Intl (千问办公国际版)',
+      authBase: 'https://gateway.qwenwork.ai',
+      openApiBase: 'https://gateway.qwenwork.ai',
+      encryptedInferBase: 'https://gateway.qwenwork.ai',
+      // 国际版设备码 wrapper 唯一接受的品牌 client_id 与裸 deeplink redirect_uri
+      clientId: 'cc65e5fc-05bd-4f5d-a4e8-0df19aa3d75a',
+      clientMetadata: {
+        client_type: '6',
+        business_product: 'qoder_work',
+        business_type: 'agent',
+        scene: 'qwork',
+      },
+      sashClientType: '6',
+      checkinRequiresMachine: false,
+      userAgentPrefix: 'qoderwork',
+      fallbackModels: QWENWORK_INTL_FALLBACK_MODELS,
+      cosyVersion: QWENWORK_COSY_VERSION,
+      sessionType: 'qoder_work',
+      businessProduct: 'qoder_work',
+      systemPrompt: QWENWORK_SYSTEM_PROMPT,
+      modelScene: 'qwork',
+      freePricing: false,
+      deviceRedirect: 'qwenwork://',
+      isQwenWork: true,
+    }
+  }
   if (variant === 'qodercn') {
     return {
       id: 'qodercn',
@@ -424,9 +528,9 @@ function readString(source: Record<string, unknown>, keys: readonly string[]): s
   return undefined
 }
 
-/** 解析绝对过期时刻（epoch ms）。兼容秒与毫秒 —— 缺省 0 表示未知。 */
+/** 解析绝对过期时刻（epoch ms）。兼容秒、毫秒、ISO 字符串与 `expires_in` 相对时长。 */
 function readExpiresAt(source: Record<string, unknown>): number {
-  for (const key of ['expire_time', 'expireTime', 'expiresAt', 'expires_at']) {
+  for (const key of ['expire_time', 'expireTime', 'expiresAt', 'expires_at', 'expires']) {
     const value = source[key]
     if (typeof value === 'number' && Number.isFinite(value) && value > 0) {
       // ⚠️ 10 位视为**秒**、13 位视为**毫秒**。Go 侧与本项目都踩过这个坑
@@ -437,6 +541,10 @@ function readExpiresAt(source: Record<string, unknown>): number {
       const parsed = Date.parse(value)
       if (Number.isFinite(parsed)) return parsed
     }
+  }
+  const expiresIn = source['expires_in'] ?? source['expiresIn']
+  if (typeof expiresIn === 'number' && Number.isFinite(expiresIn) && expiresIn > 0) {
+    return Date.now() + (expiresIn < 1e7 ? Math.round(expiresIn * 1000) : Math.round(expiresIn))
   }
   return 0
 }
@@ -477,21 +585,24 @@ export function decodeJwtPayload(token: string): Record<string, unknown> | undef
  *
  * ⚠️ **绝不用空串兜底 access token**（`types.ts` 的硬要求）。
  */
-export function parseCredential(input: unknown): ProviderCredential {
+export function parseCredential(input: unknown, providerId: QoderVariant = 'qoder'): ProviderCredential {
   const source = unwrapCredential(input)
 
   const accessToken = readString(source, [
     'security_oauth_token',
     'securityOauthToken',
+    'deviceToken',
+    'device_token',
     'access_token',
     'accessToken',
     'token',
+    'access',
   ])
   if (accessToken === undefined) {
     throw new ProviderError({
-      provider: 'qoder',
-      message: 'Qoder 凭据缺少访问令牌（需要 `access_token` 或 `security_oauth_token`）；'
-        + '请用面板的设备码登录，或从 Qoder 客户端导出后粘贴完整 JSON',
+      provider: providerId,
+      message: `${providerId} 凭据缺少访问令牌（需要 \`access_token\` / \`security_oauth_token\` / \`deviceToken\`）；`
+        + '请用面板的设备码登录，或从客户端导出后粘贴完整 JSON',
     })
   }
 
@@ -506,13 +617,13 @@ export function parseCredential(input: unknown): ProviderCredential {
     ?? (jwt === undefined ? undefined : readString(jwt, ['sub', 'user_id', 'userId', 'uid']))
   if (uid === undefined) {
     throw new ProviderError({
-      provider: 'qoder',
-      message: 'Qoder 凭据缺少账号 id（`uid` / `user_id`），且访问令牌里也解不出 `sub`。'
+      provider: providerId,
+      message: `${providerId} 凭据缺少账号 id（\`uid\` / \`user_id\`），且访问令牌里也解不出 \`sub\`。`
         + '加密推理必须知道 uid，请重新走一次设备码登录',
     })
   }
 
-  const nickname = readString(source, ['nickname', 'user_name', 'userName', 'name'])
+  const nickname = readString(source, ['nickname', 'user_name', 'userName', 'name', 'email'])
     ?? (jwt === undefined ? undefined : readString(jwt, ['name', 'nickname']))
 
   /**
@@ -539,12 +650,17 @@ export function parseCredential(input: unknown): ProviderCredential {
   if (machineOs !== undefined) extras[EXTRA_MACHINE_OS] = machineOs
   const identitySource = readString(source, ['machineIdentitySource', 'identity_source', 'identitySource'])
   if (identitySource !== undefined) extras[EXTRA_MACHINE_IDENTITY_SOURCE] = identitySource
+  // QwenWork 企业/团队账号刷新需要保留 identity=biz 与 teamId
+  const identity = readString(source, ['identity'])
+  const teamId = readString(source, ['teamId', 'team_id'])
+  if (identity !== undefined) extras['identity'] = identity
+  if (teamId !== undefined) extras['teamId'] = teamId
 
   return {
-    provider: 'qoder',
+    provider: providerId,
     uid,
     accessToken,
-    refreshToken: readString(source, ['refresh_token', 'refreshToken']) ?? '',
+    refreshToken: readString(source, ['deviceRefresh', 'device_refresh', 'refresh_token', 'refreshToken', 'refresh']) ?? '',
     expiresAt: readExpiresAt(source),
     nickname: nickname ?? uid,
     extras,
@@ -564,7 +680,11 @@ export function parseCredential(input: unknown): ProviderCredential {
  * Qwen3.8-Max 不花钱。故：有倍率时**以倍率为准**（0 才是免费），
  * 只有缺倍率时才退回 `is_free`。
  */
-export function toProviderModels(models: readonly QoderFallbackModel[]): ProviderModel[] {
+export function toProviderModels(
+  models: readonly QoderFallbackModel[],
+  options: { freePricing?: boolean } = {},
+): ProviderModel[] {
+  const byPrice = options.freePricing !== false
   return models.map((m) => ({
     id: m.id,
     name: m.name,
@@ -574,7 +694,7 @@ export function toProviderModels(models: readonly QoderFallbackModel[]): Provide
     // 错误的输出预算（与 `workbuddy.ts:97-99` 同款纪律）。
     maxOutput: 0,
     supportsImage: m.supportsImage === true,
-    isFree: m.priceFactor === undefined ? m.isFree === true : m.priceFactor === 0,
+    isFree: byPrice && m.priceFactor !== undefined ? m.priceFactor === 0 : m.isFree === true,
     // ⚠️ **必须透传倍率**：面板「资费」列与 `/v1/models` 的名称都靠它显示
     //（早先漏传，面板里 Qoder 一律显示「—」、客户端看不到倍率）。
     ...(m.priceFactor === undefined ? {} : { priceFactor: m.priceFactor }),
@@ -677,12 +797,14 @@ export function isNonChatQoderModel(key: string): boolean {
  * 合并 `chat` + `app` 两个场景的条目并按 `key` 去重（`chat` 优先、`app` 补充，
  * 解锁 `QoDuck` / `HungerG` 等桌面端模型），同时记录来源 `scene` 供推理出站隔离。
  */
-export function parseQoderModelCatalog(raw: unknown): QoderFallbackModel[] {
+export function parseQoderModelCatalog(raw: unknown, sceneKey?: string): QoderFallbackModel[] {
   const root = typeof raw === 'object' && raw !== null ? raw as Record<string, unknown> : {}
-  const sources: Array<{ scene: 'chat' | 'app'; items: unknown[] }> = [
-    { scene: 'chat', items: Array.isArray(root.chat) ? root.chat : [] },
-    { scene: 'app', items: Array.isArray(root.app) ? root.app : [] },
-  ]
+  const sources: Array<{ scene: 'chat' | 'app'; items: unknown[] }> = sceneKey !== undefined
+    ? [{ scene: 'chat', items: Array.isArray(root[sceneKey]) ? (root[sceneKey] as unknown[]) : [] }]
+    : [
+        { scene: 'chat', items: Array.isArray(root.chat) ? root.chat : [] },
+        { scene: 'app', items: Array.isArray(root.app) ? root.app : [] },
+      ]
   const enabled: QoderFallbackModel[] = []
   const all: QoderFallbackModel[] = []
   const seen = new Set<string>()
@@ -824,7 +946,7 @@ export async function fetchQoderModelCatalog(
     machineId: credential.extras[EXTRA_MACHINE_ID] ?? credential.uid,
     metadata: { ...product.clientMetadata },
     host: product.encryptedInferBase,
-    clientVersion: DEFAULT_COSY_VERSION,
+    clientVersion: product.cosyVersion ?? DEFAULT_COSY_VERSION,
     ask: { modelKey: 'auto', userText: '', history: [], tools: [] },
   })
   const headers = withCosyMachineOsHeader(
@@ -848,16 +970,16 @@ export async function fetchQoderModelCatalog(
     throw new ProviderError({
       provider: product.id,
       httpStatus: response.status,
-      message: `Qoder 模型目录拉取失败：http=${response.status} ${text.slice(0, 200)}`,
+      message: `${product.displayName} 模型目录拉取失败：http=${response.status} ${text.slice(0, 200)}`,
     })
   }
   let parsed: unknown
   try {
     parsed = JSON.parse(text)
   } catch {
-    throw new ProviderError({ provider: product.id, message: `Qoder 模型目录不是 JSON：${text.slice(0, 200)}` })
+    throw new ProviderError({ provider: product.id, message: `${product.displayName} 模型目录不是 JSON：${text.slice(0, 200)}` })
   }
-  const models = parseQoderModelCatalog(parsed)
+  const models = parseQoderModelCatalog(parsed, product.modelScene)
   if (models.length === 0) {
     throw new ProviderError({ provider: product.id, message: 'Qoder 模型目录为空' })
   }
@@ -919,8 +1041,8 @@ export function sanitizeQoderSystemPrompt(text: string): string {
   const lines = text.split('\n')
   const keptLines: string[] = []
   for (const line of lines) {
-    // 豁免含 Qoder 自身品牌的行，保护官方缓存前缀
-    if (/\bqoder\b/i.test(line)) {
+    // 豁免含 Qoder / QwenWork 自身品牌的行，保护官方缓存前缀
+    if (/\b(?:qoder|qwenwork)\b/i.test(line)) {
       keptLines.push(line)
       continue
     }
@@ -931,7 +1053,7 @@ export function sanitizeQoderSystemPrompt(text: string): string {
     // 尝试按句切分，仅剔除命中的身份特征句，保留同行其余有效指令
     const sentences = line.split(/(?<=[.!?。！？])\s+/)
     const keptSentences = sentences.filter((sentence) => {
-      if (/\bqoder\b/i.test(sentence)) return true
+      if (/\b(?:qoder|qwenwork)\b/i.test(sentence)) return true
       return !THIRD_PARTY_HARNESS_IDENTITY_PATTERNS.some((re) => re.test(sentence))
     })
     const joined = keptSentences.join(' ').trim()
@@ -1389,43 +1511,28 @@ async function postQoderInfer(
   const lastUser = [...messages].reverse().find((m) => m.role === 'user')
   const userText = qoderContentText(lastUser?.content)
   const rawSystemText = qoderContentText(lastUser === undefined ? '' : body.system ?? body.system_prompt)
-  const systemText = sanitizeQoderSystemPrompt(rawSystemText)
+  const sanitizedSystem = sanitizeQoderSystemPrompt(rawSystemText)
+  const systemText = product.systemPrompt !== undefined
+    ? (sanitizedSystem.length > 0 ? `${product.systemPrompt}\n\n${sanitizedSystem}` : product.systemPrompt)
+    : sanitizedSystem
 
   const model = findQoderModel(product, request.model)
   const maxTokens = typeof body.max_tokens === 'number' && Number.isSafeInteger(body.max_tokens) && body.max_tokens > 0
     ? body.max_tokens
     : undefined
-  // ⚠️ **客户端没给档位时，用目录里的默认档位补上**（`defaultEffort`）。
-  //
-  // ## 为什么必须补
-  //
-  // 不传 `reasoning_effort` 并不等于「上游用中性默认值」—— 实测同一个问题
-  //（`qodercn/dfmodel`，"解释递归"）的 reasoning_tokens：
-  //
-  // | 请求 | reasoning_tokens |
-  // |---|---|
-  // | 不传档位 | **1417** |
-  // | `low`    | 247 |
-  // | `max`    | 728 |
-  //
-  // 不传时的思考量**比显式 `max` 还多 2 倍**，即上游默认走的是「最重思考」。
-  // 客户端（如 DSH）只在用户**主动选**档位时才带该字段，于是「没选」= 被动
-  // 接受最贵的档位，既慢又费积分。
-  //
-  // 口径：目录给了 `defaultEffort` 就用它（那是上游自己声明的默认档）；
-  // 目录没给则保持 `undefined`（= 不干预，与改动前一致）。
   const clientEffort = typeof body.reasoning_effort === 'string' && body.reasoning_effort.length > 0
     ? body.reasoning_effort
     : undefined
   const catalogDefaultEffort = findQoderModel(product, request.model)?.defaultEffort
   const reasoningEffort = clientEffort ?? catalogDefaultEffort
 
+  const inferVersion = product.cosyVersion ?? DEFAULT_COSY_VERSION
   const prepared = await prepareQoderInfer({
     user: { uid: credential.uid, securityOauthToken: credential.accessToken },
     machineId: credential.extras[EXTRA_MACHINE_ID] ?? credential.uid,
-    metadata: resolveQoderInferMetadata(product, request.model, model),
+    metadata: product.isQwenWork ? { ...product.clientMetadata } : resolveQoderInferMetadata(product, request.model, model),
     host: product.encryptedInferBase,
-    clientVersion: DEFAULT_COSY_VERSION,
+    clientVersion: inferVersion,
     ask: {
       modelKey: request.model,
       userText,
@@ -1433,6 +1540,7 @@ async function postQoderInfer(
       // ⚠️ 工具定义必须真的下发：模型**唯一**能学到函数 schema 的通道。
       tools,
       ...(systemText.length > 0 ? { systemText } : {}),
+      ...(product.sessionType !== undefined ? { sessionType: product.sessionType } : {}),
       ...(model?.supportsThinking !== undefined ? { isReasoning: model.supportsThinking } : {}),
       ...(maxTokens !== undefined ? { maxTokens } : {}),
       ...(reasoningEffort !== undefined ? { reasoningEffort } : {}),
@@ -1441,12 +1549,10 @@ async function postQoderInfer(
       ...(model?.contextWindow !== undefined
         ? { contextWindow: model.contextWindow, maxInputTokens: model.contextWindow }
         : {}),
-      // ⚠️ **`business` 必填**，否则服务端把请求路由到故障节点
-      // `oa_qwen-plus-2025-04-28` 并返回 `[FAIL]node:... msg:Execution failed`。
-      // 实测：不带 `business` 时 `qfmodel` 恒失败，其余模型恰好不受影响 ——
-      // 极易误判为「该模型服务端故障」（而 IDE 里同一模型完全正常）。
-      // 源码依据：`MPi(A){ return A === 'sec_scan' ? 'security' : 'default' }`。
-      business: { type: 'agent' },
+      // ⚠️ **`business` 必填**，QwenWork 站点另带 `product: 'qoder_work'` 与 `version`。
+      business: product.businessProduct !== undefined
+        ? { type: 'agent', product: product.businessProduct, version: inferVersion }
+        : { type: 'agent' },
     },
   })
 
@@ -1916,11 +2022,120 @@ function toPackage(name: string, quota: unknown): { name: string; amount: number
  * ⚠️ 企业版（`displayMode: "enterprise"`）不下发额度数字、只给外部链接 →
  * **抛错说明**，而不是返回 0（0 是「已用光」的语义，会误导用户）。
  */
+/** QwenWork 余额查询：读 `account-context` 与个人账号的 `wallets`（含最早到期批次）。 */
+async function qwenworkBalance(
+  product: QoderProduct,
+  credential: ProviderCredential,
+  signal: AbortSignal,
+): Promise<ProviderBalance> {
+  const timeout = AbortSignal.any([signal, AbortSignal.timeout(20_000)])
+  const authHeaders = () => sanitizeQoderHeaders({
+    Accept: 'application/json',
+    Authorization: `Bearer ${credential.accessToken}`,
+    ...qwenworkClientHeaders(),
+  })
+  const ctxRes = await fetch(
+    `${product.openApiBase}/api/v1/adapter/user/account-context?include=user,plan,quota`,
+    { method: 'GET', headers: authHeaders(), signal: timeout },
+  )
+  if (!ctxRes.ok) {
+    throw new ProviderError({
+      provider: product.id,
+      httpStatus: ctxRes.status,
+      retryable: ctxRes.status === 429 || ctxRes.status === 401 || ctxRes.status >= 500,
+      message: `${product.displayName} 余额查询失败：http=${ctxRes.status}`,
+    })
+  }
+  const rawCtx = (await ctxRes.json()) as Record<string, unknown>
+  const ctxData =
+    rawCtx['data'] !== null && typeof rawCtx['data'] === 'object' && !Array.isArray(rawCtx['data'])
+      ? (rawCtx['data'] as Record<string, unknown>)
+      : rawCtx
+  const userObj = (ctxData['user'] !== null && typeof ctxData['user'] === 'object' ? ctxData['user'] : {}) as Record<string, unknown>
+  const isBiz = userObj['is_biz'] === true || userObj['isBiz'] === true
+  const quota = (ctxData['quota'] !== null && typeof ctxData['quota'] === 'object' ? ctxData['quota'] : undefined) as Record<string, unknown> | undefined
+  if (quota === undefined) {
+    throw new ProviderError({ provider: product.id, message: `${product.displayName} 账号未返回额度信息（quota）` })
+  }
+  const finite = (v: unknown): number | undefined => (typeof v === 'number' && Number.isFinite(v) ? v : undefined)
+  const remaining = finite(quota['remaining'])
+  const totalQuota = finite(quota['total'])
+  const used = finite(quota['used'])
+  const balanceVal = remaining ?? (totalQuota !== undefined && used !== undefined ? Math.max(0, totalQuota - used) : undefined)
+  if (balanceVal === undefined) {
+    throw new ProviderError({ provider: product.id, message: `${product.displayName} 额度响应缺少 remaining 字段` })
+  }
+
+  const packages: Array<{ name: string; amount: number; expiry: number }> = []
+  let earliestExpiry = 0
+  let expiring = 0
+
+  if (!isBiz) {
+    try {
+      const wRes = await fetch(`${product.openApiBase}/api/v1/adapter/user/wallets`, {
+        method: 'GET',
+        headers: authHeaders(),
+        signal: timeout,
+      })
+      if (wRes.ok) {
+        const rawW = (await wRes.json()) as Record<string, unknown>
+        const wData =
+          rawW['data'] !== null && typeof rawW['data'] === 'object' && !Array.isArray(rawW['data'])
+            ? (rawW['data'] as Record<string, unknown>)
+            : rawW
+        for (const [key, label] of [
+          ['daily_credits', '每日积分'],
+          ['monthly_credits', '月度积分'],
+          ['longterm_credits', '长期积分'],
+        ] as const) {
+          const p = wData[key] as Record<string, unknown> | undefined
+          const b = p !== undefined && p !== null ? finite(p['total_balance'] ?? p['totalBalance']) : undefined
+          if (b !== undefined && b > 0) packages.push({ name: label, amount: Math.round(b * 100) / 100, expiry: 0 })
+        }
+        const active = (wData['active_wallets'] ?? wData['activeWallets']) as { wallets?: unknown } | undefined
+        if (Array.isArray(active?.wallets)) {
+          const now = Date.now()
+          let unknownDate = false
+          for (const item of active!.wallets as Array<Record<string, unknown>>) {
+            const b = finite(item?.['balance'])
+            if (b === undefined || b <= 0) continue
+            const to = item['valid_to'] ?? item['validTo']
+            const t = typeof to === 'string' && to.trim() !== '' ? Date.parse(to) : NaN
+            if (!Number.isFinite(t)) { unknownDate = true; break }
+            if (t <= now) continue
+            if (earliestExpiry === 0 || t < earliestExpiry) { earliestExpiry = t; expiring = b }
+            else if (t === earliestExpiry) expiring += b
+          }
+          if (unknownDate) { earliestExpiry = 0; expiring = 0 }
+          else if (expiring > balanceVal) expiring = balanceVal
+        }
+      }
+    } catch {
+      // wallets 读取失败时仍返回总余额
+    }
+  }
+
+  if (packages.length === 0) {
+    const planName =
+      ctxData['plan'] !== null && typeof ctxData['plan'] === 'object' && typeof (ctxData['plan'] as { name?: unknown }).name === 'string'
+        ? (ctxData['plan'] as { name: string }).name
+        : 'Credits'
+    packages.push({ name: planName, amount: Math.round(balanceVal * 100) / 100, expiry: earliestExpiry })
+  }
+  return {
+    total: Math.round(balanceVal * 100) / 100,
+    expiring: Math.round(expiring * 100) / 100,
+    earliestExpiry,
+    packages,
+  }
+}
+
 async function balance(
   product: QoderProduct,
   credential: ProviderCredential,
   signal: AbortSignal,
 ): Promise<ProviderBalance> {
+  if (product.isQwenWork) return await qwenworkBalance(product, credential, signal)
   const res = await fetch(`${product.openApiBase}/sash/api/v2/me/usage`, {
     method: 'GET',
     headers: sashHeaders(product, credential),
@@ -2523,16 +2738,25 @@ async function refresh(
 
   let res: Response
   try {
+    const refreshHeaders: Record<string, string> = product.isQwenWork
+      ? { 'Content-Type': 'application/json', Accept: 'application/json', ...qwenworkClientHeaders() }
+      : { 'Content-Type': 'application/json', Accept: 'application/json', 'User-Agent': `${product.userAgentPrefix}/1.0.0` }
+    const refreshBody: Record<string, unknown> = product.isQwenWork
+      ? {
+          refresh_token: refreshToken,
+          ...(credential.extras['identity'] === 'biz' && credential.extras['teamId']
+            ? { target: 'biz', team_id: credential.extras['teamId'] }
+            : { target: 'c' }),
+          ...(product.clientId !== '' && product.deviceRedirect
+            ? { client_id: product.clientId, redirect_uri: product.deviceRedirect }
+            : {}),
+        }
+      : { refresh_token: refreshToken, machine_id: machineId }
     res = await fetch(`${product.openApiBase}${REFRESH_PATH}`, {
       method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Accept: 'application/json',
-        // 与参考一致：`{userAgentPrefix}/1.0.0`（`src/qoder-auth.ts:400`）。
-        'User-Agent': `${product.userAgentPrefix}/1.0.0`,
-      },
-      // ⚠️ **蛇形**字段名（`refresh_token` / `machine_id`），不是驼峰。
-      body: JSON.stringify({ refresh_token: refreshToken, machine_id: machineId }),
+      headers: sanitizeQoderHeaders(refreshHeaders),
+      // ⚠️ **蛇形**字段名（`refresh_token` / `machine_id`），QwenWork 另带 `target`/`client_id`/`redirect_uri`。
+      body: JSON.stringify(refreshBody),
       signal: AbortSignal.any([signal, AbortSignal.timeout(REFRESH_TIMEOUT_MS)]),
     })
   } catch (error) {
@@ -2622,68 +2846,40 @@ export function buildQoderProvider(product: QoderProduct): Provider {
     id: product.id,
     name: product.displayName,
     capabilities: {
-      /**
-       * ✅ **可在 Workers 完成**：Qoder 用的是 PKCE 设备码**轮询**
-       * （`redirect_uri` 是自定义协议 `qoder-app://`，不起本地监听端口）。
-       * 依据：`deepseek-harness-codearts/src/qoder-oauth.ts:5-10` 与
-       * `AGENTS.md §2.5` 第 2 条（本项目能成立的前提之一）。
-       *
-       * ⚠️ **需要网关层接线**：本文件导出了 {@link startQoderLogin} /
-       * {@link pollQoderLogin}，但 `src/index.ts` 的 `/admin/login/*` 目前只
-       * 分派 workbuddy。接上之前，面板的「登录」按钮走的仍是 workbuddy 流程。
-       */
       login: true,
       listModels: true,
       chat: true,
       balance: true,
-      /**
-       * ✅ **可自动签到**：中国版直接可用；国际版**依赖用户提供两个 device 头**
-       * （见 {@link checkin} 的说明与 `capabilities` 的诚实纪律：
-       * 没有可领项时 `checkin()` 抛错而不是谎报已领）。
-       */
-      checkin: true,
+      checkin: !product.isQwenWork,
+      ...(product.isQwenWork
+        ? { checkinBlockedReason: `${product.displayName}上游未提供每日签到活动接口，个人账号每日/月度积分由系统自动发放。` }
+        : {}),
     },
-    /**
-     * 对象判别式：Qoder 凭据的**独有**字段。
-     *
-     * ⚠️ 不认 `access_token` / `uid` 这些通用字段 ——
-     * 它们和 buddy 等家重叠，拿来判别会让 Qoder 凭据被 buddy 兜底抢走
-     * （实测：本地 QODER 凭据被判成 buddy）。
-     * Qoder 独有：`security_oauth_token` / `machine_id`（成对出现）。
-     */
-    /**
-     * 对象判别式：Qoder 凭据的**独有**字段。
-     *
-     * ⚠️ 不认 `access_token` / `uid` 这些通用字段 ——
-     * 它们和 buddy 等家重叠，拿来判别会让 Qoder 凭据被 buddy 兜底抢走
-     * （实测：本地 QODER 凭据被判成 buddy）。
-     * Qoder 独有：`security_oauth_token` / `machine_id`（成对出现）。
-     *
-     * ## ⚠️⚠️ 中国版与国际版**凭据形态完全相同**，必须靠旁证区分
-     *
-     * 两个变体的凭据字段一模一样（都只有 `security_oauth_token` + `machine_id`），
-     * 而它们是**两个独立的账号体系**（不同 clientId、不同 openApi host）。
-     * 若判别式不做区分，自动识别会**恒定选中数组里排在前面的那个**
-     * ⇒ 中国版账号被挂到国际版名下，发推理时打到错误的 host。
-     *
-     * ⇒ 沿用本项目 `buddy` / `workbuddy` 的**同一套纪律**
-     *（`src/providers/buddy.ts:431-457`）：
-     *   - **默认变体（国际版 `qoder`）不声明额外判据** —— 它是兜底；
-     *   - **非默认变体（中国版）**声明旁证：域名 / 显式 variant 标记。
-     *
-     * 认的旁证（任一成立即判为中国版）：
-     *   - 任意字符串字段（含嵌套 `auth`）里出现 `qoder.cn` 或 `qoder.com.cn`
-     *   - 显式 `variant` / `region` / `realm` 为 `cn` / `china` / `qodercn`
-     */
     matchesShape(input) {
-      // ⚠️ 字段可能在**顶层**，也可能被包在 auth 里（两种导入形态都实测存在，
-      // 与 buddy 的 domain 读取同款处理）。只读顶层会漏认嵌套形态。
       const auth = input['auth'] as Record<string, unknown> | undefined
       const pick = (key: string): unknown => input[key] ?? auth?.[key]
+      const providerTag = typeof pick('provider') === 'string' ? (pick('provider') as string).trim().toLowerCase() : ''
+      const flat = JSON.stringify(input).toLowerCase()
 
+      const hasTokenFields =
+        typeof pick('security_oauth_token') === 'string' ||
+        typeof pick('deviceToken') === 'string' ||
+        typeof pick('device_token') === 'string' ||
+        (providerTag === product.id && (typeof pick('accessToken') === 'string' || typeof pick('access_token') === 'string' || typeof pick('token') === 'string'))
+
+      const isQwenWorkIntl =
+        providerTag === 'qwenwork-intl' || flat.includes('qwenwork.ai') || flat.includes('qwenwork-intl')
+      const isQwenWorkCn =
+        !isQwenWorkIntl &&
+        (providerTag === 'qwenwork' || flat.includes('qwenwork.cn') || flat.includes('qoder_work') || flat.includes('qwenwork'))
+
+      if (product.id === 'qwenwork-intl') return hasTokenFields && isQwenWorkIntl
+      if (product.id === 'qwenwork') return hasTokenFields && isQwenWorkCn
+
+      // Qoder / QoderCN 排除所有 QwenWork 凭据，防止串号
+      if (isQwenWorkIntl || isQwenWorkCn) return false
       const hasQoderFields = typeof pick('security_oauth_token') === 'string'
 
-      // ── 先算「中国版旁证」，两个变体都要用 ──
       let cnEvidence = false
       for (const key of ['variant', 'region', 'realm']) {
         const raw = pick(key)
@@ -2691,56 +2887,25 @@ export function buildQoderProvider(product: QoderProduct): Provider {
         const v = raw.toLowerCase()
         if (v === 'cn' || v === 'china' || v === 'qodercn') { cnEvidence = true; break }
       }
-      if (!cnEvidence) {
-        // CN 的 host 可能出现在任意嵌套字段（domain / openApi / auth.*），
-        // 故用序列化快扫 —— 比逐个字段名穷举更不容易漏。
-        const flat = JSON.stringify(input)
-        if (flat.includes('qoder.com.cn') || flat.includes('qoder.cn')) cnEvidence = true
+      if (!cnEvidence && (flat.includes('qoder.com.cn') || flat.includes('qoder.cn'))) {
+        cnEvidence = true
       }
 
-      if (product.id !== 'qodercn') {
-        // ⚠️⚠️ **国际版必须排除带 CN 旁证的凭据**（2026-10-19 蓝队实测发现）。
-        //
-        // 根因：parseCredentialAnywhere 按 **PROVIDERS 数组顺序**逐个问
-        // matchesShape，而 qoder 排在 qodercn 之前。若国际版对**任何**
-        // Qoder 形状都返回 true，中国版**永远轮不到** ——
-        // 导出中国版凭据会被**静默归到国际版名下**，推理时打到错误 host。
-        //
-        // 这与 buddy/workbuddy 的处境完全相同，那边的解法是「默认变体
-        // **不声明** matchesShape」（buddy.ts:182）。Qoder 两侧都声明了，
-        // 故这里用「国际版显式排除 CN 旁证」达成同样效果。
-        //
-        // ⚠️ 若改成「让 qodercn 排到 qoder 前面」，也能修好 —— 但那是
-        // **依赖数组顺序**的隐式约束，加一个新变体就会复发。显式排除更稳。
-        return hasQoderFields && !cnEvidence
-      }
-
-      // ── 中国版：形状像 Qoder **且**另有 CN 旁证 ──
+      if (product.id !== 'qodercn') return hasQoderFields && !cnEvidence
       return hasQoderFields && cnEvidence
     },
-    parseCredential,
+    parseCredential: (input) => parseCredential(input, product.id),
     async listModels(credential, signal) {
-      // ✅ **优先拉远端目录**（含实时倍率与促销价、账号可用性），失败回退静态表。
-      //
-      // ⚠️ 早先「恒用静态表」的理由是远端目录需要 WASM 签名 —— 现已确认可以把
-      // WASM 为推理生成的签名**改签**到目录路径（见 {@link resignQoderHeaders}），
-      // 不需要额外的密码学实现；而静态表的倍率会过期（用户实测面板价格不对）。
       try {
-        return toProviderModels(await fetchQoderModelCatalog(product, credential, signal))
+        return toProviderModels(await fetchQoderModelCatalog(product, credential, signal), {
+          freePricing: product.freePricing,
+        })
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error)
         console.warn(`[qoder] ${product.id} 远端模型目录不可用，回退静态表：${message.slice(0, 200)}`)
-        return toProviderModels(product.fallbackModels)
+        return toProviderModels(product.fallbackModels, { freePricing: product.freePricing })
       }
     },
-    /**
-     * ✅ **可静默续期**：`POST {openApiBase}/api/v1/deviceToken/refresh`
-     * （蛇形 body + 必填 `machine_id`，完整说明见 {@link refresh}）。
-     *
-     * ⚠️ 它**只挂 `openApiBase`**（国际版 `openapi.qoder.sh` / 中国版
-     * `openapi.qoder.com.cn`）—— 续期与推理不是一个 host，别混用。
-     * 本方法是产品参数化的，故 `qoder` 与 `qodercn` 两个变体自动都有一份。
-     */
     async refresh(credential, signal) {
       return await refresh(product, credential, signal)
     },
@@ -2750,13 +2915,14 @@ export function buildQoderProvider(product: QoderProduct): Provider {
     async balance(credential, signal) {
       return await balance(product, credential, signal)
     },
-    async checkin(credential, signal) {
-      return await checkin(product, credential, signal)
-    },
+    ...(!product.isQwenWork
+      ? {
+          async checkin(credential: ProviderCredential, signal: AbortSignal) {
+            return await checkin(product, credential, signal)
+          },
+        }
+      : {}),
     shouldRotate(status, bodyText) {
-      // ⚠️ 额度用尽（110）**不该换号**：它按自然日结算，换号确实可能换成另一个
-      // 还有额度的账号 —— 故这里**返回 true**，与「不重试同一账号」并不矛盾
-      // （换号由账号池负责标记，见 `AGENTS.md` 第 9 条的用户要求）。
       if (looksLikeQoderBillingError(bodyText)) return true
       return status === 429 || status === 402
     },
@@ -2766,14 +2932,14 @@ export function buildQoderProvider(product: QoderProduct): Provider {
 /** 国际版 provider（注册表用的就是它）。 */
 export const qoderProvider: Provider = buildQoderProvider(buildQoderProduct('qoder'))
 
-/**
- * 中国版 provider —— **已可直接注册**（`buildQoderProduct('qodercn')` 只差配置）。
- *
- * 目前**不**放进 `src/providers/index.ts` 的 `PROVIDERS`（按任务要求只注册
- * `qoder`）；将来要加时，把它加进数组并给 `env` 无需改动 —— 没有任何
- * 实现文件需要复制。
- */
+/** 中国版 provider（与国际版共用同一套参数化实现）。 */
 export const qodercnProvider: Provider = buildQoderProvider(buildQoderProduct('qodercn'))
+
+/** QwenWork 千问办公国内版 provider。 */
+export const qwenworkProvider: Provider = buildQoderProvider(buildQoderProduct('qwenwork'))
+
+/** QwenWork Intl 千问办公国际版 provider。 */
+export const qwenworkIntlProvider: Provider = buildQoderProvider(buildQoderProduct('qwenwork-intl'))
 
 // ─────────────────────────── 设备码登录（PKCE 轮询） ───────────────────────────
 
@@ -2818,8 +2984,13 @@ async function createPkce(): Promise<{ verifier: string; challenge: string }> {
  * 会让服务端在**授权回调阶段**拒绝（页面报「参数无效」），且**入口 302
  * 检查发现不了** —— 对任一 client_id（含全零 UUID）它都回 302。
  */
+function parseQoderVariant(raw: string): QoderVariant {
+  if (raw === 'qodercn' || raw === 'qwenwork' || raw === 'qwenwork-intl') return raw
+  return 'qoder'
+}
+
 export async function startQoderLogin(
-  variant: 'qoder' | 'qodercn' = 'qoder',
+  variant: QoderVariant = 'qoder',
 ): Promise<QoderDeviceSession> {
   const product = buildQoderProduct(variant)
   const pkce = await createPkce()
@@ -2832,6 +3003,9 @@ export async function startQoderLogin(
     machine_id: machineId,
     client_id: product.clientId,
   })
+  if (product.deviceRedirect !== undefined && product.deviceRedirect !== '') {
+    query.set('redirect_uri', product.deviceRedirect)
+  }
   return {
     verifier: pkce.verifier,
     nonce,
@@ -2841,34 +3015,24 @@ export async function startQoderLogin(
   }
 }
 
-/**
- * 第二步：轮询一次取 token。
- *
- * ⚠️ **挂 `openApiBase`，不是 `authBase`**：实测 `qoder.com` 的该路径返回 401，
- * 而 `openapi.qoder.sh` 返回 **404**（= 无待授权会话，**应继续轮询**）。
- * 写错 host 会让登录永远失败（`src/qoder.ts:120-126`）。
- *
- * ⚠️ **HTTP 404 不是错误**，它表示「用户尚未完成授权」。实测依据：该端点返回
- * 404 而任意不存在的路径返回 401 —— 说明它被网关豁免认证、由业务层报
- * 「会话未就绪」（`src/qoder-oauth.ts:110-118`）。
- *
- * @returns `undefined` 表示「继续等」；否则是解析好的凭据。
- */
 export async function pollQoderLogin(
   session: QoderDeviceSession,
   signal: AbortSignal,
 ): Promise<ProviderCredential | undefined> {
-  const product = buildQoderProduct(session.productId === 'qodercn' ? 'qodercn' : 'qoder')
+  const product = buildQoderProduct(parseQoderVariant(session.productId))
   const query = new URLSearchParams({
     nonce: session.nonce,
     verifier: session.verifier,
     challenge_method: 'S256',
   })
+  const pollHeaders: Record<string, string> = product.isQwenWork
+    ? { Accept: 'application/json', ...qwenworkClientHeaders() }
+    : { Accept: 'application/json' }
   const res = await fetch(
     `${product.openApiBase}/api/v1/deviceToken/poll?${query.toString()}`,
     {
       method: 'GET',
-      headers: { Accept: 'application/json' },
+      headers: sanitizeQoderHeaders(pollHeaders),
       signal: signal.aborted ? signal : AbortSignal.any([signal, AbortSignal.timeout(20_000)]),
     },
   )
@@ -2879,7 +3043,7 @@ export async function pollQoderLogin(
       provider: product.id,
       httpStatus: res.status,
       retryable: res.status >= 500,
-      message: `Qoder 登录轮询失败：http=${res.status}`,
+      message: `${product.displayName} 登录轮询失败：http=${res.status}`,
     })
   }
   const payload = (await res.json()) as Record<string, unknown>
@@ -2895,7 +3059,7 @@ export async function pollQoderLogin(
   if (uid === undefined) {
     throw new ProviderError({
       provider: product.id,
-      message: 'Qoder 设备码响应缺少 user_id，且令牌里解不出 `sub` —— 无法构造加密推理所需的 uid',
+      message: `${product.displayName} 设备码响应缺少 user_id，且令牌里解不出 \`sub\` —— 无法构造加密推理所需的 uid`,
     })
   }
   return {
@@ -2904,34 +3068,50 @@ export async function pollQoderLogin(
     accessToken,
     refreshToken: readString(payload, ['refresh_token', 'refreshToken']) ?? '',
     expiresAt: readExpiresAt(payload),
-    // ⚠️ 设备码轮询响应里**没有用户名**，昵称只能后续补一次 `/api/v1/userinfo`
-    // （`src/qoder.ts:343-394` 记录了这次真实缺陷：4 个账号的 nickname 全缺失）。
-    // 故这里先回落到 uid，由调用方用 `fetchQoderUserNickname` 补齐。
     nickname: readString(payload, ['user_name', 'userName']) ?? uid,
     extras: { [EXTRA_MACHINE_ID]: session.machineId },
   }
 }
 
 /**
- * 补一次昵称（`GET /api/v1/userinfo` 的 `name`）。
- *
- * ⚠️ 失败时返回 `undefined` 而**不抛错**：昵称只是展示信息，拿不到不应让登录
- * 整体失败（`src/qoder.ts:360-367` 的同原则）。
+ * 补一次昵称（以及 QwenWork 的 biz 团队身份）。
+ * 失败时返回 `undefined` 而**不抛错**。
  */
 export async function fetchQoderUserNickname(
-  variant: 'qoder' | 'qodercn',
+  variant: QoderVariant,
   credential: ProviderCredential,
   signal: AbortSignal,
 ): Promise<string | undefined> {
   const product = buildQoderProduct(variant)
   try {
-    const res = await fetch(`${product.openApiBase}/api/v1/userinfo`, {
+    const path = product.isQwenWork
+      ? '/api/v1/adapter/user/account-context?include=user,plan,quota,page,data_sharing'
+      : '/api/v1/userinfo'
+    const headers: Record<string, string> = {
+      Accept: 'application/json',
+      Authorization: `Bearer ${credential.accessToken}`,
+      ...(product.isQwenWork ? qwenworkClientHeaders() : {}),
+    }
+    const res = await fetch(`${product.openApiBase}${path}`, {
       method: 'GET',
-      headers: sanitizeQoderHeaders({ Accept: 'application/json', Authorization: `Bearer ${credential.accessToken}` }),
+      headers: sanitizeQoderHeaders(headers),
       signal: signal.aborted ? signal : AbortSignal.any([signal, AbortSignal.timeout(15_000)]),
     })
     if (!res.ok) return undefined
     const body = (await res.json()) as Record<string, unknown>
+    if (product.isQwenWork) {
+      const data = (body['data'] !== null && typeof body['data'] === 'object' ? body['data'] : body) as Record<string, unknown>
+      const user = (data['user'] !== null && typeof data['user'] === 'object' ? { ...data, ...(data['user'] as Record<string, unknown>) } : data) as Record<string, unknown>
+      const org = (user['organization'] !== null && typeof user['organization'] === 'object' ? user['organization'] : undefined) as Record<string, unknown> | undefined
+      const isBiz = user['is_biz'] === true || user['isBiz'] === true
+      const orgId = readString(user, ['orgId', 'organization_id', 'organizationId']) ?? (org ? readString(org, ['org_id', 'orgId', 'id']) : undefined)
+      const teamId = readString(user, ['team_id', 'teamId']) ?? (org ? readString(org, ['team_id', 'teamId']) : undefined)
+      if (isBiz && orgId !== undefined && teamId !== undefined) {
+        credential.extras['identity'] = 'biz'
+        credential.extras['teamId'] = teamId
+      }
+      return readString(user, ['name', 'displayName', 'nickname', 'email'])
+    }
     return readString(body, ['name', 'displayName', 'nickname'])
   } catch {
     return undefined
