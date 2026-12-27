@@ -150,6 +150,15 @@ import {
   buildUnifiedModelEntries,
   isSubkeyModelAllowedWithUnified,
 } from './gateway/unified-models.js'
+import {
+  executeWindowWarmup,
+  hasWarmupTarget,
+  MAX_WARMUP_TIMEOUT_MS,
+  MIN_WARMUP_TIMEOUT_MS,
+  resolveWarmupProviderFilter,
+  sanitizeWindowWarmupConfig,
+  shouldRunScheduledWarmup,
+} from './gateway/window-warmup.js'
 import { resolveNextFallbackModel, splitModelPrefix } from './gateway/model-fallback.js'
 import { handleMcp } from './gateway/mcp.js'
 import { WEB_TOOL_MODELS } from './gateway/web-tools.js'
@@ -4593,6 +4602,116 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
     return json({ ok: true, config: saved })
   }
 
+  // ── 每日配额窗口预热配置与手动立即触发（严格默认关闭；配置与状态双分片同步） ──
+  if (path === '/admin/config/window-warmup' && request.method === 'GET') {
+    const cnPool = env.ACCOUNT_POOL.get(env.ACCOUNT_POOL.idFromName('cn'))
+    const [config, state] = await Promise.all([
+      cnPool.getWindowWarmupConfig(),
+      cnPool.getWindowWarmupState(),
+    ])
+    return json({ ok: true, config, state })
+  }
+  if (path === '/admin/config/window-warmup' && request.method === 'POST') {
+    let body: unknown
+    try {
+      body = await readJsonCapped(request, 16 * 1024)
+    } catch (error) {
+      if (error instanceof BodyTooLargeError) {
+        return jsonError(413, error.message, 'payload_too_large')
+      }
+      return jsonError(400, '请求体必须是合法 JSON', 'invalid_request_error')
+    }
+    if (body !== null && (typeof body !== 'object' || Array.isArray(body))) {
+      return jsonError(400, '窗口预热配置必须是 JSON 对象或 null', 'invalid_request_error')
+    }
+    const payload =
+      body !== null && (body as { reset?: unknown }).reset === true ? null : body
+    const cnPool = env.ACCOUNT_POOL.get(env.ACCOUNT_POOL.idFromName('cn'))
+    if (payload !== null) {
+      const current = await cnPool.getWindowWarmupConfig()
+      const candidate = sanitizeWindowWarmupConfig(payload, current)
+      if (candidate.enabled && !hasWarmupTarget(candidate)) {
+        return jsonError(
+          400,
+          '开启每日配额窗口预热前，请至少选择一个目标供应商，或填写带供应商前缀的模型（如 buddy/deepseek-v4.1-flash）',
+          'invalid_request_error',
+        )
+      }
+    }
+    const saved = await cnPool.setWindowWarmupConfig(payload)
+    const globalPool = env.ACCOUNT_POOL.get(env.ACCOUNT_POOL.idFromName('global'))
+    await globalPool.setWindowWarmupConfig(saved)
+    const state = await cnPool.getWindowWarmupState()
+    return json({ ok: true, config: saved, state })
+  }
+  if (path === '/admin/window-warmup/run' && request.method === 'POST') {
+    let rawBody: unknown = {}
+    if (request.headers.get('content-length') !== '0' && request.body !== null) {
+      try {
+        const parsed = await readJsonCapped(request, 16 * 1024)
+        if (parsed !== undefined) rawBody = parsed
+      } catch (error) {
+        if (error instanceof BodyTooLargeError) {
+          return jsonError(413, error.message, 'payload_too_large')
+        }
+        return jsonError(400, '请求体必须是合法 JSON 对象', 'invalid_request_error')
+      }
+    }
+    if (rawBody === null || typeof rawBody !== 'object' || Array.isArray(rawBody)) {
+      return jsonError(400, '请求体必须是合法 JSON 对象', 'invalid_request_error')
+    }
+    const body = rawBody as {
+      force?: unknown
+      providers?: unknown
+      model?: unknown
+      timeoutMs?: unknown
+    }
+    const cnPool = env.ACCOUNT_POOL.get(env.ACCOUNT_POOL.idFromName('cn'))
+    const [config, state] = await Promise.all([
+      cnPool.getWindowWarmupConfig(),
+      cnPool.getWindowWarmupState(),
+    ])
+    const overrideProviders = Array.isArray(body.providers)
+      ? body.providers.filter((x): x is string => typeof x === 'string')
+      : undefined
+    const overrideModel =
+      typeof body.model === 'string' && body.model.trim() !== '' ? body.model.trim() : undefined
+    const overrideTimeoutMs =
+      typeof body.timeoutMs === 'number' && Number.isFinite(body.timeoutMs) && body.timeoutMs > 0
+        ? Math.min(MAX_WARMUP_TIMEOUT_MS, Math.max(MIN_WARMUP_TIMEOUT_MS, Math.round(body.timeoutMs)))
+        : undefined
+
+    const effectiveTargets = resolveWarmupProviderFilter(
+      overrideProviders ?? config.providers,
+      overrideModel ?? config.model,
+    )
+    if (effectiveTargets.size === 0) {
+      return jsonError(
+        400,
+        '未配置预热目标：请先在面板选择目标供应商或填写带供应商前缀的模型（如 buddy/deepseek-v4.1-flash），或在请求体中显式传入 providers / model',
+        'invalid_request_error',
+      )
+    }
+
+    const ran = await executeWindowWarmup({
+      env,
+      config,
+      state,
+      now: Date.now(),
+      trigger: 'manual',
+      force: body.force !== false,
+      ...(overrideProviders !== undefined ? { overrideProviders } : {}),
+      ...(overrideModel !== undefined ? { overrideModel } : {}),
+      ...(overrideTimeoutMs !== undefined ? { timeoutMs: overrideTimeoutMs } : {}),
+      invokeChat: handleChatCompletions,
+      ...(ctx !== undefined ? { ctx } : {}),
+    })
+    const savedState = await cnPool.setWindowWarmupState(ran.state)
+    const globalPool = env.ACCOUNT_POOL.get(env.ACCOUNT_POOL.idFromName('global'))
+    await globalPool.setWindowWarmupState(savedState)
+    return json({ ok: true, summary: ran.summary, state: savedState })
+  }
+
   // ── 系统内置已知模型目录 ──
   if (path === '/admin/models/builtin' && request.method === 'GET') {
     const models = getBuiltinModels()
@@ -7772,6 +7891,44 @@ async function scheduled(event: ScheduledController, env: Env): Promise<void> {
     : cnDailyDue
       ? { plan: 'daily' }
       : undefined
+
+  // ── 每日配额窗口预热（严格默认关闭；须显式开启且配置目标，UTC+8 整点 + 自然日幂等去重） ──
+  // 放在续期/余额刷新之后、`plan === undefined` 返回之前：
+  // 1. 读到最新的 #7 退避/待重登/冷却状态并自动跳过不可用账号；
+  // 2. 08:00 等非签到整点也可准点预热，不受 autoTaskCron 影响；
+  // 3. 独立 try/catch 静默隔离异常，绝不阻断其他定时任务。
+  try {
+    const cnPool = env.ACCOUNT_POOL.get(env.ACCOUNT_POOL.idFromName('cn'))
+    const warmupCfg = await cnPool.getWindowWarmupConfig()
+    if (warmupCfg.enabled && hasWarmupTarget(warmupCfg)) {
+      const warmupState = await cnPool.getWindowWarmupState()
+      if (shouldRunScheduledWarmup(warmupCfg, warmupState, now)) {
+        const ran = await executeWindowWarmup({
+          env,
+          config: warmupCfg,
+          state: warmupState,
+          now,
+          trigger: 'cron',
+          force: false,
+          invokeChat: handleChatCompletions,
+        })
+        const savedState = await cnPool.setWindowWarmupState(ran.state)
+        await env.ACCOUNT_POOL.get(env.ACCOUNT_POOL.idFromName('global'))
+          .setWindowWarmupState(savedState)
+          .catch((syncErr) => {
+            console.warn(
+              '[cron:warmup] global 分片预热状态同步失败：',
+              syncErr instanceof Error ? syncErr.message : String(syncErr),
+            )
+          })
+        console.log(
+          `[cron:warmup] UTC+8 ${hour}:00 窗口预热完成：total=${ran.summary.total} ok=${ran.summary.succeeded} failed=${ran.summary.failed} skipped=${ran.summary.skipped}`,
+        )
+      }
+    }
+  } catch (error) {
+    console.error('[cron:warmup] 每日配额窗口预热失败（已隔离，不影响后续定时任务）：', error instanceof Error ? error.message : String(error))
+  }
 
   // 非任务时点：**续期已经做过了**，这里再返回。
   // ⚠️ 注意：续期在 return **之前** —— 这正是「非任务时点也保持登录态」的关键。

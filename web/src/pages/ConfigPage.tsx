@@ -28,6 +28,7 @@ import { toast } from 'sonner'
 import { PageHeader } from '@/components/layout/PageHeader'
 import { AggregateOrderCard } from '@/components/AggregateOrderCard'
 import { SystemUpdateCard } from '@/components/SystemUpdateCard'
+import { WindowWarmupCard } from '@/components/WindowWarmupCard'
 import { useHashParam } from '@/lib/router'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
@@ -145,6 +146,12 @@ export function ConfigPage() {
         group: 'automation',
         keywords: '定时自动化 自动签到 每日任务 autoTaskCron 国内福利随机错峰排程 错峰 窗口 cnTaskJitter 08:00 10:00 猫猫旅行 签到 自动续期登录凭据 autoRefreshCredential',
         render: () => <AutomationScheduleCard />,
+      },
+      {
+        id: 'window-warmup',
+        group: 'automation',
+        keywords: '每日配额窗口预热 window-warmup 5小时 滚动窗口 08:00 探针 立即预热 幂等去重 预热 耗额 风控',
+        render: () => <WindowWarmupCard />,
       },
       {
         id: 'safety-antiban',

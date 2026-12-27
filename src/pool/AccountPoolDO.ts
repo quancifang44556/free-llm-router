@@ -34,6 +34,14 @@ import {
   sanitizeUnifiedModelsConfig,
   type UnifiedModelsConfig,
 } from '../gateway/unified-models.js'
+import {
+  defaultWindowWarmupConfig,
+  defaultWindowWarmupState,
+  sanitizeWindowWarmupConfig,
+  sanitizeWindowWarmupState,
+  type WindowWarmupConfig,
+  type WindowWarmupState,
+} from '../gateway/window-warmup.js'
 import { sanitizeModelFallbackMap } from '../gateway/model-fallback.js'
 import {
   sanitizeAggregateCustomGroups,
@@ -1128,6 +1136,7 @@ export class AccountPoolDO extends DurableObject<Env> {
   private cachedExclusiveModels?: string[] | null
   private cachedCorsConfig?: PersistedCorsConfig | null
   private cachedUnifiedModelsConfig?: UnifiedModelsConfig
+  private cachedWindowWarmupConfig?: WindowWarmupConfig
 
   /** 读取当前分片已同步的动态 Pro 专属模型列表（未同步过返回 `undefined`，触发冷启动兜底表）。 */
   async getExclusiveModels(): Promise<string[] | undefined> {
@@ -1390,6 +1399,45 @@ export class AccountPoolDO extends DurableObject<Env> {
     const next = sanitizeUnifiedModelsConfig(mergedInput)
     await this.ctx.storage.put('systemUnifiedModels', next)
     this.cachedUnifiedModelsConfig = next
+    return next
+  }
+
+  /** 读取每日配额窗口预热配置（独立存储键 `systemWindowWarmup`，严格默认关闭）。 */
+  async getWindowWarmupConfig(): Promise<WindowWarmupConfig> {
+    if (this.cachedWindowWarmupConfig !== undefined) {
+      return this.cachedWindowWarmupConfig
+    }
+    const raw = await this.ctx.storage.get<unknown>('systemWindowWarmup')
+    const config = raw === undefined ? defaultWindowWarmupConfig() : sanitizeWindowWarmupConfig(raw)
+    this.cachedWindowWarmupConfig = config
+    return config
+  }
+
+  /** 写入或重置每日配额窗口预热配置（传 `null` 恢复默认关闭）。 */
+  async setWindowWarmupConfig(input: unknown): Promise<WindowWarmupConfig> {
+    if (input === null) {
+      const empty = defaultWindowWarmupConfig()
+      await this.ctx.storage.put('systemWindowWarmup', empty)
+      this.cachedWindowWarmupConfig = empty
+      return empty
+    }
+    const cur = await this.getWindowWarmupConfig()
+    const next = sanitizeWindowWarmupConfig(input, cur)
+    await this.ctx.storage.put('systemWindowWarmup', next)
+    this.cachedWindowWarmupConfig = next
+    return next
+  }
+
+  /** 读取每日配额窗口预热运行与自然日去重状态（`systemWindowWarmupState`）。 */
+  async getWindowWarmupState(): Promise<WindowWarmupState> {
+    const raw = await this.ctx.storage.get<unknown>('systemWindowWarmupState')
+    return raw === undefined ? defaultWindowWarmupState() : sanitizeWindowWarmupState(raw)
+  }
+
+  /** 写入每日配额窗口预热运行与自然日去重状态。 */
+  async setWindowWarmupState(input: WindowWarmupState): Promise<WindowWarmupState> {
+    const next = sanitizeWindowWarmupState(input)
+    await this.ctx.storage.put('systemWindowWarmupState', next)
     return next
   }
 

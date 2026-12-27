@@ -517,3 +517,100 @@ export function useSaveAccountSafety() {
     onError: (e) => toast.error('保存失败', { description: e.message }),
   })
 }
+
+// ── 每日配额窗口预热（Window Warmup，严格默认关闭） ──
+
+export interface WindowWarmupConfig {
+  enabled: boolean
+  scheduleTime: string
+  providers: string[]
+  model: string
+  maxAccounts: number
+  timeoutMs: number
+}
+
+export interface WindowWarmupAccountResult {
+  uid: string
+  uidPrefix: string
+  provider: string
+  realm: string
+  model: string
+  ok: boolean
+  status: number
+  latencyMs: number
+  timedOut?: boolean
+  error?: string
+}
+
+export interface WindowWarmupRunSummary {
+  at: number
+  day: string
+  trigger: 'cron' | 'manual'
+  total: number
+  succeeded: number
+  failed: number
+  skipped: number
+  results: WindowWarmupAccountResult[]
+}
+
+export interface WindowWarmupState {
+  lastRunDay: string
+  lastRunAt: number
+  lastTrigger?: 'cron' | 'manual'
+  lastSummary?: WindowWarmupRunSummary
+}
+
+export interface WindowWarmupPayload {
+  config: WindowWarmupConfig
+  state: WindowWarmupState
+}
+
+export function useWindowWarmup() {
+  return useQuery({
+    queryKey: ['window-warmup'],
+    queryFn: () => api<WindowWarmupPayload>('/admin/config/window-warmup'),
+    staleTime: 60_000,
+  })
+}
+
+export function useSaveWindowWarmup() {
+  const qc = useQueryClient()
+  return useMutation<WindowWarmupPayload, Error, Partial<WindowWarmupConfig>>({
+    mutationFn: (v) => api<WindowWarmupPayload>('/admin/config/window-warmup', { json: v }),
+    onSuccess: (data) => {
+      qc.setQueryData(['window-warmup'], data)
+      toast.success('每日窗口预热配置已保存', {
+        description: data.config.enabled
+          ? `将在北京时间 ${data.config.scheduleTime} 按日幂等预热已选目标（已同步双分片）。`
+          : '定时窗口预热当前处于关闭状态，不会自动发送探针。',
+      })
+    },
+    onError: (e) => toast.error('保存窗口预热配置失败', { description: e.message }),
+  })
+}
+
+export function useRunWindowWarmup() {
+  const qc = useQueryClient()
+  return useMutation<
+    { summary: WindowWarmupRunSummary; state: WindowWarmupState },
+    Error,
+    { force?: boolean; providers?: string[]; model?: string; timeoutMs?: number } | void
+  >({
+    mutationFn: (v) =>
+      api('/admin/window-warmup/run', { json: v ?? { force: true }, timeoutMs: 120_000 }),
+    onSuccess: (res) => {
+      qc.invalidateQueries({ queryKey: ['window-warmup'] })
+      const s = res.summary
+      if (s.total === 0) {
+        toast.info('未命中需要预热的健康账号', {
+          description: s.skipped > 0 ? `已跳过 ${s.skipped} 个冷却、退避、风控锁定或当日已预热账号。` : undefined,
+        })
+      } else if (s.failed === 0) {
+        toast.success(`预热完成：成功 ${s.succeeded} / ${s.total} 个账号`)
+      } else {
+        toast.warning(`预热完成：成功 ${s.succeeded}，失败 ${s.failed}（已跳过 ${s.skipped}）`)
+      }
+    },
+    onError: (e) => toast.error('手动预热失败', { description: e.message }),
+  })
+}
