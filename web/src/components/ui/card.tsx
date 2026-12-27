@@ -14,15 +14,15 @@ export const Card = ({ className, ...p }: P) => (
 )
 
 export const CardHeader = ({ className, ...p }: P) => (
-  <div className={cn('flex min-w-0 items-start justify-between gap-4 px-5 pt-5 pb-3', className)} {...p} />
+  <div className={cn('flex min-w-0 items-start justify-between gap-3 px-4 pt-4 pb-3 sm:gap-4 sm:px-5 sm:pt-5', className)} {...p} />
 )
 
 export const CardTitle = ({ className, ...p }: P) => (
-  <div className={cn('min-w-0 text-[15px] leading-snug font-semibold tracking-[-0.01em]', className)} {...p} />
+  <div className={cn('min-w-0 text-[15px] leading-snug font-semibold tracking-[-0.01em] break-words', className)} {...p} />
 )
 
 export const CardDescription = ({ className, ...p }: P) => (
-  <div className={cn('text-muted-foreground mt-1 text-[13px] leading-relaxed', className)} {...p} />
+  <div className={cn('text-muted-foreground mt-1 min-w-0 text-[13px] leading-relaxed break-words', className)} {...p} />
 )
 
-export const CardContent = ({ className, ...p }: P) => <div className={cn('min-w-0 px-5 pb-5', className)} {...p} />
+export const CardContent = ({ className, ...p }: P) => <div className={cn('min-w-0 px-4 pb-4 sm:px-5 sm:pb-5', className)} {...p} />

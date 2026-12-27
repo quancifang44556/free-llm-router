@@ -2392,9 +2392,13 @@ async function fetchAllowedMediaBytes(rawUrl: string): Promise<Uint8Array> {
     throw new Error('图片直链不在受信任的 COS 域名白名单内')
   }
   const res = await fetch(rawUrl, {
-    redirect: 'error',
+    redirect: 'manual',
     signal: AbortSignal.timeout(30_000),
   })
+  if (res.status >= 300 && res.status < 400) {
+    await res.body?.cancel().catch(() => {})
+    throw new Error(`拒绝跟随媒体重定向（HTTP ${res.status}）`)
+  }
   if (!res.ok) throw new Error(`HTTP ${res.status}`)
   const lenHeader = res.headers.get('content-length')
   if (lenHeader !== null && Number(lenHeader) > IMAGE_B64_MAX_BYTES) {

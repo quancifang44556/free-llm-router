@@ -6,7 +6,7 @@ export const Table = ({
   containerClassName,
   ...p
 }: HTMLAttributes<HTMLTableElement> & { containerClassName?: string }) => (
-  <div className={cn('w-full max-w-full overflow-x-auto [&::-webkit-scrollbar]:h-1.5', containerClassName)}>
+  <div className={cn('w-full max-w-full min-w-0 overflow-x-auto', containerClassName)}>
     <table className={cn('w-full border-collapse text-[13px]', className)} {...p} />
   </div>
 )

@@ -238,6 +238,7 @@ export type DoubaoWorkErrorCategory =
   | 'rate_limit'
   | 'bad_request'
   | 'quota_wall'
+  | 'quota_unavailable'
   | 'checkin_rejected'
   | 'upstream'
 
@@ -247,6 +248,7 @@ export interface DoubaoWorkErrorClassification {
   retryable: boolean
   code: string
   message: string
+  kind?: string
 }
 
 /** 带有恢复时间戳（epoch ms）与细分错误码的 DoubaoWork 专用异常。 */
@@ -265,12 +267,23 @@ export class DoubaoWorkProviderError extends ProviderError {
     code: string
     category: DoubaoWorkErrorCategory
     resetsAt?: number
+    kind?: string
   }) {
+    const resolvedKind = input.kind ?? (
+      input.category === 'auth'
+        ? 'auth_error'
+        : input.category === 'bad_request'
+          ? 'bad_request'
+          : input.category === 'quota_unavailable'
+            ? 'unknown'
+            : undefined
+    )
     super({
       provider: DOUBAOWORK_PROVIDER_ID,
       message: input.message,
       httpStatus: input.httpStatus,
       retryable: input.retryable,
+      ...(resolvedKind !== undefined ? { kind: resolvedKind } : {}),
     })
     this.name = 'DoubaoWorkProviderError'
     this.code = input.code
@@ -340,6 +353,91 @@ export function formatUtcPlus8(epochMs: number): string {
   const pad = (n: number): string => String(n).padStart(2, '0')
   return `${shifted.getUTCFullYear()}-${pad(shifted.getUTCMonth() + 1)}-${pad(shifted.getUTCDate())} `
     + `${pad(shifted.getUTCHours())}:${pad(shifted.getUTCMinutes())}:${pad(shifted.getUTCSeconds())} UTC+8`
+}
+
+/** 将 URL 脱敏为 `origin + pathname`（移除 query/hash，防止泄露 ticket/token 参数）。 */
+function redactRedirectTarget(rawUrl: string): string {
+  try {
+    const parsed = new URL(rawUrl, DOUBAOWORK_BASE_URL)
+    return `${parsed.origin}${parsed.pathname}`
+  } catch {
+    return rawUrl.split(/[?#]/, 1)[0]?.slice(0, 120) || '(invalid-url)'
+  }
+}
+
+/**
+ * 统一处理敏感请求的意外 HTTP 3xx 响应（替代 Cloudflare Workers 默认不支持的 `redirect: 'error'`）。
+ *
+ * - 指向非 `https://*.doubao.com` 的外部跳转：拒绝跟随并标记 `cross_origin_redirect`，防止 Cookie/凭据泄露；
+ * - 指向 `accounts.doubao.com` 或登录路径（`/passport/`、`/login`、`/auth`）：归类为登录态失效；
+ * - 其余 3xx（含缺失 `Location` 头）：拒绝自动跟随并显式报错。
+ */
+export function handleDoubaoUnexpectedRedirect(
+  path: string,
+  status: number,
+  locationHeader: string | null,
+): DoubaoWorkProviderError {
+  const rawLoc = locationHeader?.trim() ?? ''
+  if (!rawLoc) {
+    return new DoubaoWorkProviderError({
+      message: `DoubaoWork 接口（${path}）返回异常重定向 HTTP ${status}（缺少 Location 头），已拒绝自动跟随`,
+      httpStatus: 502,
+      retryable: false,
+      code: 'unexpected_redirect',
+      category: 'upstream',
+    })
+  }
+
+  let resolvedUrl: string
+  let parsed: URL
+  try {
+    parsed = new URL(rawLoc, DOUBAOWORK_BASE_URL)
+    resolvedUrl = parsed.toString()
+  } catch {
+    return new DoubaoWorkProviderError({
+      message: `DoubaoWork 接口（${path}）返回非法重定向目标（HTTP ${status}）：${redactRedirectTarget(rawLoc)}`,
+      httpStatus: 502,
+      retryable: false,
+      code: 'unexpected_redirect',
+      category: 'upstream',
+    })
+  }
+
+  const safeTarget = redactRedirectTarget(resolvedUrl)
+  if (!isTrustedDoubaoUrl(resolvedUrl)) {
+    return new DoubaoWorkProviderError({
+      message: `已拦截 DoubaoWork 接口（${path}）的跨站重定向（HTTP ${status} → ${safeTarget}），禁止跳转到外部域名以防凭据泄露`,
+      httpStatus: 502,
+      retryable: false,
+      code: 'cross_origin_redirect',
+      category: 'upstream',
+    })
+  }
+
+  const host = parsed.hostname.toLowerCase()
+  const lowerPath = parsed.pathname.toLowerCase()
+  if (
+    host === 'accounts.doubao.com'
+    || lowerPath.includes('/passport/')
+    || lowerPath.includes('/login')
+    || lowerPath.includes('/auth')
+  ) {
+    return new DoubaoWorkProviderError({
+      message: `豆包工作登录态已失效：接口（${path}）被重定向至认证页面（HTTP ${status} → ${safeTarget}）`,
+      httpStatus: 401,
+      retryable: false,
+      code: 'auth_redirect',
+      category: 'auth',
+    })
+  }
+
+  return new DoubaoWorkProviderError({
+    message: `DoubaoWork 接口（${path}）返回意外重定向（HTTP ${status} → ${safeTarget}），已拒绝自动跟随`,
+    httpStatus: 502,
+    retryable: false,
+    code: 'unexpected_redirect',
+    category: 'upstream',
+  })
 }
 
 /** 校验 URL 是否位于受信任的 `https://*.doubao.com` 白名单内。 */
@@ -1286,6 +1384,11 @@ export async function startDoubaoWorkQrLogin(
   }
 
   absorbSetCookies(jar, response.headers)
+  if (response.status >= 300 && response.status < 400) {
+    const loc = response.headers.get('location')
+    await response.body?.cancel().catch(() => {})
+    throw handleDoubaoUnexpectedRedirect('/passport/web/get_qrcode/', response.status, loc)
+  }
   if (!response.ok) {
     throw new ProviderError({
       provider: DOUBAOWORK_PROVIDER_ID,
@@ -1355,7 +1458,7 @@ export async function pollDoubaoWorkQrLogin(
     if (!isTrustedDoubaoUrl(rawUrl)) {
       throw new ProviderError({
         provider: DOUBAOWORK_PROVIDER_ID,
-        message: `拒绝访问非 *.doubao.com 白名单地址：${rawUrl}`,
+        message: `拒绝访问非 *.doubao.com 白名单地址：${redactRedirectTarget(rawUrl)}`,
       })
     }
     const cookieHeader = serializeCookieMap(jar)
@@ -1391,6 +1494,11 @@ export async function pollDoubaoWorkQrLogin(
 
   const checkUrl = `${DOUBAOWORK_QR_CHECK_URL}?${new URLSearchParams({ ...QR_COMMON_QUERY, token }).toString()}`
   const checkRes = await requestWithJar(checkUrl)
+  if (checkRes.status >= 300 && checkRes.status < 400) {
+    const loc = checkRes.headers.get('location')
+    await checkRes.body?.cancel().catch(() => {})
+    throw handleDoubaoUnexpectedRedirect('/passport/web/check_qrconnect/', checkRes.status, loc)
+  }
   if (!checkRes.ok) {
     throw new ProviderError({
       provider: DOUBAOWORK_PROVIDER_ID,
@@ -1437,22 +1545,30 @@ export async function pollDoubaoWorkQrLogin(
     } catch {
       throw new ProviderError({
         provider: DOUBAOWORK_PROVIDER_ID,
-        message: `豆包扫码返回了非法的 redirect_url：${redirectUrl}`,
+        message: `豆包扫码返回了非法的 redirect_url：${redactRedirectTarget(redirectUrl)}`,
       })
     }
   }
-  for (let hop = 0; hop < 8 && redirectUrl; hop += 1) {
+  for (let hop = 0; hop < 5 && redirectUrl; hop += 1) {
     if (!isTrustedDoubaoUrl(redirectUrl)) {
       throw new ProviderError({
         provider: DOUBAOWORK_PROVIDER_ID,
-        message: `扫码跳转地址超出 *.doubao.com 白名单，已中止：${redirectUrl}`,
+        message: `扫码跳转地址超出 *.doubao.com 白名单，已中止：${redactRedirectTarget(redirectUrl)}`,
       })
     }
     const hopRes = await requestWithJar(redirectUrl, 'text/html,application/xhtml+xml,*/*')
     const loc = hopRes.headers.get('location')
     await hopRes.body?.cancel().catch(() => {})
-    if (!loc) break
-    redirectUrl = new URL(loc, redirectUrl).toString()
+    // 仅在 3xx 响应时继续跟随 Location，避免把非重定向响应带的 Location 头误当跳链
+    if (hopRes.status < 300 || hopRes.status >= 400 || !loc) break
+    try {
+      redirectUrl = new URL(loc, redirectUrl).toString()
+    } catch {
+      throw new ProviderError({
+        provider: DOUBAOWORK_PROVIDER_ID,
+        message: `豆包扫码返回了非法的跳转 Location：${redactRedirectTarget(loc)}`,
+      })
+    }
   }
 
   // 查询账号身份 /passport/account/info/v2/
@@ -1463,6 +1579,11 @@ export async function pollDoubaoWorkQrLogin(
     sdk_version: '2.2.5',
   }).toString()
   const infoRes = await requestWithJar(`${DOUBAOWORK_BASE_URL}${DOUBAOWORK_ACCOUNT_INFO_PATH}?${infoQuery}`)
+  if (infoRes.status >= 300 && infoRes.status < 400) {
+    const loc = infoRes.headers.get('location')
+    await infoRes.body?.cancel().catch(() => {})
+    throw handleDoubaoUnexpectedRedirect(DOUBAOWORK_ACCOUNT_INFO_PATH, infoRes.status, loc)
+  }
   const infoJson = (await infoRes.json().catch(() => ({}))) as Record<string, unknown>
   const userInfo =
     infoJson['data'] !== null && typeof infoJson['data'] === 'object' && !Array.isArray(infoJson['data'])
@@ -1478,7 +1599,9 @@ export async function pollDoubaoWorkQrLogin(
   let pcVersion = DOUBAOWORK_DEFAULT_PC_VERSION
   try {
     const chatRes = await requestWithJar(`${DOUBAOWORK_BASE_URL}/chat/`, 'text/html')
-    if (chatRes.ok) {
+    if (chatRes.status >= 300 && chatRes.status < 400) {
+      await chatRes.body?.cancel().catch(() => {})
+    } else if (chatRes.ok) {
       const html = await chatRes.text()
       const ctx = extractDoubaoRouterWebContext(html)
       webId = ctx.webId
@@ -1523,9 +1646,11 @@ async function doubaoPostJson(
   const url = `${DOUBAOWORK_BASE_URL}${path}?${buildDoubaoWorkQuery(credential, extraQuery).toString()}`
   let response: Response
   try {
+    // ⚠️ Cloudflare Workers 默认未开启 fetch_redirect_error，不可使用 redirect: 'error'；
+    // 改用 redirect: 'manual' 并手动检查 3xx 拦截跳转，以防 Cookie/CSRF 泄露到其他域名。
     response = await fetch(url, {
       method: 'POST',
-      redirect: 'error',
+      redirect: 'manual',
       headers: buildDoubaoWorkHeaders(credential, { stream: false }),
       body: JSON.stringify(body),
       signal: buildTimedSignal(signal, DOUBAOWORK_API_TIMEOUT_MS),
@@ -1539,6 +1664,12 @@ async function doubaoPostJson(
       message: `请求 DoubaoWork 失败（${path}）：${err instanceof Error ? err.message : String(err)}`,
       retryable: true,
     })
+  }
+
+  if (response.status >= 300 && response.status < 400) {
+    const loc = response.headers.get('location')
+    await response.body?.cancel().catch(() => {})
+    throw handleDoubaoUnexpectedRedirect(path, response.status, loc)
   }
 
   const rawText = await response.text().catch(() => '')
@@ -2711,9 +2842,10 @@ export async function chat(
 
   let response: Response
   try {
+    // ⚠️ Cloudflare Workers 默认不支持 redirect: 'error'；统一使用 redirect: 'manual' + 显式 3xx 拦截。
     response = await fetch(url, {
       method: 'POST',
-      redirect: 'error',
+      redirect: 'manual',
       headers: buildDoubaoWorkHeaders(credential, { stream: true }),
       body: JSON.stringify(payload),
       signal: AbortSignal.any([request.signal, connectAbort.signal]),
@@ -2730,6 +2862,12 @@ export async function chat(
     })
   } finally {
     clearTimeout(connectTimer)
+  }
+
+  if (response.status >= 300 && response.status < 400) {
+    const loc = response.headers.get('location')
+    await response.body?.cancel().catch(() => {})
+    throw handleDoubaoUnexpectedRedirect(DOUBAOWORK_CHAT_PATH, response.status, loc)
   }
 
   if (!response.ok) {
@@ -3027,20 +3165,42 @@ export async function chat(
 
 // ─────────────────────────── 余额聚合查询 ───────────────────────────
 
+function resolveWindowRemain(record: Record<string, unknown>): { total?: number; used?: number; remain: number } | undefined {
+  const total = asNonNegativeNumber(record['total_amount'])
+  const used = asNonNegativeNumber(record['used_amount'])
+  if (total !== undefined && used !== undefined) {
+    return { total, used, remain: Math.max(0, total - used) }
+  }
+  const remain =
+    asNonNegativeNumber(record['remain_amount'])
+    ?? asNonNegativeNumber(record['remaining_amount'])
+    ?? asNonNegativeNumber(record['left_amount'])
+    ?? asNonNegativeNumber(record['available_amount'])
+  if (remain === undefined) return undefined
+  return {
+    ...(total !== undefined ? { total } : {}),
+    ...(used !== undefined ? { used } : {}),
+    remain,
+  }
+}
+
 function collectQuotaWindows(
   root: Record<string, unknown> | undefined,
   packages: Array<{ name: string; amount: number; expiry: number }>,
   seen: Set<string>,
-): { totalRemain: number; expiringRemain: number; earliestExpiry: number } {
+): { totalRemain: number; expiringRemain: number; earliestExpiry: number; matchedEntries: number } {
   let totalRemain = 0
   let expiringRemain = 0
   let earliestExpiry = 0
-  if (!root) return { totalRemain, expiringRemain, earliestExpiry }
+  let matchedEntries = 0
+  if (!root) return { totalRemain, expiringRemain, earliestExpiry, matchedEntries }
 
   const sections: ReadonlyArray<readonly [string, string, boolean]> = [
     ['window_limit_section', '订阅额度', false],
     ['incentive_quota_section', '活动赠送', true],
     ['enterprise_window_limit_section', '企业额度', false],
+    ['free_quota_section', '免费额度', false],
+    ['trial_quota_section', '体验额度', true],
   ]
 
   const data =
@@ -3048,50 +3208,76 @@ function collectQuotaWindows(
       ? (root['data'] as Record<string, unknown>)
       : root
 
-  for (const [secKey, secLabel, isExpiringPool] of sections) {
-    const sec = data[secKey]
-    if (sec === null || typeof sec !== 'object' || Array.isArray(sec)) continue
-    const groups = (sec as Record<string, unknown>)['window_limit_groups']
-    if (!Array.isArray(groups)) continue
-    for (const grp of groups) {
-      if (grp === null || typeof grp !== 'object') continue
-      const g = grp as Record<string, unknown>
-      const groupName = pickString(g, 'feature_group_name') || secLabel
-      const limits = Array.isArray(g['window_limits']) ? g['window_limits'] : []
-      for (const [idx, winRaw] of limits.entries()) {
-        if (winRaw === null || typeof winRaw !== 'object') continue
-        const w = winRaw as Record<string, unknown>
-        const total = asNonNegativeNumber(w['total_amount'])
-        const used = asNonNegativeNumber(w['used_amount'])
-        const remain =
-          total !== undefined && used !== undefined
-            ? Math.max(0, total - used)
-            : (asNonNegativeNumber(w['remain_amount']) ?? asNonNegativeNumber(w['remaining_amount']))
-        if (remain === undefined) continue
-        const expiry = normalizeEpochMs(w['end_time'])
-        const dedupeKey = `${secKey}|${groupName}|${w['window_type'] ?? idx}|${total ?? ''}|${used ?? ''}|${expiry}`
-        if (seen.has(dedupeKey)) continue
-        seen.add(dedupeKey)
+  const pushLimit = (
+    secKey: string,
+    groupName: string,
+    isExpiringPool: boolean,
+    limitsLen: number,
+    idx: number,
+    w: Record<string, unknown>,
+  ): void => {
+    const parsed = resolveWindowRemain(w)
+    if (!parsed) return
+    const expiry = normalizeEpochMs(w['end_time'] ?? w['expire_time'] ?? w['reset_time'])
+    const dedupeKey = `${secKey}|${groupName}|${w['window_type'] ?? idx}|${parsed.total ?? ''}|${parsed.used ?? ''}|${parsed.remain}|${expiry}`
+    if (seen.has(dedupeKey)) return
+    seen.add(dedupeKey)
 
-        const name = limits.length > 1 ? `${groupName} · 窗口${w['window_type'] ?? idx + 1}` : groupName
-        packages.push({ name, amount: remain, expiry })
-        totalRemain += remain
-        if (isExpiringPool || expiry > 0) {
-          expiringRemain += remain
-          if (expiry > 0 && (earliestExpiry === 0 || expiry < earliestExpiry)) {
-            earliestExpiry = expiry
-          }
-        }
+    const name = limitsLen > 1 ? `${groupName} · 窗口${w['window_type'] ?? idx + 1}` : groupName
+    packages.push({ name, amount: parsed.remain, expiry })
+    matchedEntries += 1
+    totalRemain += parsed.remain
+    if (isExpiringPool || expiry > 0) {
+      expiringRemain += parsed.remain
+      if (expiry > 0 && (earliestExpiry === 0 || expiry < earliestExpiry)) {
+        earliestExpiry = expiry
       }
     }
   }
 
-  return { totalRemain, expiringRemain, earliestExpiry }
+  for (const [secKey, secLabel, isExpiringPool] of sections) {
+    const sec = data[secKey]
+    if (sec === null || typeof sec !== 'object' || Array.isArray(sec)) continue
+    const secRec = sec as Record<string, unknown>
+
+    // 兼容 window_limit_groups 以及直接挂在 section 下的 window_limits
+    const groups = secRec['window_limit_groups']
+    if (Array.isArray(groups)) {
+      for (const grp of groups) {
+        if (grp === null || typeof grp !== 'object') continue
+        const g = grp as Record<string, unknown>
+        const groupName = pickString(g, 'feature_group_name') || secLabel
+        const limits = Array.isArray(g['window_limits']) ? g['window_limits'] : []
+        for (const [idx, winRaw] of limits.entries()) {
+          if (winRaw === null || typeof winRaw !== 'object') continue
+          pushLimit(secKey, groupName, isExpiringPool, limits.length, idx, winRaw as Record<string, unknown>)
+        }
+      }
+    }
+    const directLimits = secRec['window_limits']
+    if (Array.isArray(directLimits)) {
+      for (const [idx, winRaw] of directLimits.entries()) {
+        if (winRaw === null || typeof winRaw !== 'object') continue
+        pushLimit(secKey, secLabel, isExpiringPool, directLimits.length, idx, winRaw as Record<string, unknown>)
+      }
+    }
+  }
+
+  return { totalRemain, expiringRemain, earliestExpiry, matchedEntries }
 }
+
+const INACTIVE_CARD_STATUSES = new Set(['expired', 'invalid', 'revoked', 'disabled'])
 
 /**
  * 聚合查询 DoubaoWork 账户余额：`quota/summary` + `subscription/overview` + `marketing/card/list`
- * （含免费体验账号的次数卡余量与到期时间）。
+ * （含订阅额度、活动额度与免费体验次数卡）。
+ *
+ * 严格区分四类结果：
+ * 1. 登录态失效（401 / 710012000 / 710012001 / 13 / 302 跳转认证页）→ 抛出 `auth` 错误；
+ * 2. 真实零余额（至少返回 1 条额度窗口或次数卡且余量合计为 0）→ 正常返回 `{ total: 0, packages: [...] }`；
+ * 3. 网络/重定向/上游异常且无有效明细 → 抛出首个真实错误，绝不伪装成 0；
+ * 4. 全部 200 正常返回但未含任何额度明细 → 抛出 `quota_unavailable`（`kind: 'unknown'`, `retryable: false`），
+ *    避免调用方覆盖原有余额或误判为耗尽冷却/停用。
  */
 export async function balance(
   credential: ProviderCredential,
@@ -3104,8 +3290,9 @@ export async function balance(
     doubaoPostJson(credential, DOUBAOWORK_MARKETING_CARD_LIST_PATH, {}, signal),
   ])
 
+  const settled = [summaryRes, overviewRes, cardsRes]
   // 任一接口报鉴权失效，立即显式抛出（不伪装余额为 0）
-  for (const res of [summaryRes, overviewRes, cardsRes]) {
+  for (const res of settled) {
     if (res.status === 'rejected' && res.reason instanceof DoubaoWorkProviderError && res.reason.category === 'auth') {
       throw res.reason
     }
@@ -3115,8 +3302,9 @@ export async function balance(
   const overview = overviewRes.status === 'fulfilled' ? overviewRes.value : undefined
   const cards = cardsRes.status === 'fulfilled' ? cardsRes.value : undefined
 
+  const firstRejected = settled.find((r): r is PromiseRejectedResult => r.status === 'rejected')
   if (!summary && !overview && !cards) {
-    const firstErr = summaryRes.status === 'rejected' ? summaryRes.reason : undefined
+    const firstErr = firstRejected?.reason
     if (firstErr instanceof ProviderError) throw firstErr
     throw new ProviderError({
       provider: DOUBAOWORK_PROVIDER_ID,
@@ -3136,17 +3324,15 @@ export async function balance(
   expiring += accSummary.expiringRemain
   earliestExpiry = accSummary.earliestExpiry
 
-  // 若 summary 无窗口，从 overview 补充
-  if (packages.length === 0) {
-    const accOverview = collectQuotaWindows(overview, packages, seen)
-    total += accOverview.totalRemain
-    expiring += accOverview.expiringRemain
-    if (accOverview.earliestExpiry > 0 && (earliestExpiry === 0 || accOverview.earliestExpiry < earliestExpiry)) {
-      earliestExpiry = accOverview.earliestExpiry
-    }
+  // 始终合并 overview 窗口额度（通过 seen 去重），防止 summary 仅含活动额度时漏采订阅额度
+  const accOverview = collectQuotaWindows(overview, packages, seen)
+  total += accOverview.totalRemain
+  expiring += accOverview.expiringRemain
+  if (accOverview.earliestExpiry > 0 && (earliestExpiry === 0 || accOverview.earliestExpiry < earliestExpiry)) {
+    earliestExpiry = accOverview.earliestExpiry
   }
 
-  // 解析订阅有效期（用于补充 earliestExpiry）
+  // 解析订阅有效期与直接挂在 current_subscription 上的额度字段
   const overviewData =
     overview?.['data'] !== null && typeof overview?.['data'] === 'object'
       ? (overview['data'] as Record<string, unknown>)
@@ -3155,9 +3341,18 @@ export async function balance(
     overviewData?.['current_subscription'] !== null && typeof overviewData?.['current_subscription'] === 'object'
       ? (overviewData['current_subscription'] as Record<string, unknown>)
       : undefined
-  const subEnd = normalizeEpochMs(currentSub?.['end_time'])
+  const subEnd = normalizeEpochMs(currentSub?.['end_time'] ?? currentSub?.['expire_time'])
   if (subEnd > 0 && (earliestExpiry === 0 || subEnd < earliestExpiry)) {
     earliestExpiry = subEnd
+  }
+  if (currentSub && !packages.some((p) => p.name.includes('订阅'))) {
+    const subQuota = resolveWindowRemain(currentSub)
+    if (subQuota) {
+      const subName = pickString(currentSub, 'plan_name', 'name', 'title') || '订阅额度'
+      packages.push({ name: subName, amount: subQuota.remain, expiry: subEnd })
+      total += subQuota.remain
+      if (subEnd > 0) expiring += subQuota.remain
+    }
   }
 
   // 解析免费体验账号的次数卡（marketing/card/list）
@@ -3172,14 +3367,22 @@ export async function balance(
   for (const rawCard of cardList) {
     if (rawCard === null || typeof rawCard !== 'object') continue
     const card = rawCard as Record<string, unknown>
+    const statusText = typeof card['status'] === 'string' ? card['status'].trim().toLowerCase() : ''
+    if (statusText !== '' && INACTIVE_CARD_STATUSES.has(statusText)) continue
     const track =
       card['track_params'] !== null && typeof card['track_params'] === 'object'
         ? (card['track_params'] as Record<string, unknown>)
         : {}
+    const totalCount = asNonNegativeNumber(card['total_count'] ?? track['total_count'])
+    const usedCount = asNonNegativeNumber(card['used_count'] ?? track['used_count'])
     const remain =
       asNonNegativeNumber(track['card_balance'])
       ?? asNonNegativeNumber(card['remain_count'])
       ?? asNonNegativeNumber(card['remaining_count'])
+      ?? asNonNegativeNumber(card['available_count'])
+      ?? asNonNegativeNumber(card['left_count'])
+      ?? asNonNegativeNumber(card['remaining_balance'])
+      ?? (totalCount !== undefined && usedCount !== undefined ? Math.max(0, totalCount - usedCount) : undefined)
       ?? asNonNegativeNumber(card['balance'])
     if (remain === undefined) continue
     const cardExpiry = normalizeEpochMs(card['expire_time'] ?? card['end_time'])
@@ -3197,6 +3400,27 @@ export async function balance(
         earliestExpiry = cardExpiry
       }
     }
+  }
+
+  // 未拿到任何额度明细时，严禁返回 { total: 0, packages: [] } 伪造成「余额耗尽」
+  if (packages.length === 0) {
+    if (firstRejected) {
+      const err = firstRejected.reason
+      if (err instanceof ProviderError) throw err
+      throw new ProviderError({
+        provider: DOUBAOWORK_PROVIDER_ID,
+        message: `DoubaoWork 余额查询不完整且无可用明细：${err instanceof Error ? err.message : String(err)}`,
+        retryable: true,
+      })
+    }
+    throw new DoubaoWorkProviderError({
+      message: 'DoubaoWork 余额接口正常返回但未包含额度明细（无订阅窗口、活动额度或体验次数卡数据），已保留原有状态，不按余额耗尽处理',
+      httpStatus: 200,
+      retryable: false,
+      code: 'quota_details_unavailable',
+      category: 'quota_unavailable',
+      kind: 'unknown',
+    })
   }
 
   return {

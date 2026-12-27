@@ -45,7 +45,15 @@ export function App() {
   return (
     <>
       {authed ? <Shell onLogout={logout} /> : <LoginPage onLogin={() => setAuthed(true)} />}
-      <Toaster theme={resolved} position="bottom-right" richColors closeButton />
+      <Toaster
+        theme={resolved}
+        position="top-center"
+        richColors
+        closeButton
+        toastOptions={{
+          className: 'rounded-2xl shadow-lg',
+        }}
+      />
     </>
   )
 }
@@ -74,7 +82,7 @@ function Shell({ onLogout }: { onLogout: () => void }) {
   }
 
   return (
-    <div className="min-h-dvh w-full lg:pl-60">
+    <div className="min-h-dvh w-full min-w-0 lg:pl-60">
       <aside className="bg-sidebar fixed inset-y-0 left-0 z-40 hidden w-60 border-r border-black/[0.06] lg:block dark:border-white/[0.07]">
         <Sidebar view={view} onNavigate={go} onLogout={onLogout} />
       </aside>
@@ -87,7 +95,10 @@ function Shell({ onLogout }: { onLogout: () => void }) {
       </Suspense>
 
       <Topbar item={item} onOpenNav={() => setNavOpen(true)} onOpenCommandPalette={() => setPaletteOpen(true)} />
-      <main key={view} className="view-transition mx-auto min-w-0 max-w-[1400px] px-4 py-6 lg:px-8 lg:py-8">
+      <main
+        key={view}
+        className="view-transition mx-auto w-full min-w-0 max-w-[1400px] px-3.5 pt-4 pb-[max(1.5rem,env(safe-area-inset-bottom))] sm:px-5 sm:pt-6 sm:pb-6 lg:px-8 lg:py-8"
+      >
         {view === 'providers' && <ProvidersPage />}
         {view === 'apikeys' && <ApiKeysPage />}
         {view === 'logs' && <LogsPage />}

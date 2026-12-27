@@ -204,8 +204,8 @@ export const ZCODE_MODEL_COMPAT_MAP: Readonly<Record<string, string>> = {
 
 /** 将请求模型名经兼容映射归一化为上游实际接受的 wire model id。 */
 export function resolveZcodeWireModel(model: string): string {
-  const mapped = ZCODE_MODEL_COMPAT_MAP[model.trim().toLowerCase()]
-  return mapped ?? model
+  const key = model.trim().toLowerCase()
+  return Object.hasOwn(ZCODE_MODEL_COMPAT_MAP, key) ? (ZCODE_MODEL_COMPAT_MAP[key] ?? model) : model
 }
 
 // ─────────────────────────── 模型目录 ───────────────────────────
@@ -2113,17 +2113,14 @@ export const zcodeProvider: Provider = {
      */
     checkin: true,
     /**
-     * ⚠️ 上游 `billing/claim` **始终**索要阿里云 captcha，而验证码需要
-     * **headful Chromium**（`src/zcode-captcha.ts:57-65` 实测：`--headless=new` 过不了风控）。
-     * Workers 无法拉起浏览器 ⇒ 签到不可行。
+     * ⚠️ 上游 `billing/claim` 强制索要阿里云人机验证码（需真实浏览器完成校验，
+     * 无头环境尝试会返回上游 3007 拒绝），故后台定时无法静默代签。
      *
-     * ✅ 但**推理不受影响**：自 3.14.4（2026-09-29）起模型请求不再索要 captcha
-     * （`src/zcode-captcha.ts:5-12` 的 6 个采样点全部 HTTP 200）。
+     * ✅ 模型推理完全不受影响（自 3.14.4 起模型请求无需验证码）；活动免费额度卡可由面板浏览器验证弹窗或官方桌面端领取。
      */
     checkinBlockedReason:
-      'ZCode 的签到接口**始终**要求阿里云验证码（需真实浏览器过风控），'
-      + 'Workers 无法完成 —— 尝试签到会如实报出上游的 3007 拒绝。'
-      + '推理不受影响（自 3.14.4 起模型请求已不再需要验证码）。',
+      '每日自动签到因上游强制阿里云人机验证码校验，无法在纯后台静默代签（无头尝试会返回上游 3007 拒绝），模型推理不受影响。'
+      + '如需领取活动免费额度，可直接使用上方「免费额度卡」通过浏览器验证领取，或前往官方 ZCode 桌面端领取后刷新余额。',
   },
   parseCredential,
   listModels,
@@ -2803,28 +2800,69 @@ function formatZcodeTokenUnits(units: number): string {
   return trimUnitNumber(units)
 }
 
-/** 归一化周期文案。 */
+const ZCODE_PERIOD_LABEL_MAP: ReadonlyMap<string, string> = new Map<string, string>([
+  ['hourly', '每小时'],
+  ['hour', '每小时'],
+  ['1h', '每小时'],
+  ['per_hour', '每小时'],
+  ['5h', '每5小时'],
+  ['daily', '每日'],
+  ['day', '每日'],
+  ['1d', '每日'],
+  ['24h', '每日'],
+  ['per_day', '每日'],
+  ['everyday', '每日'],
+  ['each_day', '每日'],
+  ['weekly', '每周'],
+  ['week', '每周'],
+  ['1w', '每周'],
+  ['7d', '每周'],
+  ['per_week', '每周'],
+  ['monthly', '每月'],
+  ['month', '每月'],
+  ['1m', '每月'],
+  ['30d', '每月'],
+  ['per_month', '每月'],
+  ['yearly', '每年'],
+  ['year', '每年'],
+  ['annual', '每年'],
+  ['1y', '每年'],
+  ['per_year', '每年'],
+  ['one_time', '一次性'],
+  ['onetime', '一次性'],
+  ['once', '一次性'],
+  ['single', '一次性'],
+  ['lifetime', '长期'],
+  ['permanent', '长期'],
+  ['forever', '长期'],
+])
+
+/** 归一化周期文案（兼容英文枚举、简写时长、秒数与嵌套周期对象，使用 Map 免疫原型链属性查表）。 */
 function normalizeZcodePeriodLabel(raw: unknown): string {
+  if (typeof raw === 'number' && Number.isFinite(raw) && raw > 0) {
+    if (raw === 3600) return '每小时'
+    if (raw === 18_000) return '每5小时'
+    if (raw === 86_400) return '每日'
+    if (raw === 604_800) return '每周'
+    if (raw >= 2_419_200 && raw <= 2_678_400) return '每月'
+    if (raw >= 31_536_000 && raw <= 31_622_400) return '每年'
+    return '有效期内'
+  }
+  if (isRecord(raw)) {
+    const nested = raw['label']
+      ?? raw['name']
+      ?? raw['type']
+      ?? raw['period_type']
+      ?? raw['periodType']
+      ?? raw['unit']
+      ?? raw['interval']
+      ?? raw['seconds']
+    return nested !== undefined && nested !== raw ? normalizeZcodePeriodLabel(nested) : '有效期内'
+  }
   if (typeof raw !== 'string' || raw.trim() === '') return '有效期内'
   const value = raw.trim()
   const key = value.toLowerCase().replace(/[\s-]+/g, '_')
-  const map: Record<string, string> = {
-    daily: '每日',
-    day: '每日',
-    weekly: '每周',
-    week: '每周',
-    monthly: '每月',
-    month: '每月',
-    yearly: '每年',
-    year: '每年',
-    annual: '每年',
-    one_time: '一次性',
-    onetime: '一次性',
-    once: '一次性',
-    lifetime: '长期',
-    permanent: '长期',
-  }
-  return map[key] ?? value
+  return ZCODE_PERIOD_LABEL_MAP.get(key) ?? value
 }
 
 /** 秒/毫秒时间戳统一成毫秒（上游多数给 Unix 秒）。 */
@@ -2838,36 +2876,484 @@ function toZcodeEpochMs(raw: unknown): number | undefined {
   return value < 1e12 ? Math.round(value * 1000) : Math.round(value)
 }
 
-/** 从上游权益数组解析 grants（只保留模型 Token 额度）。 */
-function parseZcodeGrants(raw: unknown, fallbackName: string): ZcodeGrantItem[] {
-  const list = Array.isArray(raw)
+/** 解析正数额度字段（兼容有限正数与纯数字字符串）。 */
+function toPositiveZcodeNumber(raw: unknown): number | undefined {
+  const value = typeof raw === 'number'
     ? raw
-    : (isRecord(raw) && Array.isArray(raw['grants']) ? raw['grants'] : undefined)
-  if (list === undefined) return []
+    : typeof raw === 'string' && /^\d+(?:\.\d+)?$/.test(raw.trim())
+      ? Number(raw.trim())
+      : NaN
+  return Number.isFinite(value) && value > 0 ? value : undefined
+}
+
+/** 按优先级读取第一个合法正数额度字段（避免字符串 `unit: "token"` 短路后续数值字段）。 */
+function readPositiveZcodeGrantUnits(source: Record<string, unknown>, keys: readonly string[]): number | undefined {
+  for (const key of keys) {
+    const parsed = toPositiveZcodeNumber(source[key])
+    if (parsed !== undefined) return parsed
+  }
+  return undefined
+}
+
+const ALLOWED_ZCODE_GRANT_METERS = new Set([
+  'model_usage',
+  'model_token',
+  'model_tokens',
+  'model',
+  'models',
+  'token_usage',
+  'token',
+  'tokens',
+  'llm_usage',
+  'llm',
+  'inference',
+  'chat',
+])
+
+const GENERIC_ZCODE_GRANT_CONTAINER_KEYS = new Set([
+  '__proto__',
+  'constructor',
+  'prototype',
+  'tostring',
+  'valueof',
+  'grants',
+  'entitlements',
+  'items',
+  'list',
+  'data',
+  'quotas',
+  'model_quotas',
+  'modelquotas',
+  'limits',
+  'model_limits',
+  'modellimits',
+  'benefits',
+  'models',
+  'tokens',
+  'token_quotas',
+  'tokenquotas',
+  'model_usage',
+  'modelusage',
+  'hourly',
+  'daily',
+  'day',
+  'weekly',
+  'week',
+  'monthly',
+  'month',
+  'yearly',
+  'year',
+  'annual',
+  'quota',
+  'limit',
+  'config',
+  'detail',
+  'details',
+])
+
+const ZCODE_GRANT_WRAPPER_KEYS = [
+  'entitlements',
+  'grants',
+  'items',
+  'list',
+  'quotas',
+  'model_quotas',
+  'modelQuotas',
+  'limits',
+  'model_limits',
+  'modelLimits',
+  'benefits',
+  'models',
+  'model_usage',
+  'modelUsage',
+  'tokens',
+  'token_quotas',
+  'tokenQuotas',
+] as const
+
+const ZCODE_GRANT_UNIT_KEYS = [
+  'units',
+  'total_units',
+  'totalUnits',
+  'limit',
+  'quota',
+  'quota_limit',
+  'quotaLimit',
+  'unit_limit',
+  'unitLimit',
+  'period_units',
+  'periodUnits',
+  'per_period_units',
+  'perPeriodUnits',
+  'grant_units',
+  'grantUnits',
+  'max_units',
+  'maxUnits',
+  'token_limit',
+  'tokenLimit',
+  'tokens',
+  'amount',
+  'daily_limit',
+  'dailyLimit',
+  'daily_tokens',
+  'dailyTokens',
+  'weekly_limit',
+  'weeklyLimit',
+  'monthly_limit',
+  'monthlyLimit',
+  'monthly_tokens',
+  'monthlyTokens',
+  'period_limit',
+  'periodLimit',
+  'allowance',
+  'available_units',
+  'availableUnits',
+  'remaining_units',
+  'remainingUnits',
+  'value',
+  'count',
+  'unit',
+] as const
+
+const ZCODE_GRANT_META_SKIP_KEYS = new Set([
+  '__proto__',
+  'constructor',
+  'prototype',
+  'tostring',
+  'valueof',
+  'id',
+  'plan_id',
+  'planid',
+  'user_plan_id',
+  'userplanid',
+  'meter',
+  'meter_type',
+  'metertype',
+  'unit_type',
+  'unittype',
+  'unit',
+  'period',
+  'period_label',
+  'periodlabel',
+  'cycle',
+  'period_type',
+  'periodtype',
+  'reset_period',
+  'resetperiod',
+  'refresh_period',
+  'refreshperiod',
+  'renew_period',
+  'renewperiod',
+  'billing_period',
+  'billingperiod',
+  'quota_period',
+  'quotaperiod',
+  'interval',
+  'reset_interval',
+  'resetinterval',
+  'window',
+  'status',
+  'state',
+  'name',
+  'title',
+  'description',
+  'desc',
+  'priority',
+  'version',
+  'seq',
+  'starts_at',
+  'startsat',
+  'ends_at',
+  'endsat',
+  'expires_at',
+  'expiresat',
+  'effective_at',
+  'effectiveat',
+  'created_at',
+  'createdat',
+  'updated_at',
+  'updatedat',
+])
+
+const ZCODE_PERIOD_HINT_KEYS = new Set([
+  'hourly',
+  'hour',
+  'daily',
+  'day',
+  'weekly',
+  'week',
+  'monthly',
+  'month',
+  'yearly',
+  'year',
+  'annual',
+  'one_time',
+  'onetime',
+  'lifetime',
+  'permanent',
+])
+
+function isAllowedZcodeGrantMeter(meter: string | undefined): boolean {
+  if (meter === undefined) return true
+  return ALLOWED_ZCODE_GRANT_METERS.has(meter.trim().toLowerCase())
+}
+
+function isAllowedZcodeGrantUnitType(unitType: string | undefined): boolean {
+  if (unitType === undefined) return true
+  const lower = unitType.trim().toLowerCase()
+  return lower === 'token' || lower === 'tokens'
+}
+
+function usableZcodeGrantKeyHint(keyHint: string | undefined): string | undefined {
+  if (typeof keyHint !== 'string') return undefined
+  const trimmed = keyHint.trim()
+  if (trimmed === '' || /^\d+$/.test(trimmed)) return undefined
+  if (GENERIC_ZCODE_GRANT_CONTAINER_KEYS.has(trimmed.toLowerCase())) return undefined
+  return trimmed
+}
+
+function readZcodeGrantModelList(rec: Record<string, unknown>): string | undefined {
+  for (const key of ['models', 'model_ids', 'modelIds', 'model_list', 'modelList', 'target_models', 'targetModels']) {
+    const raw = rec[key]
+    if (!Array.isArray(raw)) continue
+    const names = raw
+      .filter((x): x is string => typeof x === 'string' && x.trim().length > 0)
+      .map((x) => x.trim())
+    if (names.length > 0) return names.join(' / ')
+  }
+  return undefined
+}
+
+function readZcodePeriodValue(rec: Record<string, unknown>): unknown {
+  return rec['period']
+    ?? rec['period_label']
+    ?? rec['periodLabel']
+    ?? rec['cycle']
+    ?? rec['period_type']
+    ?? rec['periodType']
+    ?? rec['reset_period']
+    ?? rec['resetPeriod']
+    ?? rec['refresh_period']
+    ?? rec['refreshPeriod']
+    ?? rec['renew_period']
+    ?? rec['renewPeriod']
+    ?? rec['billing_period']
+    ?? rec['billingPeriod']
+    ?? rec['quota_period']
+    ?? rec['quotaPeriod']
+    ?? rec['reset_interval']
+    ?? rec['resetInterval']
+    ?? rec['interval']
+    ?? rec['window']
+    ?? rec['time_window']
+    ?? rec['timeWindow']
+}
+
+function extractSingleZcodeGrant(
+  rec: Record<string, unknown>,
+  fallbackName: string,
+  keyHint?: string,
+  inheritedPeriod?: unknown,
+): ZcodeGrantItem | undefined {
+  const meter = readString(rec, ['meter', 'meter_type', 'meterType'])
+  if (!isAllowedZcodeGrantMeter(meter)) return undefined
+  const rawUnitField = typeof rec['unit'] === 'string' && toPositiveZcodeNumber(rec['unit']) === undefined
+    ? rec['unit'].trim()
+    : undefined
+  const unitType = readString(rec, ['unit_type', 'unitType']) ?? (rawUnitField && rawUnitField.length > 0 ? rawUnitField : undefined)
+  if (!isAllowedZcodeGrantUnitType(unitType)) return undefined
+
+  let units = readPositiveZcodeGrantUnits(rec, ZCODE_GRANT_UNIT_KEYS)
+  let impliedPeriod: string | undefined
+  if (units === undefined) {
+    for (const pKey of ['daily', 'weekly', 'monthly', 'yearly', 'hourly'] as const) {
+      const pUnits = toPositiveZcodeNumber(rec[pKey])
+      if (pUnits !== undefined) {
+        units = pUnits
+        impliedPeriod = pKey
+        break
+      }
+    }
+  } else if (rec['daily_limit'] !== undefined || rec['dailyLimit'] !== undefined || rec['daily_tokens'] !== undefined || rec['dailyTokens'] !== undefined) {
+    impliedPeriod = 'daily'
+  } else if (rec['weekly_limit'] !== undefined || rec['weeklyLimit'] !== undefined) {
+    impliedPeriod = 'weekly'
+  } else if (rec['monthly_limit'] !== undefined || rec['monthlyLimit'] !== undefined || rec['monthly_tokens'] !== undefined || rec['monthlyTokens'] !== undefined) {
+    impliedPeriod = 'monthly'
+  }
+  if (units === undefined) return undefined
+
+  const explicitModel = readString(rec, ['model_name', 'modelName', 'model', 'model_id', 'modelId'])
+    ?? readZcodeGrantModelList(rec)
+  const explicitLabel = readString(rec, [
+    'show_name',
+    'showName',
+    'display_name',
+    'displayName',
+    'name',
+    'title',
+    'entitlement_name',
+    'entitlementName',
+    'feature_name',
+    'featureName',
+    'resource_name',
+    'resourceName',
+  ])
+  const name = (explicitLabel !== undefined && explicitLabel !== fallbackName ? explicitLabel : undefined)
+    ?? explicitModel
+    ?? explicitLabel
+    ?? usableZcodeGrantKeyHint(keyHint)
+    ?? fallbackName
+
+  const period = normalizeZcodePeriodLabel(readZcodePeriodValue(rec) ?? impliedPeriod ?? inheritedPeriod)
+  return {
+    name,
+    units,
+    period,
+    formatted: `${name} · ${formatZcodeTokenUnits(units)} Token（${period}）`,
+  }
+}
+
+/**
+ * 从上游权益字段（兼容数组、序号字典、按模型名映射的对象、包装对象或 JSON 字符串）解析 grants。
+ *
+ * 显式声明了非模型/非 Token 的条目（如 `meter: 'other'` 或 `unit_type: 'request'`）仍严格过滤。
+ */
+export function parseZcodeGrants(
+  raw: unknown,
+  fallbackName: string,
+  inheritedPeriod?: unknown,
+): ZcodeGrantItem[] {
   const out: ZcodeGrantItem[] = []
-  for (const item of list) {
-    if (!isRecord(item)) continue
-    const meter = readString(item, ['meter', 'meter_type', 'meterType'])
-    if (meter !== 'model_usage') continue
-    const unitType = readString(item, ['unit_type', 'unitType'])
-    if (unitType !== 'token') continue
-    const rawUnits = item['units'] ?? item['unit'] ?? item['amount'] ?? item['quota'] ?? item['total_units'] ?? item['totalUnits']
-    const units = typeof rawUnits === 'number'
-      ? rawUnits
-      : typeof rawUnits === 'string' && /^\d+(?:\.\d+)?$/.test(rawUnits.trim())
-        ? Number(rawUnits.trim())
-        : NaN
-    if (!Number.isFinite(units) || units <= 0) continue
-    const name = readString(item, ['name', 'title', 'display_name', 'displayName', 'show_name', 'showName']) ?? fallbackName
-    const period = normalizeZcodePeriodLabel(
-      item['period'] ?? item['period_label'] ?? item['periodLabel'] ?? item['cycle'] ?? item['period_type'] ?? item['periodType'],
-    )
-    out.push({
-      name,
-      units,
-      period,
-      formatted: `${name} · ${formatZcodeTokenUnits(units)} Token（${period}）`,
-    })
+  const pushUnique = (grant: ZcodeGrantItem | undefined): void => {
+    if (grant === undefined) return
+    if (!out.some((existing) => existing.formatted === grant.formatted)) {
+      out.push(grant)
+    }
+  }
+
+  const visit = (node: unknown, keyHint: string | undefined, periodHint: unknown, depth: number): void => {
+    if (depth > 5 || node === null || node === undefined) return
+    if (typeof node === 'string') {
+      const trimmed = node.trim()
+      if ((trimmed.startsWith('[') && trimmed.endsWith(']')) || (trimmed.startsWith('{') && trimmed.endsWith('}'))) {
+        try {
+          visit(JSON.parse(trimmed) as unknown, keyHint, periodHint, depth + 1)
+        } catch {
+          // 非法 JSON 字符串忽略
+        }
+      }
+      return
+    }
+    if (Array.isArray(node)) {
+      for (const item of node) {
+        visit(item, keyHint, periodHint, depth + 1)
+      }
+      return
+    }
+    if (!isRecord(node)) return
+
+    const meter = readString(node, ['meter', 'meter_type', 'meterType'])
+    if (!isAllowedZcodeGrantMeter(meter)) return
+    const rawUnitField = typeof node['unit'] === 'string' && toPositiveZcodeNumber(node['unit']) === undefined
+      ? node['unit'].trim()
+      : undefined
+    const unitType = readString(node, ['unit_type', 'unitType']) ?? (rawUnitField && rawUnitField.length > 0 ? rawUnitField : undefined)
+    if (!isAllowedZcodeGrantUnitType(unitType)) return
+
+    const effectivePeriod = readZcodePeriodValue(node) ?? periodHint
+    const direct = extractSingleZcodeGrant(node, fallbackName, keyHint, effectivePeriod)
+    if (direct !== undefined) {
+      pushUnique(direct)
+      return
+    }
+
+    const ownLabelHint = readString(node, [
+      'model_name',
+      'modelName',
+      'model',
+      'model_id',
+      'modelId',
+      'show_name',
+      'showName',
+      'display_name',
+      'displayName',
+      'name',
+      'title',
+      'entitlement_name',
+      'entitlementName',
+    ]) ?? readZcodeGrantModelList(node) ?? keyHint
+
+    // 优先检查常见包装字段（如 `{ grants: [...] }`、`{ entitlements: {...} }`、`{ models: {...} }`）
+    let matchedWrapper = false
+    for (const wKey of ZCODE_GRANT_WRAPPER_KEYS) {
+      const child = node[wKey]
+      if (Array.isArray(child) || isRecord(child)) {
+        matchedWrapper = true
+        visit(child, ownLabelHint, effectivePeriod, depth + 1)
+      }
+    }
+    if (matchedWrapper && out.length > 0) return
+
+    // 兼容序号字典 `{"0": {...}}`、模型字典 `{"GLM-5.4": {...}}`、数值映射 `{"GLM-5.4": 3000000}` 及周期分组 `{"daily": {...}}`
+    for (const [k, v] of Object.entries(node)) {
+      const lowerKey = k.trim().toLowerCase()
+      if (ZCODE_GRANT_META_SKIP_KEYS.has(lowerKey)) continue
+      if (matchedWrapper && (ZCODE_GRANT_WRAPPER_KEYS as readonly string[]).includes(k)) continue
+
+      const directNum = toPositiveZcodeNumber(v)
+      if (directNum !== undefined) {
+        const modelKey = usableZcodeGrantKeyHint(k)
+        if (modelKey !== undefined) {
+          const period = normalizeZcodePeriodLabel(effectivePeriod)
+          pushUnique({
+            name: modelKey,
+            units: directNum,
+            period,
+            formatted: `${modelKey} · ${formatZcodeTokenUnits(directNum)} Token（${period}）`,
+          })
+        }
+        continue
+      }
+
+      if (Array.isArray(v) || isRecord(v)) {
+        const childIsPeriod = ZCODE_PERIOD_HINT_KEYS.has(lowerKey)
+        const nextPeriod = childIsPeriod ? k : effectivePeriod
+        const nextKeyHint = childIsPeriod ? ownLabelHint : (usableZcodeGrantKeyHint(k) ?? ownLabelHint)
+        visit(v, nextKeyHint, nextPeriod, depth + 1)
+      }
+    }
+  }
+
+  visit(raw, undefined, inheritedPeriod, 0)
+  return out
+}
+
+/** {@link parseZcodeGrants} 的语义别名（对应上游 `entitlements` 字段）。 */
+export const parseZcodeEntitlements = parseZcodeGrants
+
+/** 从套餐对象上的多个候选权益字段提取并去重合并 grants。 */
+function collectZcodePlanGrants(rec: Record<string, unknown>, fallbackName: string): ZcodeGrantItem[] {
+  const planPeriod = readZcodePeriodValue(rec)
+  const candidates = [
+    rec['entitlements'],
+    rec['grants'],
+    rec['quotas'],
+    rec['model_quotas'],
+    rec['modelQuotas'],
+    rec['limits'],
+    rec['model_limits'],
+    rec['modelLimits'],
+    rec['benefits'],
+  ]
+  const out: ZcodeGrantItem[] = []
+  for (const candidate of candidates) {
+    if (candidate === undefined || candidate === null) continue
+    for (const grant of parseZcodeGrants(candidate, fallbackName, planPeriod)) {
+      if (!out.some((existing) => existing.formatted === grant.formatted)) {
+        out.push(grant)
+      }
+    }
   }
   return out
 }
@@ -2894,7 +3380,7 @@ function parseZcodePlanSummary(
     : typeof rawPriority === 'string' && /^-?\d+$/.test(rawPriority.trim())
       ? Number(rawPriority.trim())
       : 0
-  const grants = parseZcodeGrants(rec['entitlements'] ?? rec['grants'], name)
+  const grants = collectZcodePlanGrants(rec, name)
   const effectiveAt = toZcodeEpochMs(
     rec['effective_at'] ?? rec['effectiveAt'] ?? rec['starts_at'] ?? rec['startsAt'] ?? rec['start_time'] ?? rec['startTime'],
   )
@@ -3055,23 +3541,78 @@ function parseZcodeMarketingPlans(payload: unknown): ZcodePlanSummary[] {
   return [...byId.values()]
 }
 
-/** 解析 billing 响应中的当前生效套餐。 */
+/** 把上游 `plans`（数组、序号对象字典或单条套餐对象）归一化为套餐记录数组。 */
+function extractZcodePlanRecordList(raw: unknown): Array<Record<string, unknown>> {
+  if (Array.isArray(raw)) return raw.filter(isRecord)
+  if (!isRecord(raw)) return []
+  const looksLikeSinglePlan = readIdString(raw, ['plan_id', 'planId', 'user_plan_id', 'userPlanId', 'plan_code', 'planCode']) !== undefined
+    || readString(raw, ['plan_name', 'planName']) !== undefined
+  if (looksLikeSinglePlan) return [raw]
+  return Object.values(raw).filter(isRecord)
+}
+
+/** 合并同一生效套餐的多源记录（如 `billing/current` 缺 `entitlements` 时用 `billing/balance` 补全 `grants`）。 */
+function mergeZcodeActivePlan(existing: ZcodeActivePlan, incoming: ZcodeActivePlan): ZcodeActivePlan {
+  const grants = [...existing.grants]
+  for (const grant of incoming.grants) {
+    if (!grants.some((g) => g.formatted === grant.formatted)) grants.push(grant)
+  }
+  const hasRealName = (p: ZcodeActivePlan): boolean => p.name !== '' && p.name !== p.planId && p.name !== p.userPlanId
+  return {
+    userPlanId: existing.userPlanId !== '' && existing.userPlanId !== existing.planId
+      ? existing.userPlanId
+      : (incoming.userPlanId !== '' ? incoming.userPlanId : existing.userPlanId),
+    planId: existing.planId !== '' ? existing.planId : incoming.planId,
+    name: hasRealName(existing) ? existing.name : (hasRealName(incoming) ? incoming.name : (existing.name || incoming.name)),
+    status: existing.status !== '' ? existing.status : incoming.status,
+    ...(existing.startsAt !== undefined
+      ? { startsAt: existing.startsAt }
+      : (incoming.startsAt !== undefined ? { startsAt: incoming.startsAt } : {})),
+    ...(existing.endsAt !== undefined
+      ? { endsAt: existing.endsAt }
+      : (incoming.endsAt !== undefined ? { endsAt: incoming.endsAt } : {})),
+    grants,
+  }
+}
+
+/** 解析 billing 响应中的当前生效套餐（兼容 `data.plans` / 顶层 `plans` / 字典形态及缺 `plan_id` 的 `plan_name` 条目）。 */
 function parseZcodeActivePlans(payload: unknown): ZcodeActivePlan[] {
   if (!isRecord(payload)) return []
   const data = isRecord(payload['data']) ? payload['data'] : undefined
-  const rawPlans = Array.isArray(data?.['plans'])
-    ? data['plans']
-    : (Array.isArray(payload['plans']) ? payload['plans'] : [])
+  const candidates = [
+    data?.['plans'],
+    payload['plans'],
+    data?.['active_plans'],
+    data?.['activePlans'],
+    data?.['user_plans'],
+    data?.['userPlans'],
+    data?.['current_plan'],
+    data?.['currentPlan'],
+    data?.['plan'],
+  ]
+  let rawPlans: Array<Record<string, unknown>> = []
+  for (const candidate of candidates) {
+    const extracted = extractZcodePlanRecordList(candidate)
+    if (extracted.length > 0) {
+      rawPlans = extracted
+      break
+    }
+  }
   const out: ZcodeActivePlan[] = []
   for (const item of rawPlans) {
-    if (!isRecord(item)) continue
-    const planId = readString(item, ['plan_id', 'planId'])
+    const rawName = readString(item, ['name', 'title', 'plan_name', 'planName', 'show_name', 'showName'])
+    const planId = readIdString(item, ['plan_id', 'planId', 'plan_code', 'planCode', 'code', 'id', 'user_plan_id', 'userPlanId'])
+      ?? rawName
     if (planId === undefined) continue
-    const userPlanId = readString(item, ['user_plan_id', 'userPlanId', 'id']) ?? planId
-    const name = readString(item, ['name', 'title', 'plan_name', 'planName']) ?? planId
+    const userPlanId = readIdString(item, ['user_plan_id', 'userPlanId', 'id']) ?? planId
+    const name = rawName ?? planId
     const status = readString(item, ['status', 'state']) ?? ''
-    const startsAt = toZcodeEpochMs(item['starts_at'] ?? item['startsAt'] ?? item['start_at'] ?? item['startAt'])
-    const endsAt = toZcodeEpochMs(item['ends_at'] ?? item['endsAt'] ?? item['end_at'] ?? item['endAt'])
+    const startsAt = toZcodeEpochMs(
+      item['starts_at'] ?? item['startsAt'] ?? item['start_at'] ?? item['startAt'] ?? item['effective_at'] ?? item['effectiveAt'] ?? item['start_time'] ?? item['startTime'],
+    )
+    const endsAt = toZcodeEpochMs(
+      item['ends_at'] ?? item['endsAt'] ?? item['end_at'] ?? item['endAt'] ?? item['expires_at'] ?? item['expiresAt'] ?? item['expire_at'] ?? item['expireAt'] ?? item['end_time'] ?? item['endTime'],
+    )
     out.push({
       userPlanId,
       planId,
@@ -3079,7 +3620,7 @@ function parseZcodeActivePlans(payload: unknown): ZcodeActivePlan[] {
       status,
       ...(startsAt === undefined ? {} : { startsAt }),
       ...(endsAt === undefined ? {} : { endsAt }),
-      grants: parseZcodeGrants(item['entitlements'] ?? item['grants'], name),
+      grants: collectZcodePlanGrants(item, name),
     })
   }
   return out
@@ -3192,18 +3733,32 @@ export async function collectZcodeClaimablePlans(
     }
   }
 
-  const activeMap = new Map<string, ZcodeActivePlan>()
+  const activeList: ZcodeActivePlan[] = []
   for (const source of [currentRes.body, balanceRes.body]) {
     if (!source) continue
     for (const plan of parseZcodeActivePlans(source)) {
-      const key = plan.userPlanId !== '' ? plan.userPlanId : plan.planId
-      if (!activeMap.has(key)) activeMap.set(key, plan)
+      const idx = activeList.findIndex((existing) => {
+        if (existing.userPlanId !== '' && plan.userPlanId !== '' && existing.userPlanId === plan.userPlanId) {
+          return true
+        }
+        // 当其中一侧未下发独立 user_plan_id（回落为 planId）时，按同 planId 合并以补全 grants
+        const existingHasDistinctUserPlan = existing.userPlanId !== '' && existing.userPlanId !== existing.planId
+        const incomingHasDistinctUserPlan = plan.userPlanId !== '' && plan.userPlanId !== plan.planId
+        return (!existingHasDistinctUserPlan || !incomingHasDistinctUserPlan)
+          && existing.planId !== ''
+          && existing.planId === plan.planId
+      })
+      if (idx >= 0) {
+        activeList[idx] = mergeZcodeActivePlan(activeList[idx]!, plan)
+      } else {
+        activeList.push(plan)
+      }
     }
   }
 
   return {
     claimable,
-    active: [...activeMap.values()],
+    active: activeList,
     captcha,
     warnings,
   }

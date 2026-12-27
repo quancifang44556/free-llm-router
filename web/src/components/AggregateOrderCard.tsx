@@ -455,12 +455,12 @@ export function AggregateOrderCard({ embedded = false, onSaved }: AggregateOrder
   const normalizedPreview = normalizeGroupKey(newKeyInput)
 
   const body = (
-    <div className={cn('space-y-4 min-w-0', embedded ? 'pt-1' : 'px-5 pb-5')}>
+    <div className={cn('min-w-0 space-y-4', embedded ? 'pt-1' : 'px-4 pb-4 sm:px-5 sm:pb-5')}>
       {/* 免费优先开关 */}
-      <div className="flex items-center justify-between gap-3 rounded-xl border border-black/[0.06] bg-black/[0.015] px-3.5 py-2.5 dark:border-white/[0.07] dark:bg-white/[0.02]">
+      <div className="flex min-w-0 items-center justify-between gap-3 rounded-xl border border-black/[0.06] bg-black/[0.015] px-3.5 py-2.5 dark:border-white/[0.07] dark:bg-white/[0.02]">
         <div className="min-w-0">
           <div className="text-[13px] font-medium">免费模型优先</div>
-          <div className="text-muted-foreground text-xs leading-relaxed">
+          <div className="text-muted-foreground text-xs leading-relaxed break-words">
             开启后未手动排序的免费（x0）渠道排在付费渠道前；自定义顺序列表严格按下方顺序优先。
           </div>
         </div>
@@ -469,14 +469,14 @@ export function AggregateOrderCard({ embedded = false, onSaved }: AggregateOrder
 
       {overview.isLoading || routing.isLoading ? (
         <div className="space-y-2">
-          <Skeleton className="h-9 w-56" />
+          <Skeleton className="h-9 w-56 max-w-full" />
           <Skeleton className="h-12" />
           <Skeleton className="h-12" />
         </div>
       ) : (
         <>
           {/* 分组切换标签栏 + 新建分组 */}
-          <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex min-w-0 flex-wrap items-center justify-between gap-2">
             <div className="flex min-w-0 flex-wrap items-center gap-1.5">
               {groups.map((g) => {
                 const active = g.key === currentGroup?.key
@@ -486,17 +486,17 @@ export function AggregateOrderCard({ embedded = false, onSaved }: AggregateOrder
                     type="button"
                     onClick={() => setActiveKey(g.key)}
                     className={cn(
-                      'inline-flex h-8 max-w-full cursor-pointer items-center gap-1.5 rounded-lg border px-2.5 text-xs font-medium whitespace-nowrap transition-all duration-150 ease-[cubic-bezier(0.22,1,0.36,1)] active:scale-[0.98]',
+                      'inline-flex h-8 max-w-full min-w-0 cursor-pointer items-center gap-1.5 rounded-lg border px-2.5 text-xs font-medium whitespace-nowrap transition-all duration-150 ease-[cubic-bezier(0.22,1,0.36,1)] active:scale-[0.98]',
                       active
                         ? 'border-black/[0.12] bg-[#1D1D1F] text-white shadow-xs dark:border-white/[0.16] dark:bg-zinc-100 dark:text-[#09090B]'
                         : 'border-black/[0.06] bg-black/[0.03] text-foreground/85 hover:bg-black/[0.06] dark:border-white/[0.08] dark:bg-white/[0.04] dark:hover:bg-white/[0.08]',
                     )}
                     title={`aggregate/${g.key}${g.isBuiltin ? '（内置分组）' : '（自定义分组）'}`}
                   >
-                    <span className="max-w-[140px] truncate">{g.name}</span>
+                    <span className="max-w-[180px] truncate sm:max-w-[220px]">{g.name}</span>
                     <span
                       className={cn(
-                        'font-sans text-[10.5px] tabular-nums',
+                        'shrink-0 font-sans text-[10.5px] tabular-nums',
                         active ? 'opacity-75' : 'text-muted-foreground',
                       )}
                     >
@@ -506,7 +506,7 @@ export function AggregateOrderCard({ embedded = false, onSaved }: AggregateOrder
                 )
               })}
             </div>
-            <div className="flex shrink-0 flex-wrap items-center gap-1.5">
+            <div className="flex min-w-0 shrink-0 flex-wrap items-center gap-1.5">
               {hiddenBuiltins.length > 0 && (
                 <Button
                   type="button"
@@ -534,7 +534,7 @@ export function AggregateOrderCard({ embedded = false, onSaved }: AggregateOrder
 
           {/* 内联新建分组表单 */}
           {createOpen && (
-            <div className="space-y-3 rounded-xl border border-black/[0.08] bg-black/[0.02] p-3.5 dark:border-white/[0.1] dark:bg-white/[0.03]">
+            <div className="min-w-0 space-y-3 rounded-xl border border-black/[0.08] bg-black/[0.02] p-3.5 dark:border-white/[0.1] dark:bg-white/[0.03]">
               <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
                 <div className="min-w-0 space-y-1">
                   <label className="text-muted-foreground text-[11px] font-medium">
@@ -544,9 +544,9 @@ export function AggregateOrderCard({ embedded = false, onSaved }: AggregateOrder
                     value={newKeyInput}
                     onChange={(e) => setNewKeyInput(e.target.value)}
                     placeholder="例如：coding-ds"
-                    className="h-8 font-mono text-xs"
+                    className="h-9 font-mono text-[16px] sm:h-8 sm:text-xs"
                   />
-                  <div className="text-muted-foreground truncate font-mono text-[10.5px]">
+                  <div className="text-muted-foreground font-mono text-[10.5px] break-all">
                     调用名：aggregate/{normalizedPreview || '...'}
                   </div>
                 </div>
@@ -556,16 +556,16 @@ export function AggregateOrderCard({ embedded = false, onSaved }: AggregateOrder
                     value={newNameInput}
                     onChange={(e) => setNewNameInput(e.target.value)}
                     placeholder="例如：编码主力 DeepSeek"
-                    className="h-8 text-xs"
+                    className="h-9 text-[16px] sm:h-8 sm:text-xs"
                   />
                 </div>
               </div>
-              <div className="flex items-center justify-end gap-2">
+              <div className="flex flex-wrap items-center justify-end gap-2">
                 <Button
                   type="button"
                   variant="ghost"
                   size="sm"
-                  className="h-7 px-2.5 text-xs"
+                  className="h-8 px-2.5 text-xs sm:h-7"
                   onClick={() => {
                     setCreateOpen(false)
                     setNewKeyInput('')
@@ -578,7 +578,7 @@ export function AggregateOrderCard({ embedded = false, onSaved }: AggregateOrder
                   type="button"
                   variant="outline"
                   size="sm"
-                  className="h-7 px-3 text-xs active:scale-[0.98]"
+                  className="h-8 px-3 text-xs active:scale-[0.98] sm:h-7"
                   disabled={!normalizedPreview}
                   onClick={handleCreateGroup}
                 >
@@ -594,59 +594,66 @@ export function AggregateOrderCard({ embedded = false, onSaved }: AggregateOrder
               点击上方「新建分组」创建一个自定义聚合路由，或恢复已隐藏的内置分组。
             </Empty>
           ) : (
-            <div className="space-y-3 min-w-0">
-              {/* 当前分组信息栏 */}
-              <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-black/[0.06] bg-black/[0.015] px-3 py-2 dark:border-white/[0.07] dark:bg-white/[0.02]">
-                <div className="flex min-w-0 flex-1 flex-wrap items-center gap-2">
-                  <button
-                    type="button"
-                    onClick={() => copyGroupId(currentGroup.key)}
-                    className="inline-flex max-w-full cursor-pointer items-center gap-1 rounded-md bg-zinc-100 px-2 py-0.5 font-mono text-[11px] font-medium text-foreground/90 transition-colors hover:bg-zinc-200/80 dark:bg-white/[0.07] dark:hover:bg-white/[0.12]"
-                    title="点击复制对外调用模型 ID"
-                  >
-                    <span className="truncate">aggregate/{currentGroup.key}</span>
-                    <Copy className="size-3 shrink-0 opacity-70" strokeWidth={1.75} />
-                  </button>
-                  <Input
-                    value={currentGroup.name}
-                    onChange={(e) => handleRenameCurrent(e.target.value)}
-                    aria-label="分组显示名称"
-                    className="h-7 w-40 min-w-0 text-xs sm:w-48"
-                  />
-                  <Badge tone={currentGroup.isBuiltin ? 'neutral' : 'info'} className="px-1.5 py-0 text-[10.5px]">
-                    {currentGroup.isBuiltin ? (currentGroup.isCustomized ? '内置 · 已改' : '内置') : '自定义'}
-                  </Badge>
-                </div>
-                <div className="flex shrink-0 flex-wrap items-center gap-1">
-                  {currentGroup.isBuiltin && hasCustomOverrideForCurrent && (
+            <div className="min-w-0 space-y-3">
+              {/* 当前分组信息栏（移动端双行舒展、桌面端紧凑对齐） */}
+              <div className="min-w-0 space-y-2 rounded-xl border border-black/[0.06] bg-black/[0.015] p-3 dark:border-white/[0.07] dark:bg-white/[0.02]">
+                <div className="flex min-w-0 flex-wrap items-center justify-between gap-2">
+                  <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => copyGroupId(currentGroup.key)}
+                      className="inline-flex max-w-full min-w-0 cursor-pointer items-center gap-1.5 rounded-md bg-zinc-100 px-2 py-1 text-left font-mono text-[11.5px] font-medium text-foreground/90 transition-colors hover:bg-zinc-200/80 dark:bg-white/[0.07] dark:hover:bg-white/[0.12]"
+                      title="点击复制对外调用模型 ID"
+                    >
+                      <span className="min-w-0 break-all">aggregate/{currentGroup.key}</span>
+                      <Copy className="size-3 shrink-0 opacity-70" strokeWidth={1.75} />
+                    </button>
+                    <Badge tone={currentGroup.isBuiltin ? 'neutral' : 'info'} className="px-2 py-0 text-[10.5px]">
+                      {currentGroup.isBuiltin ? (currentGroup.isCustomized ? '内置 · 已改' : '内置') : '自定义'}
+                    </Badge>
+                  </div>
+                  <div className="flex shrink-0 flex-wrap items-center gap-1">
+                    {currentGroup.isBuiltin && hasCustomOverrideForCurrent && (
+                      <Button
+                        type="button"
+                        variant="ghost"
+                        size="sm"
+                        className="h-7 px-2 text-xs active:scale-[0.98]"
+                        onClick={handleResetCurrent}
+                      >
+                        <RotateCcw className="size-3.5" strokeWidth={1.75} />
+                        恢复默认
+                      </Button>
+                    )}
                     <Button
                       type="button"
                       variant="ghost"
                       size="sm"
-                      className="h-7 px-2 text-xs active:scale-[0.98]"
-                      onClick={handleResetCurrent}
+                      className="h-7 px-2 text-xs text-red-600 hover:bg-red-500/10 hover:text-red-600 active:scale-[0.98] dark:text-red-400 dark:hover:text-red-400"
+                      onClick={handleDeleteCurrent}
                     >
-                      <RotateCcw className="size-3.5" strokeWidth={1.75} />
-                      恢复默认
+                      <Trash2 className="size-3.5" strokeWidth={1.75} />
+                      {currentGroup.isBuiltin ? '隐藏分组' : '删除分组'}
                     </Button>
-                  )}
-                  <Button
-                    type="button"
-                    variant="ghost"
-                    size="sm"
-                    className="h-7 px-2 text-xs text-red-600 hover:bg-red-500/10 hover:text-red-600 active:scale-[0.98] dark:text-red-400 dark:hover:text-red-400"
-                    onClick={handleDeleteCurrent}
-                  >
-                    <Trash2 className="size-3.5" strokeWidth={1.75} />
-                    {currentGroup.isBuiltin ? '隐藏分组' : '删除分组'}
-                  </Button>
+                  </div>
+                </div>
+
+                <div className="flex min-w-0 flex-col gap-1 sm:flex-row sm:items-center sm:gap-2">
+                  <span className="text-muted-foreground shrink-0 text-xs">显示名称</span>
+                  <Input
+                    value={currentGroup.name}
+                    onChange={(e) => handleRenameCurrent(e.target.value)}
+                    aria-label="分组显示名称"
+                    placeholder="输入分组显示名称"
+                    className="h-9 w-full min-w-0 text-[16px] sm:h-7 sm:max-w-60 sm:text-xs"
+                  />
                 </div>
               </div>
 
-              {/* 组内候选排序列表 */}
+              {/* 组内候选排序列表（<640px 响应式双层排布：长模型 ID 100% 完整可见，排序/删除按钮组在右下方对齐） */}
               {orderedCandidates.length === 0 ? (
                 <div className="rounded-xl border border-dashed border-black/[0.12] px-4 py-6 text-center dark:border-white/[0.14]">
-                  <div className="text-muted-foreground text-xs">
+                  <div className="text-muted-foreground text-xs leading-relaxed break-words">
                     此分组还没有渠道模型，点击下方「添加渠道模型」从各家挑入；空分组不会暴露到 <code className="font-mono">/v1/models</code>。
                   </div>
                 </div>
@@ -665,9 +672,10 @@ export function AggregateOrderCard({ embedded = false, onSaved }: AggregateOrder
                       unitRates,
                     )
                     const isOver = overIdx === idx && dragIdx !== null && dragIdx !== idx
+                    const fullKey = candidateKey(c)
                     return (
                       <div
-                        key={candidateKey(c)}
+                        key={fullKey}
                         draggable
                         onDragStart={(e) => {
                           setDragIdx(idx)
@@ -692,91 +700,102 @@ export function AggregateOrderCard({ embedded = false, onSaved }: AggregateOrder
                           setOverIdx(null)
                         }}
                         className={cn(
-                          'flex min-w-0 items-center gap-2 px-3 py-2.5 transition-all duration-150 ease-[cubic-bezier(0.22,1,0.36,1)]',
+                          'flex min-w-0 flex-col gap-2 px-3 py-2.5 transition-all duration-150 ease-[cubic-bezier(0.22,1,0.36,1)] sm:flex-row sm:items-center sm:justify-between sm:gap-3',
                           dragIdx === idx && 'opacity-50',
                           isOver && 'bg-primary/[0.06]',
                           (c.disabled || c.online === false) && 'opacity-55',
                         )}
                       >
-                        <span
-                          className="text-muted-foreground hidden shrink-0 cursor-grab sm:inline-flex"
-                          title="拖拽调整优先级"
-                        >
-                          <GripVertical className="size-4" strokeWidth={1.75} />
-                        </span>
-                        <span className="bg-black/[0.05] text-foreground/80 inline-flex size-5 shrink-0 items-center justify-center rounded-md font-sans text-[11px] font-semibold tabular-nums dark:bg-white/[0.08]">
-                          {idx + 1}
-                        </span>
-                        <ProviderAvatar id={c.provider} name={providerName(c.provider)} size="sm" />
-                        <div className="min-w-0 flex-1">
-                          <div className="flex min-w-0 flex-wrap items-center gap-1.5">
-                            <span className="truncate font-mono text-[12px] font-medium" title={candidateKey(c)}>
-                              {candidateKey(c)}
-                            </span>
-                            {c.isFree ? (
-                              <Badge tone="success" className="px-1.5 py-0 text-[10.5px]">免费</Badge>
-                            ) : c.price > 0 ? (
-                              <Badge tone="warning" className="px-1.5 py-0 font-sans text-[10.5px] tabular-nums">
-                                x{c.price.toLocaleString('zh-CN')}
-                              </Badge>
-                            ) : null}
-                            {c.disabled && (
-                              <Badge tone="neutral" className="px-1.5 py-0 text-[10.5px]">已停用</Badge>
-                            )}
-                            {c.online === false && (
-                              <Badge tone="neutral" className="px-1.5 py-0 text-[10.5px]">离线</Badge>
-                            )}
+                        <div className="flex min-w-0 flex-1 items-start gap-2 sm:items-center">
+                          <span
+                            className="text-muted-foreground hidden shrink-0 cursor-grab sm:inline-flex"
+                            title="拖拽调整优先级"
+                          >
+                            <GripVertical className="size-4" strokeWidth={1.75} />
+                          </span>
+                          <span className="bg-black/[0.05] text-foreground/80 mt-0.5 inline-flex size-5 shrink-0 items-center justify-center rounded-md font-sans text-[11px] font-semibold tabular-nums sm:mt-0 dark:bg-white/[0.08]">
+                            {idx + 1}
+                          </span>
+                          <div className="mt-0.5 shrink-0 sm:mt-0">
+                            <ProviderAvatar id={c.provider} name={providerName(c.provider)} size="sm" />
                           </div>
-                          <div className="text-muted-foreground mt-0.5 flex flex-wrap items-center gap-2 text-[11px]">
-                            <span>{providerName(c.provider)}</span>
-                            {est && (
-                              <span className="font-sans tabular-nums" title={est.title}>
-                                1亿 Token：{est.label}
-                                {est.sublabel ? `（${est.sublabel}）` : ''}
-                              </span>
-                            )}
+                          <div className="min-w-0 flex-1">
+                            <div className="font-mono text-[12px] leading-snug font-medium break-all sm:text-[12.5px]">
+                              {fullKey}
+                            </div>
+                            <div className="text-muted-foreground mt-1 flex min-w-0 flex-wrap items-center gap-1.5 text-[11px]">
+                              <span className="text-foreground/75 font-medium">{providerName(c.provider)}</span>
+                              {c.isFree ? (
+                                <Badge tone="success" className="h-[18px] px-1.5 py-0 text-[10px]">
+                                  免费
+                                </Badge>
+                              ) : c.price > 0 ? (
+                                <Badge tone="warning" className="h-[18px] px-1.5 py-0 font-sans text-[10px] tabular-nums">
+                                  x{c.price.toLocaleString('zh-CN')}
+                                </Badge>
+                              ) : null}
+                              {c.disabled && (
+                                <Badge tone="neutral" className="h-[18px] px-1.5 py-0 text-[10px]">
+                                  已停用
+                                </Badge>
+                              )}
+                              {c.online === false && (
+                                <Badge tone="neutral" className="h-[18px] px-1.5 py-0 text-[10px]">
+                                  离线
+                                </Badge>
+                              )}
+                              {est && (
+                                <span className="font-sans tabular-nums" title={est.title}>
+                                  1亿 Token：{est.label}
+                                  {est.sublabel ? `（${est.sublabel}）` : ''}
+                                </span>
+                              )}
+                            </div>
                           </div>
                         </div>
-                        <div className="inline-flex shrink-0 overflow-hidden rounded-md border border-black/[0.08] divide-x divide-black/[0.08] dark:border-white/[0.1] dark:divide-white/[0.1]">
-                          <button
-                            type="button"
-                            disabled={idx === 0}
-                            onClick={() => moveItem(idx, 0)}
-                            title="置顶"
-                            aria-label={`置顶 ${candidateKey(c)}`}
-                            className="text-muted-foreground hover:text-foreground hover:bg-black/[0.04] dark:hover:bg-white/[0.06] inline-flex size-7 cursor-pointer items-center justify-center transition-colors active:scale-[0.96] disabled:cursor-not-allowed disabled:opacity-30"
-                          >
-                            <ArrowUpToLine className="size-3.5" strokeWidth={1.75} />
-                          </button>
-                          <button
-                            type="button"
-                            disabled={idx === 0}
-                            onClick={() => moveItem(idx, idx - 1)}
-                            title="上移"
-                            aria-label={`上移 ${candidateKey(c)}`}
-                            className="text-muted-foreground hover:text-foreground hover:bg-black/[0.04] dark:hover:bg-white/[0.06] inline-flex size-7 cursor-pointer items-center justify-center transition-colors active:scale-[0.96] disabled:cursor-not-allowed disabled:opacity-30"
-                          >
-                            <ArrowUp className="size-3.5" strokeWidth={1.75} />
-                          </button>
-                          <button
-                            type="button"
-                            disabled={idx === orderedCandidates.length - 1}
-                            onClick={() => moveItem(idx, idx + 1)}
-                            title="下移"
-                            aria-label={`下移 ${candidateKey(c)}`}
-                            className="text-muted-foreground hover:text-foreground hover:bg-black/[0.04] dark:hover:bg-white/[0.06] inline-flex size-7 cursor-pointer items-center justify-center transition-colors active:scale-[0.96] disabled:cursor-not-allowed disabled:opacity-30"
-                          >
-                            <ArrowDown className="size-3.5" strokeWidth={1.75} />
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => removeCandidate(idx)}
-                            title="从分组移除"
-                            aria-label={`移除 ${candidateKey(c)}`}
-                            className="text-muted-foreground hover:text-red-600 hover:bg-red-500/10 dark:hover:text-red-400 inline-flex size-7 cursor-pointer items-center justify-center transition-colors active:scale-[0.96]"
-                          >
-                            <X className="size-3.5" strokeWidth={1.75} />
-                          </button>
+
+                        <div className="flex shrink-0 items-center justify-end pl-7 sm:pl-0">
+                          <div className="inline-flex shrink-0 divide-x divide-black/[0.08] overflow-hidden rounded-lg border border-black/[0.08] bg-white shadow-2xs sm:rounded-md dark:divide-white/[0.1] dark:border-white/[0.1] dark:bg-zinc-900">
+                            <button
+                              type="button"
+                              disabled={idx === 0}
+                              onClick={() => moveItem(idx, 0)}
+                              title="置顶"
+                              aria-label={`置顶 ${fullKey}`}
+                              className="text-muted-foreground hover:text-foreground inline-flex h-8 w-9 cursor-pointer items-center justify-center transition-colors hover:bg-black/[0.04] active:scale-[0.96] disabled:cursor-not-allowed disabled:opacity-30 sm:size-7 dark:hover:bg-white/[0.06]"
+                            >
+                              <ArrowUpToLine className="size-3.5" strokeWidth={1.75} />
+                            </button>
+                            <button
+                              type="button"
+                              disabled={idx === 0}
+                              onClick={() => moveItem(idx, idx - 1)}
+                              title="上移"
+                              aria-label={`上移 ${fullKey}`}
+                              className="text-muted-foreground hover:text-foreground inline-flex h-8 w-9 cursor-pointer items-center justify-center transition-colors hover:bg-black/[0.04] active:scale-[0.96] disabled:cursor-not-allowed disabled:opacity-30 sm:size-7 dark:hover:bg-white/[0.06]"
+                            >
+                              <ArrowUp className="size-3.5" strokeWidth={1.75} />
+                            </button>
+                            <button
+                              type="button"
+                              disabled={idx === orderedCandidates.length - 1}
+                              onClick={() => moveItem(idx, idx + 1)}
+                              title="下移"
+                              aria-label={`下移 ${fullKey}`}
+                              className="text-muted-foreground hover:text-foreground inline-flex h-8 w-9 cursor-pointer items-center justify-center transition-colors hover:bg-black/[0.04] active:scale-[0.96] disabled:cursor-not-allowed disabled:opacity-30 sm:size-7 dark:hover:bg-white/[0.06]"
+                            >
+                              <ArrowDown className="size-3.5" strokeWidth={1.75} />
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => removeCandidate(idx)}
+                              title="从分组移除"
+                              aria-label={`移除 ${fullKey}`}
+                              className="text-muted-foreground inline-flex h-8 w-9 cursor-pointer items-center justify-center transition-colors hover:bg-red-500/10 hover:text-red-600 active:scale-[0.96] sm:size-7 dark:hover:text-red-400"
+                            >
+                              <X className="size-3.5" strokeWidth={1.75} />
+                            </button>
+                          </div>
                         </div>
                       </div>
                     )
@@ -785,12 +804,12 @@ export function AggregateOrderCard({ embedded = false, onSaved }: AggregateOrder
               )}
 
               {/* 添加渠道模型选择器 */}
-              <div className="space-y-2">
+              <div className="min-w-0 space-y-2">
                 <Button
                   type="button"
                   variant="outline"
                   size="sm"
-                  className="h-8 w-full justify-center text-xs active:scale-[0.98]"
+                  className="h-9 w-full justify-center text-xs active:scale-[0.98] sm:h-8"
                   onClick={() => setPickerOpen((v) => !v)}
                 >
                   {pickerOpen ? <X className="size-3.5" strokeWidth={1.75} /> : <Plus className="size-3.5" strokeWidth={1.75} />}
@@ -798,7 +817,7 @@ export function AggregateOrderCard({ embedded = false, onSaved }: AggregateOrder
                 </Button>
 
                 {pickerOpen && (
-                  <div className="space-y-2.5 rounded-xl border border-black/[0.08] bg-black/[0.015] p-3 dark:border-white/[0.1] dark:bg-white/[0.02]">
+                  <div className="min-w-0 space-y-2.5 rounded-xl border border-black/[0.08] bg-black/[0.015] p-3 dark:border-white/[0.1] dark:bg-white/[0.02]">
                     <div className="relative min-w-0">
                       <Search
                         className="text-muted-foreground pointer-events-none absolute top-1/2 left-2.5 size-3.5 -translate-y-1/2"
@@ -808,14 +827,14 @@ export function AggregateOrderCard({ embedded = false, onSaved }: AggregateOrder
                         value={pickerQuery}
                         onChange={(e) => setPickerQuery(e.target.value)}
                         placeholder="搜索任意渠道模型（如 deepseek / kimi / glm）"
-                        className="h-8 pr-7 pl-8 text-xs"
+                        className="h-9 pr-7 pl-8 text-[16px] sm:h-8 sm:text-xs"
                       />
                       {pickerQuery && (
                         <button
                           type="button"
                           onClick={() => setPickerQuery('')}
                           aria-label="清空搜索"
-                          className="text-muted-foreground hover:text-foreground absolute top-1/2 right-2 -translate-y-1/2 cursor-pointer"
+                          className="text-muted-foreground hover:text-foreground absolute top-1/2 right-2 -translate-y-1/2 cursor-pointer p-1"
                         >
                           <X className="size-3.5" strokeWidth={1.75} />
                         </button>
@@ -827,7 +846,7 @@ export function AggregateOrderCard({ embedded = false, onSaved }: AggregateOrder
                         type="button"
                         onClick={() => setPickerProvider('')}
                         className={cn(
-                          'h-6 cursor-pointer rounded-md px-2 text-[11px] font-medium transition-colors',
+                          'h-7 cursor-pointer rounded-md px-2.5 text-[11px] font-medium transition-colors sm:h-6 sm:px-2',
                           pickerProvider === ''
                             ? 'bg-[#1D1D1F] text-white dark:bg-zinc-100 dark:text-[#09090B]'
                             : 'bg-black/[0.05] text-muted-foreground hover:text-foreground dark:bg-white/[0.06]',
@@ -841,7 +860,7 @@ export function AggregateOrderCard({ embedded = false, onSaved }: AggregateOrder
                           type="button"
                           onClick={() => setPickerProvider(pickerProvider === pid ? '' : pid)}
                           className={cn(
-                            'h-6 cursor-pointer rounded-md px-2 text-[11px] font-medium transition-colors',
+                            'h-7 cursor-pointer rounded-md px-2.5 text-[11px] font-medium transition-colors sm:h-6 sm:px-2',
                             pickerProvider === pid
                               ? 'bg-[#1D1D1F] text-white dark:bg-zinc-100 dark:text-[#09090B]'
                               : 'bg-black/[0.05] text-foreground/80 hover:bg-black/[0.09] dark:bg-white/[0.06]',
@@ -853,7 +872,7 @@ export function AggregateOrderCard({ embedded = false, onSaved }: AggregateOrder
                       ))}
                     </div>
 
-                    <div className="max-h-60 divide-y divide-black/[0.05] overflow-y-auto rounded-lg border border-black/[0.06] bg-white dark:divide-white/[0.06] dark:border-white/[0.07] dark:bg-[#121215] [&::-webkit-scrollbar]:hidden">
+                    <div className="max-h-64 divide-y divide-black/[0.05] overflow-y-auto overscroll-contain rounded-lg border border-black/[0.06] bg-white dark:divide-white/[0.06] dark:border-white/[0.07] dark:bg-[#121215]">
                       {filteredAvailable.length === 0 ? (
                         <div className="text-muted-foreground px-3 py-4 text-center text-xs">
                           没有匹配的可用渠道模型
@@ -880,34 +899,41 @@ export function AggregateOrderCard({ embedded = false, onSaved }: AggregateOrder
                               disabled={added}
                               onClick={() => addCandidate(m)}
                               className={cn(
-                                'flex w-full min-w-0 cursor-pointer items-center justify-between gap-2 px-3 py-2 text-left transition-colors',
+                                'flex w-full min-w-0 cursor-pointer items-start justify-between gap-2 px-3 py-2.5 text-left transition-colors sm:items-center sm:py-2',
                                 added
                                   ? 'cursor-default opacity-50'
                                   : 'hover:bg-black/[0.03] dark:hover:bg-white/[0.04]',
                               )}
                             >
-                              <div className="flex min-w-0 flex-1 items-center gap-2">
-                                <ProviderAvatar id={m.provider} name={providerName(m.provider)} size="sm" />
+                              <div className="flex min-w-0 flex-1 items-start gap-2 sm:items-center">
+                                <div className="mt-0.5 shrink-0 sm:mt-0">
+                                  <ProviderAvatar id={m.provider} name={providerName(m.provider)} size="sm" />
+                                </div>
                                 <div className="min-w-0 flex-1">
-                                  <div className="flex min-w-0 flex-wrap items-center gap-1.5">
-                                    <span className="truncate font-mono text-[11.5px] font-medium">{id}</span>
+                                  <div className="font-mono text-[12px] leading-snug font-medium break-all">
+                                    {id}
+                                  </div>
+                                  <div className="text-muted-foreground mt-1 flex flex-wrap items-center gap-1.5 text-[10.5px]">
+                                    <span>{providerName(m.provider)}</span>
                                     {m.isFree ? (
-                                      <Badge tone="success" className="px-1.5 py-0 text-[10px]">免费</Badge>
+                                      <Badge tone="success" className="h-[18px] px-1.5 py-0 text-[10px]">
+                                        免费
+                                      </Badge>
                                     ) : m.price > 0 ? (
-                                      <Badge tone="warning" className="px-1.5 py-0 font-sans text-[10px] tabular-nums">
+                                      <Badge tone="warning" className="h-[18px] px-1.5 py-0 font-sans text-[10px] tabular-nums">
                                         x{m.price.toLocaleString('zh-CN')}
                                       </Badge>
                                     ) : null}
+                                    {est && (
+                                      <span className="font-sans tabular-nums">
+                                        1亿 Token：{est.label}
+                                        {est.sublabel ? `（${est.sublabel}）` : ''}
+                                      </span>
+                                    )}
                                   </div>
-                                  {est && (
-                                    <div className="text-muted-foreground font-sans text-[10.5px] tabular-nums">
-                                      1亿 Token：{est.label}
-                                      {est.sublabel ? `（${est.sublabel}）` : ''}
-                                    </div>
-                                  )}
                                 </div>
                               </div>
-                              <span className="text-muted-foreground inline-flex shrink-0 items-center gap-1 text-[11px] font-medium">
+                              <span className="text-muted-foreground mt-0.5 inline-flex shrink-0 items-center gap-1 text-[11px] font-medium sm:mt-0">
                                 {added ? (
                                   <>
                                     <Check className="size-3.5 text-[#30D158]" strokeWidth={2} />
@@ -931,8 +957,14 @@ export function AggregateOrderCard({ embedded = false, onSaved }: AggregateOrder
             </div>
           )}
 
-          <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
-            <span className="text-muted-foreground text-xs">
+          <div
+            className={cn(
+              'flex min-w-0 flex-wrap items-center justify-between gap-2 pt-1',
+              embedded &&
+                'sticky bottom-0 z-10 border-t border-black/[0.06] bg-white/92 pt-2.5 pb-1 backdrop-blur-md dark:border-white/[0.07] dark:bg-[#121215]/92',
+            )}
+          >
+            <span className="text-muted-foreground min-w-0 flex-1 text-xs leading-relaxed break-words">
               支持新建/删除分组及任意渠道模型的增删与拖拽排序，保存后双分片即时生效。
             </span>
             {embedded && (
@@ -941,7 +973,7 @@ export function AggregateOrderCard({ embedded = false, onSaved }: AggregateOrder
                 size="sm"
                 disabled={!dirty || save.isPending}
                 onClick={handleSave}
-                className="bg-[#0071E3] text-white hover:bg-[#0077ED] active:scale-[0.98] transition-all duration-150"
+                className="shrink-0 bg-[#0071E3] text-white transition-all duration-150 hover:bg-[#0077ED] active:scale-[0.98]"
               >
                 {save.isPending ? <Loader2 className="animate-spin" strokeWidth={1.75} /> : <Save strokeWidth={1.75} />}
                 保存配置
@@ -957,7 +989,7 @@ export function AggregateOrderCard({ embedded = false, onSaved }: AggregateOrder
 
   return (
     <Card className="min-w-0">
-      <CardHeader className="flex flex-row items-start justify-between gap-3">
+      <CardHeader className="flex flex-col items-stretch justify-between gap-3 sm:flex-row sm:items-start">
         <div className="flex min-w-0 items-start gap-3">
           <span className="bg-primary/10 text-primary inline-flex size-9 shrink-0 items-center justify-center rounded-xl">
             <Sparkles className="size-4" strokeWidth={1.75} />
@@ -974,7 +1006,7 @@ export function AggregateOrderCard({ embedded = false, onSaved }: AggregateOrder
           size="sm"
           disabled={!dirty || save.isPending}
           onClick={handleSave}
-          className="shrink-0 bg-[#0071E3] text-white hover:bg-[#0077ED] active:scale-[0.98] transition-all duration-150"
+          className="shrink-0 self-end bg-[#0071E3] text-white transition-all duration-150 hover:bg-[#0077ED] active:scale-[0.98] sm:self-auto"
         >
           {save.isPending ? <Loader2 className="animate-spin" strokeWidth={1.75} /> : <Save strokeWidth={1.75} />}
           保存配置

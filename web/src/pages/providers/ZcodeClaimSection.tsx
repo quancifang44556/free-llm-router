@@ -242,8 +242,8 @@ export function ZcodeClaimSection({ accounts }: { accounts: Account[] }) {
   if (!selected) return null
 
   return (
-    <div className="px-6 pt-5">
-      <div className="rounded-xl border bg-card/50 p-4">
+    <div className="min-w-0 px-4 pt-5 sm:px-6">
+      <div className="min-w-0 rounded-xl border bg-card/50 p-3.5 sm:p-4">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex min-w-0 items-center gap-2 text-[13px] font-medium">
             <Gift className="text-muted-foreground size-4 shrink-0" strokeWidth={1.75} />
@@ -289,32 +289,34 @@ export function ZcodeClaimSection({ accounts }: { accounts: Account[] }) {
         {error && (
           <div className="text-danger bg-danger/5 border-danger/25 mt-3 flex items-start gap-2 rounded-lg border px-3 py-2 text-xs leading-relaxed">
             <AlertTriangle className="mt-0.5 size-3.5 shrink-0" strokeWidth={1.75} />
-            <span className="min-w-0 break-words">{error}</span>
+            <span className="min-w-0 flex-1 break-words [overflow-wrap:anywhere]">{error}</span>
           </div>
         )}
 
         {data && (
-          <div className="mt-3 space-y-3">
+          <div className="mt-3 min-w-0 space-y-3">
             {data.warnings.length > 0 && (
-              <div className="text-muted-foreground bg-muted/60 rounded-lg px-3 py-2 text-xs leading-relaxed">
+              <div className="text-muted-foreground bg-muted/60 rounded-lg px-3 py-2 text-xs leading-relaxed break-words [overflow-wrap:anywhere]">
                 {data.warnings.join('；')}
               </div>
             )}
 
             {data.claimable.length > 0 ? (
               <div className="space-y-2">
-                <div className="text-muted-foreground text-xs">可领取额度卡（{data.claimable.length}）</div>
+                <div className="text-muted-foreground font-sans text-xs tabular-nums">
+                  可领取额度卡（{data.claimable.length}）
+                </div>
                 {data.claimable.map((plan) => {
                   const busy = claimingPlanId === plan.planId
                   const expiry = formatExpiry(plan.endsAt)
                   return (
-                    <div key={plan.planId} className="rounded-lg border bg-background p-3">
+                    <div key={plan.planId} className="min-w-0 rounded-lg border bg-background p-3">
                       <div className="flex flex-wrap items-start justify-between gap-2">
                         <div className="min-w-0 flex-1">
-                          <div className="truncate text-[13px] font-medium">
+                          <div className="text-[13px] font-medium break-words">
                             {plan.campaignTitle || plan.name || plan.planId}
                           </div>
-                          <div className="text-muted-foreground mt-0.5 truncate font-mono text-[11px]" title={plan.planId}>
+                          <div className="text-muted-foreground mt-0.5 font-mono text-[11px] break-all" title={plan.planId}>
                             {plan.planId}
                           </div>
                         </div>
@@ -335,30 +337,36 @@ export function ZcodeClaimSection({ accounts }: { accounts: Account[] }) {
                       {plan.grants.length > 0 && (
                         <div className="mt-2 flex flex-wrap gap-1.5">
                           {plan.grants.map((g, i) => (
-                            <Badge key={`${plan.planId}-g-${i}`} tone="info" className="text-[11px]">
+                            <Badge
+                              key={`${plan.planId}-g-${i}`}
+                              tone="info"
+                              className="max-w-full font-sans text-[11px] break-words whitespace-normal tabular-nums"
+                            >
                               {g.formatted}
                             </Badge>
                           ))}
                         </div>
                       )}
                       {expiry && (
-                        <div className="text-muted-foreground mt-1.5 text-[11px]">活动截止：{expiry}</div>
+                        <div className="text-muted-foreground mt-1.5 font-sans text-[11px] tabular-nums">
+                          活动截止：{expiry}
+                        </div>
                       )}
                     </div>
                   )
                 })}
               </div>
             ) : (
-              <div className="text-muted-foreground rounded-lg border border-dashed px-3 py-3 text-center text-xs">
+              <div className="text-muted-foreground rounded-lg border border-dashed px-3 py-3 text-center text-xs leading-relaxed">
                 当前账号暂无待领取额度卡（可能今日已领，或上游暂未向该账号投放活动）。
               </div>
             )}
 
             {data.active.length > 0 && (
               <div className="space-y-1.5">
-                <div className="text-muted-foreground flex items-center gap-1.5 text-xs">
-                  <CheckCircle2 className="text-success size-3.5" strokeWidth={1.75} />
-                  已生效套餐（{data.active.length}）
+                <div className="text-muted-foreground flex items-center gap-1.5 font-sans text-xs tabular-nums">
+                  <CheckCircle2 className="text-success size-3.5 shrink-0" strokeWidth={1.75} />
+                  <span>已生效套餐（{data.active.length}）</span>
                 </div>
                 <div className="space-y-1.5">
                   {data.active.map((ap) => {
@@ -366,15 +374,32 @@ export function ZcodeClaimSection({ accounts }: { accounts: Account[] }) {
                     return (
                       <div
                         key={ap.userPlanId || ap.planId}
-                        className="flex flex-wrap items-center justify-between gap-2 rounded-lg bg-muted/50 px-3 py-2 text-xs"
+                        className="min-w-0 rounded-lg border border-black/[0.05] bg-muted/50 px-3 py-2.5 text-xs dark:border-white/[0.06]"
                       >
-                        <div className="min-w-0 flex-1">
-                          <span className="font-medium">{ap.name || ap.planId}</span>
-                          {expiry && <span className="text-muted-foreground ml-2">至 {expiry}</span>}
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div className="min-w-0 flex-1">
+                            <span className="font-medium break-words">{ap.name || ap.planId}</span>
+                            {expiry && (
+                              <span className="text-muted-foreground ml-2 font-sans tabular-nums">至 {expiry}</span>
+                            )}
+                          </div>
+                          <Badge tone="success" className={cn('shrink-0 text-[10.5px]')}>
+                            {ap.status || 'active'}
+                          </Badge>
                         </div>
-                        <Badge tone="neutral" className={cn('shrink-0 text-[10.5px]')}>
-                          {ap.status || 'active'}
-                        </Badge>
+                        {ap.grants && ap.grants.length > 0 && (
+                          <div className="mt-2 flex flex-wrap gap-1.5">
+                            {ap.grants.map((g, i) => (
+                              <Badge
+                                key={`${ap.userPlanId || ap.planId}-ag-${i}`}
+                                tone="info"
+                                className="max-w-full font-sans text-[11px] break-words whitespace-normal tabular-nums"
+                              >
+                                {g.formatted || `${g.name} · ${g.units} Token`}
+                              </Badge>
+                            ))}
+                          </div>
+                        )}
                       </div>
                     )
                   })}
@@ -384,7 +409,7 @@ export function ZcodeClaimSection({ accounts }: { accounts: Account[] }) {
           </div>
         )}
 
-        <p className="text-muted-foreground mt-3 text-[11.5px] leading-relaxed">
+        <p className="text-muted-foreground mt-3 text-[11.5px] leading-relaxed break-words">
           点击「验证并领取」会在本机浏览器弹出阿里云安全验证框，验证通过后自动提交领卡并刷新余额。若因网络/浏览器环境触发 F008 风控，可直接在官方 ZCode 桌面端登录该账号领取，再回来点「刷新余额」。
         </p>
       </div>

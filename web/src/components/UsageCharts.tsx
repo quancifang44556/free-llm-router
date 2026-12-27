@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
-import { fmtInt } from '@/lib/utils'
+import { fmtCompact, fmtInt } from '@/lib/utils'
 
 export interface UsageBarDatum {
   label: string
@@ -161,10 +161,15 @@ function buildMonotonePath(points: Point[], topY: number, baseY: number): string
   return path
 }
 
+/** 格式化 Y 轴刻度：过万使用紧凑单位，避免 390px 窄屏左侧刻度吃掉柱状图主空间。 */
+function formatAxisTick(tick: number): string {
+  return tick >= 10_000 ? fmtCompact(tick) : String(tick)
+}
+
 /** 根据激活索引在数据中的位置决定 Tooltip 左右翻转，防止容器边缘裁切。 */
 function tooltipStyle(anchorX: number, width: number, index: number, total: number) {
   const flipLeft = total > 1 && index / total >= 0.5
-  const maxOffset = Math.max(6, width - 136)
+  const maxOffset = Math.max(6, width - 156)
   if (flipLeft) {
     return {
       right: `${clamp(width - anchorX + 10, 6, maxOffset)}px`,
@@ -195,9 +200,9 @@ export function UsageBarChart({ data }: { data: UsageBarDatum[] }) {
     }
 
     const scale = buildNiceScale(maxTotal, 4)
-    const maxTickLen = String(scale.max).length
-    const padLeft = Math.max(30, maxTickLen * 7 + 14)
-    const padRight = 12
+    const maxTickLen = Math.max(...scale.ticks.map((t) => formatAxisTick(t).length), 1)
+    const padLeft = Math.max(28, maxTickLen * 6.5 + 12)
+    const padRight = 16
     const padTop = 10
     const padBottom = 26
     const innerW = Math.max(1, width - padLeft - padRight)
@@ -205,7 +210,7 @@ export function UsageBarChart({ data }: { data: UsageBarDatum[] }) {
     const baseY = padTop + innerH
     const slotW = data.length > 0 ? innerW / data.length : innerW
     const barW = Math.min(44, Math.max(2, slotW * 0.72))
-    const labelStep = computeLabelStep(data.length, innerW, Math.max(40, maxLabelLen * 7 + 14))
+    const labelStep = computeLabelStep(data.length, innerW, Math.max(42, maxLabelLen * 7 + 16))
 
     return { width, height, padLeft, padRight, padTop, padBottom, innerW, innerH, baseY, slotW, barW, scale, labelStep }
   }, [data, size.height, size.width])
@@ -225,7 +230,7 @@ export function UsageBarChart({ data }: { data: UsageBarDatum[] }) {
   return (
     <div
       ref={ref}
-      className="relative h-full w-full min-w-0 select-none"
+      className="relative h-full w-full min-w-0 overflow-hidden select-none"
       onPointerMove={(e) => {
         if (e.pointerType === 'touch') return
         setActiveIdx(resolveIndex(e.clientX))
@@ -251,8 +256,8 @@ export function UsageBarChart({ data }: { data: UsageBarDatum[] }) {
           return (
             <g key={tick}>
               <line x1={layout.padLeft} x2={layout.padLeft + layout.innerW} y1={y} y2={y} stroke="var(--border)" strokeWidth={1} />
-              <text x={layout.padLeft - 8} y={y + 3.5} textAnchor="end" fontSize={11} fill="var(--muted-foreground)" className="tabular">
-                {tick}
+              <text x={layout.padLeft - 8} y={y + 3.5} textAnchor="end" fontSize={11} fill="var(--muted-foreground)" className="tabular font-sans tabular-nums">
+                {formatAxisTick(tick)}
               </text>
             </g>
           )
@@ -297,7 +302,7 @@ export function UsageBarChart({ data }: { data: UsageBarDatum[] }) {
                   textAnchor="middle"
                   fontSize={11}
                   fill="var(--muted-foreground)"
-                  className="tabular"
+                  className="tabular font-sans tabular-nums"
                 >
                   {d.label}
                 </text>
@@ -316,12 +321,12 @@ export function UsageBarChart({ data }: { data: UsageBarDatum[] }) {
           <div className="text-muted-foreground flex items-center gap-2">
             <span className="size-2 shrink-0 rounded-sm" style={{ background: 'var(--chart-1)' }} />
             <span>成功</span>
-            <span className="tabular text-foreground ml-auto pl-4 font-medium">{fmtInt(safeNonNeg(activeItem.ok))}</span>
+            <span className="tabular text-foreground ml-auto pl-4 font-sans font-medium tabular-nums">{fmtInt(safeNonNeg(activeItem.ok))}</span>
           </div>
           <div className="text-muted-foreground flex items-center gap-2">
             <span className="size-2 shrink-0 rounded-sm" style={{ background: 'var(--danger)' }} />
             <span>失败</span>
-            <span className="tabular text-foreground ml-auto pl-4 font-medium">{fmtInt(safeNonNeg(activeItem.failed))}</span>
+            <span className="tabular text-foreground ml-auto pl-4 font-sans font-medium tabular-nums">{fmtInt(safeNonNeg(activeItem.failed))}</span>
           </div>
         </div>
       )}
@@ -337,8 +342,8 @@ export function UsageAreaChart({ data }: { data: UsageAreaDatum[] }) {
   const layout = useMemo(() => {
     const width = Math.max(120, size.width)
     const height = Math.max(80, size.height)
-    const padLeft = 12
-    const padRight = 12
+    const padLeft = 14
+    const padRight = 14
     const padTop = 10
     const padBottom = 8
     const innerW = Math.max(1, width - padLeft - padRight)
@@ -397,7 +402,7 @@ export function UsageAreaChart({ data }: { data: UsageAreaDatum[] }) {
   return (
     <div
       ref={ref}
-      className="relative h-full w-full min-w-0 select-none"
+      className="relative h-full w-full min-w-0 overflow-hidden select-none"
       onPointerMove={(e) => {
         if (e.pointerType === 'touch') return
         setActiveIdx(resolveIndex(e.clientX))
@@ -459,7 +464,7 @@ export function UsageAreaChart({ data }: { data: UsageAreaDatum[] }) {
           <div className="text-muted-foreground flex items-center gap-2">
             <span className="size-2 shrink-0 rounded-sm" style={{ background: 'var(--chart-2)' }} />
             <span>Token</span>
-            <span className="tabular text-foreground ml-auto pl-4 font-medium">{fmtInt(safeNonNeg(activeItem.tokens))}</span>
+            <span className="tabular text-foreground ml-auto pl-4 font-sans font-medium tabular-nums">{fmtInt(safeNonNeg(activeItem.tokens))}</span>
           </div>
         </div>
       )}

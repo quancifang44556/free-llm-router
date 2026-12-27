@@ -179,10 +179,12 @@ export function LoginFlow({ provider }: { provider: Provider }) {
 
   if (phase.kind === 'done')
     return (
-      <div className="flex flex-col items-center rounded-lg border px-4 py-6 text-center">
-        <CheckCircle2 className="text-success size-8" />
+      <div className="flex min-w-0 flex-col items-center rounded-lg border px-4 py-6 text-center">
+        <CheckCircle2 className="text-success size-8 shrink-0" />
         <div className="mt-2 font-medium">登录成功</div>
-        <div className="text-muted-foreground mt-0.5 text-[13px]">{phase.who} 已加入账号池</div>
+        <div className="text-muted-foreground mt-0.5 max-w-full text-[13px] break-words [overflow-wrap:anywhere]">
+          {phase.who} 已加入账号池
+        </div>
         <Button variant="outline" size="sm" className="mt-4" onClick={reset}>
           再添加一个
         </Button>
@@ -191,11 +193,11 @@ export function LoginFlow({ provider }: { provider: Provider }) {
 
   if (phase.kind === 'failed')
     return (
-      <div className="border-danger/30 bg-danger/5 rounded-lg border px-4 py-4">
+      <div className="border-danger/30 bg-danger/5 min-w-0 rounded-lg border px-4 py-4">
         <div className="text-danger flex items-center gap-2 text-[13px] font-medium">
-          <XCircle className="size-4" /> 登录没有完成
+          <XCircle className="size-4 shrink-0" /> 登录没有完成
         </div>
-        <p className="text-muted-foreground mt-1 text-[13px] break-words">{phase.message}</p>
+        <p className="text-muted-foreground mt-1 text-[13px] break-words [overflow-wrap:anywhere]">{phase.message}</p>
         <p className="text-muted-foreground mt-1 text-xs">可以重试，或改用下面的「粘贴凭据导入」。</p>
         <Button variant="outline" size="sm" className="mt-3" onClick={reset}>
           <RotateCcw /> 重新开始
@@ -309,58 +311,92 @@ function WaitingPrompt({
   const qrSvg = start.qrSvg ? 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(start.qrSvg) : ''
 
   return (
-    <div className="rounded-lg border p-4">
+    <div className="min-w-0 overflow-hidden rounded-lg border p-4">
       {start.userCode ? (
         <>
-          <p className="text-[13px]">打开授权页面，输入下面的代码完成授权：</p>
-          <div className="mt-3 flex items-center gap-2">
-            <code className="bg-muted rounded-md px-3 py-1.5 font-mono text-lg font-semibold tracking-[0.2em] select-all">{start.userCode}</code>
-            <Button variant="ghost" size="icon-sm" aria-label="复制代码" onClick={() => copy(start.userCode!, '代码')}>
+          <p className="text-[13px] break-words">打开授权页面，输入下面的代码完成授权：</p>
+          <div className="mt-3 flex min-w-0 flex-wrap items-center gap-2">
+            <code className="bg-muted max-w-full rounded-md px-3 py-1.5 font-mono text-base font-semibold tracking-[0.16em] break-all select-all sm:text-lg sm:tracking-[0.2em]">{start.userCode}</code>
+            <Button variant="ghost" size="icon-sm" className="shrink-0" aria-label="复制代码" onClick={() => copy(start.userCode!, '代码')}>
               <Copy />
             </Button>
           </div>
           {verify && (
-            <a href={verify} target="_blank" rel="noreferrer noopener" className={buttonClass('default', 'sm', 'mt-3')}>
-              <ExternalLink /> 打开授权页面
-            </a>
+            <div className="mt-3 flex min-w-0 flex-wrap items-center gap-2">
+              <a href={verify} target="_blank" rel="noreferrer noopener" className={buttonClass('default', 'sm')}>
+                <ExternalLink /> 打开授权页面
+              </a>
+              <Button variant="outline" size="sm" onClick={() => copy(verify, '授权链接')}>
+                <Copy /> 复制链接
+              </Button>
+            </div>
           )}
-          <p className="text-muted-foreground mt-2 text-xs">链接里已带上代码时直接确认即可，否则手动输入上面的代码。</p>
+          {verify && (
+            <div className="text-muted-foreground/85 bg-muted/50 mt-2 rounded-md px-2.5 py-1.5 font-mono text-[11px] leading-snug break-all">
+              {verify}
+            </div>
+          )}
+          <p className="text-muted-foreground mt-2 text-xs leading-relaxed break-words">
+            链接里已带上代码时直接确认即可，否则手动输入上面的代码。
+          </p>
         </>
       ) : qrImg || qrSvg ? (
         <>
-          <p className="text-[13px]">
+          <p className="text-[13px] break-words">
             {providerId === 'doubaowork' ? '用豆包 App 或抖音 App 扫描下方二维码完成授权：' : '用微信扫描下方二维码完成授权：'}
           </p>
-          <div className="mt-3 inline-block rounded-lg border bg-white p-2">
-            <img src={qrImg || qrSvg} alt="登录二维码" width={180} height={180} referrerPolicy="no-referrer" />
+          <div className="mt-3 inline-flex max-w-full items-center justify-center rounded-lg border bg-white p-2">
+            <img
+              src={qrImg || qrSvg}
+              alt="登录二维码"
+              width={180}
+              height={180}
+              className="h-auto max-w-full"
+              referrerPolicy="no-referrer"
+            />
           </div>
           {qrLink && (
-            <a href={qrLink} target="_blank" rel="noreferrer noopener" className="text-primary mt-1 block text-xs hover:underline">
+            <a
+              href={qrLink}
+              target="_blank"
+              rel="noreferrer noopener"
+              className="text-primary mt-1.5 block text-xs break-all hover:underline"
+            >
               二维码显示不出来？点这里打开
             </a>
           )}
         </>
       ) : (
         <>
-          <p className="text-[13px]">在浏览器里打开授权页面，登录并确认授权：</p>
+          <p className="text-[13px] break-words">在浏览器里打开授权页面，登录并确认授权：</p>
           {auth && (
-            <div className="mt-3 flex flex-wrap items-center gap-2">
-              <a href={auth} target="_blank" rel="noreferrer noopener" className={buttonClass('default', 'sm')}>
-                <ExternalLink /> 打开授权页面
-              </a>
-              <Button variant="outline" size="sm" onClick={() => copy(auth, '授权链接')}>
-                <Copy /> 复制链接
-              </Button>
-            </div>
+            <>
+              <div className="mt-3 flex flex-wrap items-center gap-2">
+                <a href={auth} target="_blank" rel="noreferrer noopener" className={buttonClass('default', 'sm')}>
+                  <ExternalLink /> 打开授权页面
+                </a>
+                <Button variant="outline" size="sm" onClick={() => copy(auth, '授权链接')}>
+                  <Copy /> 复制链接
+                </Button>
+              </div>
+              <div className="text-muted-foreground/85 bg-muted/50 mt-2.5 rounded-md px-2.5 py-1.5 font-mono text-[11px] leading-snug break-all">
+                {auth}
+              </div>
+            </>
           )}
-          {CALLBACK_HINT[providerId] && <p className="text-muted-foreground mt-2 text-xs">{CALLBACK_HINT[providerId]}</p>}
+          {CALLBACK_HINT[providerId] && (
+            <p className="text-muted-foreground mt-2 text-xs leading-relaxed break-words [overflow-wrap:anywhere]">
+              {CALLBACK_HINT[providerId]}
+            </p>
+          )}
         </>
       )}
-      <div className="mt-4 flex items-center justify-between gap-3 border-t pt-3">
-        <span className="text-muted-foreground flex items-center gap-2 text-[13px]">
-          <Loader2 className="size-3.5 animate-spin" /> {message}
+      <div className="mt-4 flex flex-wrap items-center justify-between gap-3 border-t pt-3">
+        <span className="text-muted-foreground flex min-w-0 flex-1 items-center gap-2 text-[13px]">
+          <Loader2 className="size-3.5 shrink-0 animate-spin" />
+          <span className="min-w-0 break-words [overflow-wrap:anywhere]">{message}</span>
         </span>
-        <Button variant="ghost" size="sm" onClick={onCancel}>
+        <Button variant="ghost" size="sm" className="shrink-0" onClick={onCancel}>
           取消
         </Button>
       </div>
@@ -409,9 +445,9 @@ function LoomySms({ onDone, onCancel }: { onDone: (who: string) => void; onCance
   }
 
   return (
-    <div className="space-y-3 rounded-lg border p-4">
+    <div className="min-w-0 space-y-3 rounded-lg border p-4">
       <p className="text-[13px]">讯飞（Loomy）用短信验证码登录。</p>
-      <div className="flex gap-2">
+      <div className="flex min-w-0 gap-2">
         <Input
           type="tel"
           inputMode="numeric"
@@ -420,22 +456,31 @@ function LoomySms({ onDone, onCancel }: { onDone: (who: string) => void; onCance
           value={phone}
           disabled={!!state}
           onChange={(e) => setPhone(e.target.value)}
+          className="min-w-0 flex-1 text-base sm:text-[13px]"
         />
-        <Button variant="outline" disabled={busy || !!state || !/^1\d{10}$/.test(phone.trim())} onClick={send}>
+        <Button variant="outline" className="shrink-0" disabled={busy || !!state || !/^1\d{10}$/.test(phone.trim())} onClick={send}>
           发送验证码
         </Button>
       </div>
       {state && (
-        <div className="flex gap-2">
-          <Input inputMode="numeric" maxLength={8} placeholder="短信验证码" value={code} autoFocus onChange={(e) => setCode(e.target.value)} />
-          <Button disabled={busy || !code.trim()} onClick={submit}>
+        <div className="flex min-w-0 gap-2">
+          <Input
+            inputMode="numeric"
+            maxLength={8}
+            placeholder="短信验证码"
+            value={code}
+            autoFocus
+            onChange={(e) => setCode(e.target.value)}
+            className="min-w-0 flex-1 text-base sm:text-[13px]"
+          />
+          <Button className="shrink-0" disabled={busy || !code.trim()} onClick={submit}>
             {busy && <Loader2 className="animate-spin" />}登录
           </Button>
         </div>
       )}
-      <div className="flex items-center justify-between">
-        <span className="text-muted-foreground text-xs">{msg}</span>
-        <Button variant="ghost" size="sm" onClick={onCancel}>
+      <div className="flex items-center justify-between gap-2">
+        <span className="text-muted-foreground min-w-0 flex-1 text-xs break-words [overflow-wrap:anywhere]">{msg}</span>
+        <Button variant="ghost" size="sm" className="shrink-0" onClick={onCancel}>
           返回
         </Button>
       </div>
@@ -467,26 +512,41 @@ function LoomyBind({ state, nickname, onDone, onCancel }: { state: string; nickn
     }
   }
   return (
-    <div className="space-y-3 rounded-lg border p-4">
-      <p className="text-[13px]">
+    <div className="min-w-0 space-y-3 rounded-lg border p-4">
+      <p className="text-[13px] break-words">
         {nickname ? `微信「${nickname}」` : '这个微信号'}
         还没绑定手机号，填写手机号完成绑定：
       </p>
-      <div className="flex gap-2">
-        <Input type="tel" inputMode="numeric" maxLength={11} placeholder="11 位手机号" value={phone} onChange={(e) => setPhone(e.target.value)} />
-        <Button variant="outline" disabled={busy || !/^1\d{10}$/.test(phone.trim())} onClick={() => call('send')}>
+      <div className="flex min-w-0 gap-2">
+        <Input
+          type="tel"
+          inputMode="numeric"
+          maxLength={11}
+          placeholder="11 位手机号"
+          value={phone}
+          onChange={(e) => setPhone(e.target.value)}
+          className="min-w-0 flex-1 text-base sm:text-[13px]"
+        />
+        <Button variant="outline" className="shrink-0" disabled={busy || !/^1\d{10}$/.test(phone.trim())} onClick={() => call('send')}>
           发送验证码
         </Button>
       </div>
-      <div className="flex gap-2">
-        <Input inputMode="numeric" maxLength={8} placeholder="短信验证码" value={code} onChange={(e) => setCode(e.target.value)} />
-        <Button disabled={busy || !sent || !code.trim()} onClick={() => call('check')}>
+      <div className="flex min-w-0 gap-2">
+        <Input
+          inputMode="numeric"
+          maxLength={8}
+          placeholder="短信验证码"
+          value={code}
+          onChange={(e) => setCode(e.target.value)}
+          className="min-w-0 flex-1 text-base sm:text-[13px]"
+        />
+        <Button className="shrink-0" disabled={busy || !sent || !code.trim()} onClick={() => call('check')}>
           完成绑定
         </Button>
       </div>
-      <div className="flex items-center justify-between">
-        <span className="text-muted-foreground text-xs">{msg}</span>
-        <Button variant="ghost" size="sm" onClick={onCancel}>
+      <div className="flex items-center justify-between gap-2">
+        <span className="text-muted-foreground min-w-0 flex-1 text-xs break-words [overflow-wrap:anywhere]">{msg}</span>
+        <Button variant="ghost" size="sm" className="shrink-0" onClick={onCancel}>
           取消
         </Button>
       </div>

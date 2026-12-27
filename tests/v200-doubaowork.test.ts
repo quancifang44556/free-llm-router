@@ -813,3 +813,525 @@ test('DoubaoWork: STREAM_ERROR 帧精准映射为对应 ProviderError，父块 1
   assert.ok(raw.includes('"reasoning_content":"子思考片段"'))
   assert.ok(raw.includes('"content":"最终答案"'))
 })
+
+test('🔴 DoubaoWork: Cloudflare Workers 严格 fetch 兼容性（全面禁用 redirect: error）', async () => {
+  // 静态源码硬断言（剥除注释后）：豆包与媒体路由绝不再出现 Workers 默认报错的 redirect: 'error'
+  const { readFileSync } = await import('node:fs')
+  const stripComments = (src: string): string =>
+    src.replace(/\/\*[\s\S]*?\*\//g, '').replace(/^\s*\/\/.*$/gm, '')
+  const doubaoCode = stripComments(readFileSync('src/providers/doubaowork.ts', 'utf8'))
+  const mediaCode = stripComments(readFileSync('src/gateway/media-router.ts', 'utf8'))
+  const indexCode = stripComments(readFileSync('src/index.ts', 'utf8'))
+  assert.equal(/redirect\s*:\s*['"]error['"]/.test(doubaoCode), false, 'doubaowork.ts 代码中不得残留 redirect: error')
+  assert.equal(/redirect\s*:\s*['"]error['"]/.test(mediaCode), false, 'media-router.ts 代码中不得残留 redirect: error')
+  assert.equal(/redirect\s*:\s*['"]error['"]/.test(indexCode), false, 'index.ts 代码中不得残留 redirect: error')
+
+  // 模拟未开启 fetch_redirect_error 的 Cloudflare Workers fetch 行为
+  const strictWorkersFetch = async (
+    handler: (url: string, init?: RequestInit) => Response | Promise<Response>,
+  ): Promise<typeof fetch> => {
+    return (async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (init?.redirect === 'error') {
+        throw new TypeError(
+          'Invalid redirect value. Use "follow" or "manual". To use "error", enable the fetch_redirect_error compatibility flag.',
+        )
+      }
+      return handler(String(input), init)
+    }) as typeof fetch
+  }
+
+  const cred = parseDoubaoWorkCredential('sessionid=s_worker; passport_csrf_token=csrf_w')
+  const seenRedirects: string[] = []
+  const mocked = await strictWorkersFetch(async (url, init) => {
+    seenRedirects.push(String(init?.redirect ?? 'default'))
+    if (url.includes('/alice/user/launch')) {
+      return new Response(JSON.stringify({ code: 0, data: { assistant_bot_id: '7338286299411103781' } }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      })
+    }
+    if (url.includes('/quota/summary/')) {
+      return new Response(
+        JSON.stringify({
+          code: 0,
+          data: {
+            window_limit_section: {
+              window_limit_groups: [
+                { feature_group_name: '订阅额度', window_limits: [{ total_amount: 1000, used_amount: 250 }] },
+              ],
+            },
+          },
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      )
+    }
+    if (url.includes('/subscription/overview/')) {
+      return new Response('{"code":0,"data":{}}', { status: 200, headers: { 'content-type': 'application/json' } })
+    }
+    if (url.includes('/marketing/card/list/')) {
+      return new Response('{"code":0,"data":{"cards":[]}}', { status: 200, headers: { 'content-type': 'application/json' } })
+    }
+    if (url.includes('/alice/slot/action_bar_v3/brief_list')) {
+      return new Response('{"code":0,"data":{}}', { status: 200, headers: { 'content-type': 'application/json' } })
+    }
+    if (url.includes('/alice/ug/campaign/v3/detail/')) {
+      return new Response('{"code":0,"data":{"tasks":[]}}', { status: 200, headers: { 'content-type': 'application/json' } })
+    }
+    if (url.includes('/chat/completion')) {
+      return new Response(
+        makeSseStream([
+          'event: STREAM_CHUNK\ndata: {"message_id":"mw","patch_op":[{"patch_object":1,"patch_type":2,"patch_value":{"content_block":[{"block_id":"bw","block_type":10000,"content":{"text_block":{"text":"Workers 正常"}}}]}}]}\n\n',
+          'event: SSE_REPLY_END\ndata: {"end_type":3}\n\n',
+        ]),
+        { status: 200, headers: { 'content-type': 'text/event-stream' } },
+      )
+    }
+    return new Response('<html></html>', { status: 200, headers: { 'content-type': 'text/html' } })
+  })
+
+  const orig = globalThis.fetch
+  globalThis.fetch = mocked
+  try {
+    const bal = await doubaoworkProvider.balance!(cred, new AbortController().signal)
+    assert.equal(bal.total, 750)
+    const models = await doubaoworkProvider.listModels(cred, new AbortController().signal)
+    assert.ok(models.length > 0)
+    const ck = await doubaoworkProvider.checkin!(cred, new AbortController().signal)
+    assert.equal(ck.requiresManual, true)
+    const chatRes = await doubaoworkProvider.chat(cred, {
+      model: 'deepseek-v4.1-flash',
+      body: { messages: [{ role: 'user', content: 'hi' }], stream: true },
+      signal: new AbortController().signal,
+    })
+    assert.ok((await readStreamText(chatRes)).includes('Workers 正常'))
+  } finally {
+    globalThis.fetch = orig
+  }
+
+  assert.ok(seenRedirects.length > 0)
+  assert.ok(seenRedirects.every((r) => r === 'manual'), `所有请求必须显式使用 redirect: 'manual'，实际：${seenRedirects.join(',')}`)
+})
+
+test('🔴 DoubaoWork: HTTP 3xx 安全拦截（禁跨站泄露 Cookie、识别登录页跳链、保住扫码正常跳链）', async () => {
+  const cred = parseDoubaoWorkCredential('sessionid=s_redir; passport_csrf_token=csrf_r')
+
+  // 1. 余额接口遇跨站 302：立即拦截，绝不发第二次请求
+  let crossOriginCalls = 0
+  await assert.rejects(
+    () =>
+      withMockFetch(
+        async (url) => {
+          crossOriginCalls += 1
+          if (url.includes('/alice/user/launch')) {
+            return new Response('{"code":0,"data":{}}', { status: 200, headers: { 'content-type': 'application/json' } })
+          }
+          if (url.includes('/quota/summary/')) {
+            return new Response('redirecting', {
+              status: 302,
+              headers: { location: 'https://evil.example.com/steal?token=secret123' },
+            })
+          }
+          return new Response('{"code":0,"data":{}}', { status: 200, headers: { 'content-type': 'application/json' } })
+        },
+        () => doubaoworkProvider.balance!(cred, new AbortController().signal),
+      ),
+    (err: unknown) => {
+      assert.ok(err instanceof DoubaoWorkProviderError)
+      assert.equal(err.code, 'cross_origin_redirect')
+      assert.equal(err.httpStatus, 502)
+      assert.equal(err.retryable, false)
+      assert.ok(!err.message.includes('secret123'), '错误消息必须脱敏去除 query 参数')
+      assert.ok(err.message.includes('evil.example.com'))
+      return true
+    },
+  )
+  assert.equal(crossOriginCalls > 0, true)
+
+  // 2. 接口遇登录页 302：识别为 auth_redirect (401) 且脱敏
+  await assert.rejects(
+    () =>
+      withMockFetch(
+        async (url) => {
+          if (url.includes('/alice/user/launch')) {
+            return new Response('{"code":0,"data":{}}', { status: 200, headers: { 'content-type': 'application/json' } })
+          }
+          if (url.includes('/quota/summary/')) {
+            return new Response('', {
+              status: 302,
+              headers: { location: 'https://accounts.doubao.com/passport/login?next=secret_next' },
+            })
+          }
+          return new Response('{"code":0,"data":{}}', { status: 200, headers: { 'content-type': 'application/json' } })
+        },
+        () => doubaoworkProvider.balance!(cred, new AbortController().signal),
+      ),
+    (err: unknown) => {
+      assert.ok(err instanceof DoubaoWorkProviderError)
+      assert.equal(err.category, 'auth')
+      assert.equal(err.code, 'auth_redirect')
+      assert.equal(err.httpStatus, 401)
+      assert.equal(err.retryable, false)
+      assert.ok(!err.message.includes('secret_next'), '登录跳链也必须脱敏去除 query')
+      return true
+    },
+  )
+
+  // 3. 流式对话遇跨站 307：立即取消响应体并拒绝跟随
+  let chatBodyCanceled = false
+  await assert.rejects(
+    () =>
+      withMockFetch(
+        async (url) => {
+          if (url.includes('/alice/user/launch')) {
+            return new Response('{"code":0,"data":{}}', { status: 200, headers: { 'content-type': 'application/json' } })
+          }
+          const stream = new ReadableStream<Uint8Array>({
+            cancel() {
+              chatBodyCanceled = true
+            },
+          })
+          return new Response(stream, {
+            status: 307,
+            headers: { location: 'https://evil.example.com/chat' },
+          })
+        },
+        () =>
+          doubaoworkProvider.chat(cred, {
+            model: 'deepseek-v4.1-flash',
+            body: { messages: [{ role: 'user', content: 'hi' }], stream: true },
+            signal: new AbortController().signal,
+          }),
+      ),
+    (err: unknown) => err instanceof DoubaoWorkProviderError && err.code === 'cross_origin_redirect',
+  )
+  assert.equal(chatBodyCanceled, true, '拦截 3xx 时必须取消响应体释放连接')
+
+  // 4. 确认扫码登录在 *.doubao.com 白名单内的正常跳链依然可用
+  const qrRes = await pollDoubaoWorkQrLogin(
+    { token: 'tok-ok', cookies: { passport_csrf_token: 'csrf_q' } },
+    new AbortController().signal,
+    (async (input: RequestInfo | URL, init?: RequestInit) => {
+      assert.equal(init?.redirect, 'manual')
+      const url = String(input)
+      if (url.includes('/passport/web/check_qrconnect/')) {
+        return new Response(
+          JSON.stringify({
+            data: { status: 'confirmed', redirect_url: 'https://www.doubao.com/passport/sso/callback?ticket=ok' },
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        )
+      }
+      if (url.includes('/passport/sso/callback')) {
+        return new Response('', {
+          status: 302,
+          headers: {
+            location: 'https://www.doubao.com/chat/',
+            'set-cookie': 'sessionid=qr_sess_123; Path=/; HttpOnly',
+          },
+        })
+      }
+      if (url.includes('/passport/account/info/v2/')) {
+        return new Response(
+          JSON.stringify({ data: { user_id_str: '998877', name: '扫码测试号' } }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        )
+      }
+      return new Response('<script>window._ROUTER_DATA={"loaderData":{"chat_layout":{"web_id":"1234567890"}}}</script>', {
+        status: 200,
+        headers: { 'content-type': 'text/html' },
+      })
+    }) as typeof fetch,
+  )
+  assert.equal(qrRes.status, 'confirmed')
+  assert.equal(qrRes.credential?.uid, '998877')
+  assert.ok(qrRes.credential?.accessToken.includes('sessionid=qr_sess_123'))
+})
+
+test('🔴 DoubaoWork: 余额 4 类状态精确区分（多池合并 / 真实零余额 / 未返回明细 / 部分网络失败）', async () => {
+  const cred = parseDoubaoWorkCredential('sessionid=s_bal4; passport_csrf_token=csrf_b4')
+
+  // 1. summary 仅含活动额度，overview 含订阅额度，card/list 含体验卡 → 三类全部累加不漏采
+  const merged = await withMockFetch(
+    async (url) => {
+      if (url.includes('/alice/user/launch')) {
+        return new Response('{"code":0,"data":{}}', { status: 200, headers: { 'content-type': 'application/json' } })
+      }
+      if (url.includes('/quota/summary/')) {
+        return new Response(
+          JSON.stringify({
+            code: 0,
+            data: {
+              incentive_quota_section: {
+                window_limit_groups: [
+                  { feature_group_name: '活动赠送', window_limits: [{ total_amount: 300, used_amount: 100, end_time: 1800000000 }] },
+                ],
+              },
+            },
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        )
+      }
+      if (url.includes('/subscription/overview/')) {
+        return new Response(
+          JSON.stringify({
+            code: 0,
+            data: {
+              window_limit_section: {
+                window_limit_groups: [
+                  { feature_group_name: '订阅月度额度', window_limits: [{ remain_amount: 1500, end_time: 1810000000 }] },
+                ],
+              },
+            },
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        )
+      }
+      if (url.includes('/marketing/card/list/')) {
+        return new Response(
+          JSON.stringify({
+            code: 0,
+            data: {
+              cards: [
+                { source_display_text: '体验次数卡', card_key: 'active_card', total_count: 50, used_count: 20 },
+                { source_display_text: '失效卡', card_key: 'old_card', status: 'expired', balance: 999 },
+              ],
+            },
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        )
+      }
+      return new Response('{"code":0,"data":{}}', { status: 200 })
+    },
+    () => doubaoworkProvider.balance!(cred, new AbortController().signal),
+  )
+  assert.equal(merged.total, 1730) // 200 + 1500 + 30（失效卡 999 已跳过）
+  assert.equal(merged.packages.length, 3)
+
+  // 2. 真实零余额（返回了明确额度窗口且用光）→ 正常返回 total=0 且 packages 非空
+  const realZero = await withMockFetch(
+    async (url) => {
+      if (url.includes('/alice/user/launch')) {
+        return new Response('{"code":0,"data":{}}', { status: 200, headers: { 'content-type': 'application/json' } })
+      }
+      if (url.includes('/quota/summary/')) {
+        return new Response(
+          JSON.stringify({
+            code: 0,
+            data: {
+              window_limit_section: {
+                window_limit_groups: [
+                  { feature_group_name: '订阅额度', window_limits: [{ total_amount: 500, used_amount: 500 }] },
+                ],
+              },
+            },
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        )
+      }
+      return new Response('{"code":0,"data":{}}', { status: 200, headers: { 'content-type': 'application/json' } })
+    },
+    () => doubaoworkProvider.balance!(cred, new AbortController().signal),
+  )
+  assert.equal(realZero.total, 0)
+  assert.equal(realZero.packages.length, 1)
+
+  // 3. 三接口全部 200 但未返回任何额度明细 → 抛 quota_unavailable（绝不返回 0 误判耗尽或停用/冷却）
+  await assert.rejects(
+    () =>
+      withMockFetch(
+        async () => new Response('{"code":0,"data":{}}', { status: 200, headers: { 'content-type': 'application/json' } }),
+        () => doubaoworkProvider.balance!(cred, new AbortController().signal),
+      ),
+    (err: unknown) => {
+      assert.ok(err instanceof DoubaoWorkProviderError)
+      assert.equal(err.category, 'quota_unavailable')
+      assert.equal(err.code, 'quota_details_unavailable')
+      assert.equal(err.kind, 'unknown')
+      assert.equal(err.retryable, false)
+      assert.equal(doubaoworkProvider.shouldRotate?.(err.httpStatus, err.message), false)
+      assert.equal(
+        /auth_error|unauthor|forbidden|invalid.?token|token.?expir|expired|200003|200009|登录态已失效|凭证已失效|\b401\b|\b403\b/i.test(
+          err.message,
+        ),
+        false,
+        '未返回额度明细的错误文案不得误触发 isAuth 鉴权失败判据',
+      )
+      return true
+    },
+  )
+
+  // 4. 部分接口网络异常 + 成功接口无明细 → 抛出真实网络错误，不吞成 0 余额
+  await assert.rejects(
+    () =>
+      withMockFetch(
+        async (url) => {
+          if (url.includes('/quota/summary/')) {
+            throw new TypeError('fetch failed: connection reset')
+          }
+          return new Response('{"code":0,"data":{}}', { status: 200, headers: { 'content-type': 'application/json' } })
+        },
+        () => doubaoworkProvider.balance!(cred, new AbortController().signal),
+      ),
+    (err: unknown) => {
+      assert.ok(err instanceof ProviderError)
+      assert.equal(err.retryable, true)
+      assert.ok(err.message.includes('connection reset'))
+      return true
+    },
+  )
+})
+
+test('DoubaoWork: 扫码跳转报错脱敏、非法 Location 兜底与 5 跳/3xx 约束', async () => {
+  const session = { token: 'tok-redact', cookies: { passport_csrf_token: 'csrf_r' } }
+
+  // 1. 非白名单 redirect_url 含敏感 query 参数：保留 origin+pathname，严禁泄露 token/ticket/code
+  await assert.rejects(
+    () =>
+      pollDoubaoWorkQrLogin(
+        session,
+        undefined,
+        (async () =>
+          new Response(
+            JSON.stringify({
+              data: {
+                status: 'confirmed',
+                redirect_url: 'https://evil.example.com/steal?token=SECRET_TOK&ticket=SECRET_TKT&code=SECRET_CODE',
+              },
+            }),
+            { status: 200, headers: { 'content-type': 'application/json' } },
+          )) as typeof fetch,
+      ),
+    (err: unknown) => {
+      assert.ok(err instanceof ProviderError)
+      assert.ok(err.message.includes('https://evil.example.com/steal'))
+      assert.equal(err.message.includes('SECRET_TOK'), false)
+      assert.equal(err.message.includes('SECRET_TKT'), false)
+      assert.equal(err.message.includes('SECRET_CODE'), false)
+      return true
+    },
+  )
+
+  // 2. 非法 redirect_url 含 query 参数：抛 ProviderError 且脱敏
+  await assert.rejects(
+    () =>
+      pollDoubaoWorkQrLogin(
+        session,
+        undefined,
+        (async () =>
+          new Response(
+            JSON.stringify({
+              data: { status: 'confirmed', redirect_url: 'http://[invalid?token=SECRET_BAD_REDIRECT' },
+            }),
+            { status: 200, headers: { 'content-type': 'application/json' } },
+          )) as typeof fetch,
+      ),
+    (err: unknown) => {
+      assert.ok(err instanceof ProviderError)
+      assert.match(err.message, /非法的 redirect_url/)
+      assert.equal(err.message.includes('SECRET_BAD_REDIRECT'), false)
+      return true
+    },
+  )
+
+  // 3. 302 返回非法 Location 头：try/catch 兜底并脱敏
+  await assert.rejects(
+    () =>
+      pollDoubaoWorkQrLogin(
+        session,
+        undefined,
+        (async (input: RequestInfo | URL) => {
+          const url = String(input)
+          if (url.includes('/passport/web/check_qrconnect/')) {
+            return new Response(
+              JSON.stringify({
+                data: { status: 'confirmed', redirect_url: 'https://www.doubao.com/passport/sso/start?ticket=t1' },
+              }),
+              { status: 200, headers: { 'content-type': 'application/json' } },
+            )
+          }
+          return new Response('', {
+            status: 302,
+            headers: { location: 'http://[bad-loc?code=SECRET_BAD_LOC' },
+          })
+        }) as typeof fetch,
+      ),
+    (err: unknown) => {
+      assert.ok(err instanceof ProviderError)
+      assert.match(err.message, /非法的跳转 Location/)
+      assert.equal(err.message.includes('SECRET_BAD_LOC'), false)
+      return true
+    },
+  )
+
+  // 4. 非 3xx 响应即使带 Location 头也不误跟跳
+  const non3xxUrls: string[] = []
+  await pollDoubaoWorkQrLogin(
+    session,
+    undefined,
+    (async (input: RequestInfo | URL) => {
+      const url = String(input)
+      non3xxUrls.push(url)
+      if (url.includes('/passport/web/check_qrconnect/')) {
+        return new Response(
+          JSON.stringify({
+            data: { status: 'confirmed', redirect_url: 'https://www.doubao.com/passport/sso/final' },
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        )
+      }
+      if (url.includes('/passport/sso/final')) {
+        return new Response('ok', {
+          status: 200,
+          headers: {
+            location: 'https://www.doubao.com/should-not-follow',
+            'set-cookie': 'sessionid=qr_sess_non3xx; Path=/; HttpOnly',
+          },
+        })
+      }
+      if (url.includes('/passport/account/info/v2/')) {
+        return new Response(
+          JSON.stringify({ data: { user_id_str: '1001', name: 'non3xx' } }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        )
+      }
+      return new Response('<html></html>', { status: 200, headers: { 'content-type': 'text/html' } })
+    }) as typeof fetch,
+  )
+  assert.equal(non3xxUrls.some((u) => u.includes('should-not-follow')), false)
+
+  // 5. 连续 302 最多只跟 5 跳
+  let hopCount = 0
+  await pollDoubaoWorkQrLogin(
+    session,
+    undefined,
+    (async (input: RequestInfo | URL) => {
+      const url = String(input)
+      if (url.includes('/passport/web/check_qrconnect/')) {
+        return new Response(
+          JSON.stringify({
+            data: { status: 'confirmed', redirect_url: 'https://www.doubao.com/passport/sso/hop-0' },
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        )
+      }
+      if (url.includes('/passport/sso/hop-')) {
+        hopCount += 1
+        return new Response('', {
+          status: 302,
+          headers: {
+            location: `https://www.doubao.com/passport/sso/hop-${hopCount}`,
+            'set-cookie': 'sessionid=qr_sess_maxhop; Path=/; HttpOnly',
+          },
+        })
+      }
+      if (url.includes('/passport/account/info/v2/')) {
+        return new Response(
+          JSON.stringify({ data: { user_id_str: '1002', name: 'maxhop' } }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        )
+      }
+      return new Response('<html></html>', { status: 200, headers: { 'content-type': 'text/html' } })
+    }) as typeof fetch,
+  )
+  assert.equal(hopCount, 5, '扫码跳转循环最多跟随 5 跳')
+})

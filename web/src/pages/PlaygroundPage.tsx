@@ -15,8 +15,10 @@ import {
   SlidersHorizontal,
   Sparkles,
   Square,
+  Terminal,
   Trash2,
   User,
+  X,
   Zap,
 } from 'lucide-react'
 import { Fragment, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
@@ -43,6 +45,13 @@ interface Telemetry {
   estimatedOutput: boolean
   protocol: Protocol
   model: string
+  effort?: string
+}
+
+interface ToolCallItem {
+  id: string
+  name: string
+  arguments: string
 }
 
 interface ChatTurn {
@@ -50,12 +59,43 @@ interface ChatTurn {
   role: 'user' | 'assistant'
   content: string
   reasoning: string
+  toolCalls?: ToolCallItem[]
   streaming?: boolean
   error?: string
   telemetry?: Telemetry
 }
 
 const DEFAULT_MODEL = 'aggregate/auto'
+
+const BASE_EFFORT_OPTIONS = [
+  { value: '', label: '默认' },
+  { value: 'none', label: '关闭' },
+  { value: 'low', label: 'Low' },
+  { value: 'medium', label: 'Med' },
+  { value: 'high', label: 'High' },
+  { value: 'xhigh', label: 'xHigh' },
+] as const
+
+/** 拆分 `provider/modelId` 为渠道前缀与模型主名，便于窄屏结构化高可读展示。 */
+function splitModelId(raw: string, fallbackOwner?: string): { provider: string | null; modelName: string } {
+  const slashIdx = raw.indexOf('/')
+  if (slashIdx > 0 && slashIdx < raw.length - 1) {
+    return {
+      provider: raw.slice(0, slashIdx),
+      modelName: raw.slice(slashIdx + 1),
+    }
+  }
+  return {
+    provider: fallbackOwner?.trim() ? fallbackOwner.trim() : null,
+    modelName: raw,
+  }
+}
+
+/** 判断模型元数据是否明确声明了深度思考能力。 */
+function supportsReasoningMeta(m?: GatewayModel): boolean {
+  if (!m) return false
+  return Boolean((m.reasoning_efforts && m.reasoning_efforts.length > 0) || m.reasoning_default_effort)
+}
 
 const QUICK_PROMPTS = [
   { label: '连通性与身份探测', text: '请用两句话介绍你当前的模型特点，并给出一个简洁的 TypeScript 防抖函数示例。' },
@@ -104,7 +144,7 @@ function renderInline(line: string): ReactNode[] {
       return (
         <code
           key={idx}
-          className="rounded-md border border-black/[0.07] bg-black/[0.04] px-1.5 py-0.5 font-mono text-[12px] break-words dark:border-white/[0.1] dark:bg-white/[0.07]"
+          className="rounded-md border border-black/[0.07] bg-black/[0.04] px-1.5 py-0.5 font-mono text-[12px] break-words [overflow-wrap:anywhere] dark:border-white/[0.1] dark:bg-white/[0.07]"
         >
           {part.slice(1, -1)}
         </code>
@@ -133,21 +173,59 @@ function CodeBlock({ lang, code }: { lang: string; code: string }) {
     }
   }
   return (
-    <div className="my-2.5 max-w-full min-w-0 overflow-hidden rounded-xl border border-black/[0.08] bg-[#FAFAFC] dark:border-white/[0.09] dark:bg-[#0D0D10]">
-      <div className="flex items-center justify-between gap-2 border-b border-black/[0.06] bg-black/[0.025] px-3 py-1.5 text-[11.5px] dark:border-white/[0.07] dark:bg-white/[0.03]">
-        <span className="text-muted-foreground truncate font-mono">{lang || 'text'}</span>
+    <div className="my-2.5 w-full max-w-full min-w-0 overflow-hidden rounded-xl border border-black/[0.08] bg-[#FAFAFC] dark:border-white/[0.09] dark:bg-[#0D0D10]">
+      <div className="flex min-w-0 items-center justify-between gap-2 border-b border-black/[0.06] bg-black/[0.025] px-3 py-1.5 text-[11.5px] dark:border-white/[0.07] dark:bg-white/[0.03]">
+        <span className="text-muted-foreground min-w-0 truncate font-mono">{lang || 'text'}</span>
         <button
           type="button"
           onClick={() => void copy()}
-          className="text-muted-foreground hover:text-foreground inline-flex shrink-0 cursor-pointer items-center gap-1 rounded-md px-1.5 py-0.5 text-[11.5px] transition-colors hover:bg-black/[0.05] dark:hover:bg-white/[0.07]"
+          className="text-muted-foreground hover:text-foreground inline-flex shrink-0 cursor-pointer items-center gap-1 rounded-md px-2 py-0.5 text-[11.5px] transition-all duration-150 active:scale-[0.98] hover:bg-black/[0.05] dark:hover:bg-white/[0.07]"
         >
           {copied ? <Check className="size-3.5 text-[#30D158]" strokeWidth={2} /> : <Copy className="size-3.5" strokeWidth={1.75} />}
           <span>{copied ? '已复制' : '复制代码'}</span>
         </button>
       </div>
-      <pre className="max-w-full overflow-x-auto p-3.5 font-mono text-[12.5px] leading-relaxed [&::-webkit-scrollbar]:h-1.5">
-        <code>{code}</code>
+      <pre className="w-full max-w-full overflow-x-auto p-3 font-mono text-[12px] leading-relaxed sm:p-3.5 sm:text-[12.5px] [&::-webkit-scrollbar]:h-1.5">
+        <code className="block min-w-0">{code}</code>
       </pre>
+    </div>
+  )
+}
+
+/** 工具调用只读卡片（严格限制 max-w-full 与内部横向滚动，防长 JSON 撑破消息气泡）。 */
+function ToolCallsPanel({ calls }: { calls: ToolCallItem[] }) {
+  if (!calls.length) return null
+  return (
+    <div className="my-2.5 max-w-full min-w-0 space-y-2">
+      {calls.map((tc, idx) => {
+        let formatted = tc.arguments
+        if (formatted.trim().startsWith('{') || formatted.trim().startsWith('[')) {
+          try {
+            formatted = JSON.stringify(JSON.parse(formatted), null, 2)
+          } catch {
+            // 流式未闭合 JSON 原样展示
+          }
+        }
+        return (
+          <div
+            key={tc.id || `${tc.name}-${idx}`}
+            className="w-full max-w-full min-w-0 overflow-hidden rounded-xl border border-black/[0.08] bg-[#FAFAFC] dark:border-white/[0.09] dark:bg-[#0D0D10]"
+          >
+            <div className="flex min-w-0 items-center justify-between gap-2 border-b border-black/[0.06] bg-black/[0.025] px-3 py-1.5 text-[11.5px] dark:border-white/[0.07] dark:bg-white/[0.03]">
+              <div className="flex min-w-0 items-center gap-1.5">
+                <Terminal className="size-3.5 shrink-0 text-[#0071E3] dark:text-[#409CFF]" strokeWidth={1.75} />
+                <span className="truncate font-mono font-medium">{tc.name || 'tool_call'}</span>
+              </div>
+              {tc.id && <span className="text-muted-foreground max-w-[120px] shrink-0 truncate font-mono text-[10.5px]">{tc.id}</span>}
+            </div>
+            {formatted && (
+              <pre className="w-full max-w-full overflow-x-auto p-3 font-mono text-[12px] leading-relaxed [&::-webkit-scrollbar]:h-1.5">
+                <code className="block min-w-0">{formatted}</code>
+              </pre>
+            )}
+          </div>
+        )
+      })}
     </div>
   )
 }
@@ -187,7 +265,7 @@ function SafeMarkdown({ text }: { text: string }) {
   }, [text])
 
   return (
-    <div className="min-w-0 space-y-2 text-[13.5px] leading-relaxed break-words">
+    <div className="max-w-full min-w-0 space-y-2 text-[13.5px] leading-relaxed break-words [overflow-wrap:anywhere]">
       {blocks.map((b, i) => {
         if (b.kind === 'code') return <CodeBlock key={i} lang={b.lang} code={b.code} />
         const lines = b.content.split('\n')
@@ -198,27 +276,27 @@ function SafeMarkdown({ text }: { text: string }) {
               if (!trimmed) return <div key={j} className="h-1" />
               if (trimmed.startsWith('### '))
                 return (
-                  <h4 key={j} className="pt-1 text-[14.5px] font-semibold tracking-tight">
+                  <h4 key={j} className="min-w-0 pt-1 text-[14.5px] font-semibold tracking-tight break-words">
                     {renderInline(trimmed.slice(4))}
                   </h4>
                 )
               if (trimmed.startsWith('## '))
                 return (
-                  <h3 key={j} className="pt-1.5 text-[15.5px] font-semibold tracking-tight">
+                  <h3 key={j} className="min-w-0 pt-1.5 text-[15.5px] font-semibold tracking-tight break-words">
                     {renderInline(trimmed.slice(3))}
                   </h3>
                 )
               if (trimmed.startsWith('# '))
                 return (
-                  <h2 key={j} className="pt-2 text-[17px] font-semibold tracking-tight">
+                  <h2 key={j} className="min-w-0 pt-2 text-[17px] font-semibold tracking-tight break-words">
                     {renderInline(trimmed.slice(2))}
                   </h2>
                 )
               if (trimmed.startsWith('- ') || trimmed.startsWith('* '))
                 return (
                   <div key={j} className="flex min-w-0 gap-2 pl-1">
-                    <span className="text-muted-foreground select-none">•</span>
-                    <span className="min-w-0 flex-1">{renderInline(trimmed.slice(2))}</span>
+                    <span className="text-muted-foreground shrink-0 select-none">•</span>
+                    <span className="min-w-0 flex-1 break-words [overflow-wrap:anywhere]">{renderInline(trimmed.slice(2))}</span>
                   </div>
                 )
               const ordered = /^(\d+)\.\s+(.*)$/.exec(trimmed)
@@ -226,16 +304,23 @@ function SafeMarkdown({ text }: { text: string }) {
                 return (
                   <div key={j} className="flex min-w-0 gap-2 pl-1">
                     <span className="text-muted-foreground shrink-0 font-sans text-xs tabular-nums select-none">{ordered[1]}.</span>
-                    <span className="min-w-0 flex-1">{renderInline(ordered[2]!)}</span>
+                    <span className="min-w-0 flex-1 break-words [overflow-wrap:anywhere]">{renderInline(ordered[2]!)}</span>
                   </div>
                 )
               if (trimmed.startsWith('> '))
                 return (
-                  <blockquote key={j} className="text-muted-foreground border-l-2 border-[#0071E3]/40 pl-3 italic dark:border-[#0A84FF]/50">
+                  <blockquote
+                    key={j}
+                    className="text-muted-foreground min-w-0 border-l-2 border-[#0071E3]/40 pl-3 italic break-words [overflow-wrap:anywhere] dark:border-[#0A84FF]/50"
+                  >
                     {renderInline(trimmed.slice(2))}
                   </blockquote>
                 )
-              return <p key={j}>{renderInline(line)}</p>
+              return (
+                <p key={j} className="min-w-0 break-words [overflow-wrap:anywhere]">
+                  {renderInline(line)}
+                </p>
+              )
             })}
           </div>
         )
@@ -338,33 +423,66 @@ function ModelPicker({
   }, [merged, filter])
 
   const currentMeta = merged.find((m) => m.id === value)
+  const currentPrice = currentMeta ? priceOf(currentMeta, probeCache[currentMeta.id]) : undefined
+  const currentHasReasoning = supportsReasoningMeta(currentMeta)
+  const parsedCurrent = splitModelId(value, currentMeta?.owned_by)
 
   return (
-    <div ref={wrapRef} className="relative min-w-0 flex-1 sm:max-w-xs lg:max-w-sm">
+    <div ref={wrapRef} className="relative w-full min-w-0 sm:w-auto sm:min-w-[280px] sm:max-w-md sm:flex-1 lg:max-w-xl">
       <button
         type="button"
         onClick={() => setOpen((v) => !v)}
         aria-expanded={open}
         aria-label="选择测试模型"
-        className="flex h-9 w-full min-w-0 cursor-pointer items-center justify-between gap-2 rounded-lg border border-black/[0.08] bg-white px-3 text-left text-[13px] shadow-[0_1px_2px_rgba(0,0,0,0.03)] transition-colors hover:bg-black/[0.02] dark:border-white/[0.09] dark:bg-[#18181C] dark:shadow-[inset_0_1px_0_0_rgba(255,255,255,0.05)] dark:hover:bg-white/[0.05]"
+        title={value}
+        className="flex min-h-10 w-full min-w-0 cursor-pointer items-center justify-between gap-2 rounded-xl border border-black/[0.08] bg-white px-3 py-1.5 text-left text-[13px] shadow-[0_1px_2px_rgba(0,0,0,0.03)] transition-all duration-150 ease-[cubic-bezier(0.22,1,0.36,1)] hover:bg-black/[0.02] active:scale-[0.99] sm:min-h-9 sm:rounded-lg dark:border-white/[0.09] dark:bg-[#18181C] dark:shadow-[inset_0_1px_0_0_rgba(255,255,255,0.05)] dark:hover:bg-white/[0.05]"
       >
-        <div className="flex min-w-0 items-center gap-2">
+        <div className="flex min-w-0 flex-1 items-center gap-2">
           <Sparkles className="size-3.5 shrink-0 text-[#0071E3] dark:text-[#409CFF]" strokeWidth={1.75} />
-          <span className="truncate font-medium">{value}</span>
+          <div className="min-w-0 flex-1">
+            <div className="line-clamp-2 text-left leading-snug break-words [overflow-wrap:anywhere] lg:line-clamp-none">
+              {parsedCurrent.provider && (
+                <span className="text-muted-foreground mr-1.5 inline-block rounded bg-black/[0.05] px-1.5 py-0.5 align-middle font-mono text-[11px] leading-none font-medium dark:bg-white/[0.09]">
+                  {parsedCurrent.provider}
+                </span>
+              )}
+              <span className="text-foreground align-middle font-mono text-[12.5px] font-semibold sm:text-[13px]">
+                {parsedCurrent.modelName}
+              </span>
+            </div>
+          </div>
         </div>
         <div className="flex shrink-0 items-center gap-1.5">
-          {currentMeta && priceOf(currentMeta, probeCache[currentMeta.id])?.label === '免费' && (
-            <span className="hidden rounded-full bg-[#30D158]/14 px-1.5 py-0.5 text-[10.5px] font-medium text-[#1D8338] sm:inline dark:text-[#30D158]">
+          {currentHasReasoning && (
+            <span
+              title={
+                currentMeta?.reasoning_efforts?.length
+                  ? `支持深度思考档位：${currentMeta.reasoning_efforts.join(' / ')}`
+                  : '支持深度思考'
+              }
+              className="inline-flex items-center rounded-full bg-[#0071E3]/10 p-1 text-[#0071E3] dark:bg-[#0A84FF]/16 dark:text-[#409CFF]"
+            >
+              <Brain className="size-3" strokeWidth={1.75} />
+            </span>
+          )}
+          {currentPrice?.label === '免费' && (
+            <span className="rounded-full bg-[#30D158]/14 px-1.5 py-0.5 text-[10.5px] font-medium text-[#1D8338] dark:text-[#30D158]">
               免费
             </span>
           )}
-          <ChevronDown className="text-muted-foreground size-3.5" strokeWidth={1.75} />
+          <ChevronDown
+            className={cn(
+              'text-muted-foreground size-3.5 transition-transform duration-150 ease-[cubic-bezier(0.22,1,0.36,1)]',
+              open && 'rotate-180',
+            )}
+            strokeWidth={1.75}
+          />
         </div>
       </button>
 
       {open && (
-        <div className="glass-surface absolute left-0 z-40 mt-1.5 flex max-h-80 w-full min-w-[260px] flex-col overflow-hidden rounded-xl border border-black/[0.08] bg-white/94 shadow-[0_16px_40px_rgba(0,0,0,0.14)] sm:w-[380px] dark:border-white/[0.1] dark:bg-[#16161A]/94 dark:shadow-[0_20px_48px_rgba(0,0,0,0.65)]">
-          <div className="flex items-center gap-2 border-b border-black/[0.06] px-3 py-2 dark:border-white/[0.08]">
+        <div className="absolute left-0 z-40 mt-1.5 flex max-h-[min(24rem,65dvh)] w-full max-w-[calc(100vw-1.5rem)] flex-col overflow-hidden rounded-xl border border-black/[0.09] bg-white shadow-xl sm:w-[440px] lg:w-[500px] dark:border-white/[0.12] dark:bg-[#121215] dark:shadow-[0_20px_48px_rgba(0,0,0,0.75)]">
+          <div className="flex items-center gap-2 border-b border-black/[0.06] px-3 py-2.5 dark:border-white/[0.08]">
             <Search className="text-muted-foreground size-3.5 shrink-0" strokeWidth={1.75} />
             <input
               autoFocus
@@ -377,9 +495,19 @@ function ModelPicker({
                   setOpen(false)
                 }
               }}
-              placeholder="筛选模型或直接输入统一模型别名…"
-              className="placeholder:text-muted-foreground/70 min-w-0 flex-1 bg-transparent text-xs outline-none"
+              placeholder="搜索模型 ID 或渠道…"
+              className="placeholder:text-muted-foreground/70 min-w-0 flex-1 bg-transparent text-base outline-none sm:text-xs"
             />
+            {filter && (
+              <button
+                type="button"
+                onClick={() => setFilter('')}
+                aria-label="清空模型筛选"
+                className="text-muted-foreground hover:text-foreground shrink-0 cursor-pointer rounded p-0.5"
+              >
+                <X className="size-3.5" strokeWidth={1.75} />
+              </button>
+            )}
           </div>
 
           <div className="min-h-0 flex-1 overflow-y-auto p-1.5 [&::-webkit-scrollbar]:w-1.5">
@@ -390,9 +518,9 @@ function ModelPicker({
                   onChange(filter.trim())
                   setOpen(false)
                 }}
-                className="mb-1 flex w-full cursor-pointer items-center justify-between gap-2 rounded-lg bg-[#0071E3]/[0.08] px-2.5 py-1.5 text-left text-xs font-medium text-[#0071E3] dark:bg-[#0A84FF]/[0.15] dark:text-[#409CFF]"
+                className="mb-1 flex w-full min-w-0 cursor-pointer items-center justify-between gap-2 rounded-lg bg-[#0071E3]/[0.08] px-2.5 py-2 text-left text-xs font-medium text-[#0071E3] active:scale-[0.99] dark:bg-[#0A84FF]/[0.15] dark:text-[#409CFF]"
               >
-                <span className="truncate">使用自定义模型 / 统一别名：{filter.trim()}</span>
+                <span className="min-w-0 flex-1 leading-snug break-all">使用自定义模型 / 统一别名：{filter.trim()}</span>
                 <CornerDownLeft className="size-3.5 shrink-0" strokeWidth={1.75} />
               </button>
             )}
@@ -402,10 +530,16 @@ function ModelPicker({
             ) : (
               grouped.map(([group, list]) => (
                 <div key={group} className="mb-2 last:mb-0">
-                  <div className="text-muted-foreground/80 px-2 py-1 text-[10.5px] font-medium tracking-wider uppercase">{group}</div>
+                  <div className="text-muted-foreground/80 flex items-center justify-between px-2 py-1 text-[10.5px] font-medium tracking-wider uppercase">
+                    <span>{group}</span>
+                    <span className="font-sans tabular-nums">{list.length}</span>
+                  </div>
                   {list.map((m) => {
                     const active = m.id === value
                     const p = priceOf(m, probeCache[m.id])
+                    const hasReasoning = supportsReasoningMeta(m)
+                    const parts = splitModelId(m.id)
+                    const showFriendlyName = Boolean(m.name && m.name !== m.id && m.name !== parts.modelName)
                     return (
                       <button
                         key={m.id}
@@ -415,19 +549,44 @@ function ModelPicker({
                           setOpen(false)
                         }}
                         className={cn(
-                          'flex w-full min-w-0 cursor-pointer items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs transition-colors',
+                          'flex w-full min-w-0 cursor-pointer items-start justify-between gap-2.5 rounded-lg px-2.5 py-2 text-left text-xs transition-all duration-150 active:scale-[0.99]',
                           active
                             ? 'bg-[#0071E3]/[0.1] font-medium text-[#0071E3] dark:bg-[#0A84FF]/[0.18] dark:text-[#409CFF]'
                             : 'hover:bg-black/[0.04] dark:hover:bg-white/[0.05]',
                         )}
                       >
                         <div className="min-w-0 flex-1">
-                          <div className="truncate">{m.id}</div>
-                          {m.name && m.name !== m.id && <div className="text-muted-foreground truncate text-[11px] font-normal">{m.name}</div>}
+                          <div className="font-mono text-[12.5px] leading-snug break-words [overflow-wrap:anywhere]">
+                            {parts.provider && (
+                              <span className={cn('font-normal', active ? 'opacity-80' : 'text-muted-foreground')}>
+                                {parts.provider}/
+                              </span>
+                            )}
+                            <span className="font-medium">{parts.modelName}</span>
+                          </div>
+                          {showFriendlyName && (
+                            <div className="text-muted-foreground mt-0.5 text-[11px] leading-snug font-normal break-words">
+                              {m.name}
+                            </div>
+                          )}
                         </div>
-                        <div className="flex shrink-0 items-center gap-1.5">
+                        <div className="mt-0.5 flex shrink-0 items-center gap-1">
+                          {hasReasoning && (
+                            <Badge
+                              tone="info"
+                              className="h-[18px] gap-1 px-1.5 text-[10px]"
+                              title={
+                                m.reasoning_efforts?.length
+                                  ? `思考档位：${m.reasoning_efforts.join(' / ')}`
+                                  : '支持深度思考'
+                              }
+                            >
+                              <Brain className="size-2.5" strokeWidth={1.75} />
+                              <span>思考</span>
+                            </Badge>
+                          )}
                           {p && (
-                            <Badge tone={p.tone} className="h-[18px] px-1.5 text-[10px]">
+                            <Badge tone={p.tone} className="h-[18px] px-1.5 text-[10px]" title={p.title}>
                               {p.label}
                             </Badge>
                           )}
@@ -454,6 +613,7 @@ export function PlaygroundPage() {
   const [protocol, setProtocol] = useState<Protocol>('openai')
   const [advancedOpen, setAdvancedOpen] = useState(false)
   const [systemPrompt, setSystemPrompt] = useState('')
+  const [reasoningEffort, setReasoningEffort] = useState<string>('')
   const [temperature, setTemperature] = useState<number>(0.7)
   const [maxTokens, setMaxTokens] = useState<number>(4096)
 
@@ -519,6 +679,8 @@ export function PlaygroundPage() {
     let ttftMs: number | null = null
     let accContent = ''
     let accReasoning = ''
+    const accToolCalls: ToolCallItem[] = []
+    let activeAnthropicToolIdx = -1
     let inputTokens: number | null = null
     let outputTokens: number | null = null
 
@@ -529,6 +691,7 @@ export function PlaygroundPage() {
     }
 
     const syncTurn = (patch?: Partial<ChatTurn>) => {
+      const toolCallsSnapshot = accToolCalls.length > 0 ? accToolCalls.map((tc) => ({ ...tc })) : undefined
       setTurns((prev) =>
         prev.map((t) =>
           t.id === assistantId
@@ -536,6 +699,7 @@ export function PlaygroundPage() {
                 ...t,
                 content: accContent,
                 reasoning: accReasoning,
+                toolCalls: toolCallsSnapshot,
                 ...patch,
               }
             : t,
@@ -562,6 +726,7 @@ export function PlaygroundPage() {
               stream_options: { include_usage: true },
               temperature,
               max_tokens: maxTokens,
+              ...(reasoningEffort ? { reasoning_effort: reasoningEffort } : {}),
               messages: [
                 ...(systemPrompt.trim() ? [{ role: 'system', content: systemPrompt.trim() }] : []),
                 ...nextHistory.map((m) =>
@@ -580,6 +745,11 @@ export function PlaygroundPage() {
               stream: true,
               max_tokens: Math.max(1, maxTokens || 4096),
               temperature,
+              ...(reasoningEffort === 'none'
+                ? { thinking: { type: 'disabled' } }
+                : reasoningEffort
+                  ? { thinking: { type: 'enabled' }, output_config: { effort: reasoningEffort } }
+                  : {}),
               ...(systemPrompt.trim() ? { system: systemPrompt.trim() } : {}),
               messages: nextHistory.map((m) =>
                 m.role === 'assistant'
@@ -620,6 +790,17 @@ export function PlaygroundPage() {
           if (first) {
             if (typeof first.reasoning_content === 'string') accReasoning += first.reasoning_content
             if (typeof first.content === 'string') accContent += first.content
+            if (Array.isArray(first.tool_calls)) {
+              for (const tc of first.tool_calls) {
+                if (!tc || typeof tc !== 'object') continue
+                const item = tc as { id?: string; function?: { name?: string; arguments?: string } }
+                accToolCalls.push({
+                  id: typeof item.id === 'string' ? item.id : '',
+                  name: typeof item.function?.name === 'string' ? item.function.name : 'tool_call',
+                  arguments: typeof item.function?.arguments === 'string' ? item.function.arguments : '',
+                })
+              }
+            }
           }
           const usage = json.usage as { prompt_tokens?: number; completion_tokens?: number } | undefined
           if (typeof usage?.prompt_tokens === 'number') inputTokens = usage.prompt_tokens
@@ -628,9 +809,16 @@ export function PlaygroundPage() {
           const blocks = Array.isArray(json.content) ? json.content : []
           for (const b of blocks) {
             if (!b || typeof b !== 'object') continue
-            const blk = b as { type?: string; thinking?: string; text?: string }
+            const blk = b as { type?: string; thinking?: string; text?: string; id?: string; name?: string; input?: unknown }
             if (blk.type === 'thinking' && typeof blk.thinking === 'string') accReasoning += blk.thinking
             if (blk.type === 'text' && typeof blk.text === 'string') accContent += blk.text
+            if (blk.type === 'tool_use') {
+              accToolCalls.push({
+                id: typeof blk.id === 'string' ? blk.id : '',
+                name: typeof blk.name === 'string' ? blk.name : 'tool_use',
+                arguments: blk.input !== undefined ? JSON.stringify(blk.input, null, 2) : '',
+              })
+            }
           }
           const usage = json.usage as { input_tokens?: number; output_tokens?: number } | undefined
           if (typeof usage?.input_tokens === 'number') inputTokens = usage.input_tokens
@@ -686,6 +874,26 @@ export function PlaygroundPage() {
                 markFirstToken()
                 accContent += c
               }
+              if (Array.isArray(carrier.tool_calls)) {
+                for (const rawTc of carrier.tool_calls) {
+                  if (!rawTc || typeof rawTc !== 'object') continue
+                  const tc = rawTc as { index?: number; id?: string; function?: { name?: string; arguments?: string } }
+                  const idx =
+                    typeof tc.index === 'number' && Number.isFinite(tc.index) && tc.index >= 0
+                      ? Math.min(Math.floor(tc.index), 64)
+                      : 0
+                  while (accToolCalls.length <= idx) {
+                    accToolCalls.push({ id: '', name: '', arguments: '' })
+                  }
+                  const target = accToolCalls[idx]!
+                  if (typeof tc.id === 'string' && tc.id) target.id = tc.id
+                  if (typeof tc.function?.name === 'string' && tc.function.name) target.name += tc.function.name
+                  if (typeof tc.function?.arguments === 'string' && tc.function.arguments) {
+                    markFirstToken()
+                    target.arguments += tc.function.arguments
+                  }
+                }
+              }
             }
             syncTurn()
           } else {
@@ -698,7 +906,14 @@ export function PlaygroundPage() {
               if (typeof msg?.usage?.input_tokens === 'number' && msg.usage.input_tokens > 0) inputTokens = msg.usage.input_tokens
               if (typeof msg?.usage?.output_tokens === 'number' && msg.usage.output_tokens > 0) outputTokens = msg.usage.output_tokens
             } else if (evType === 'content_block_start') {
-              const blk = parsed.content_block as { type?: string; thinking?: string; text?: string } | undefined
+              const blk = parsed.content_block as {
+                type?: string
+                thinking?: string
+                text?: string
+                id?: string
+                name?: string
+                input?: unknown
+              } | undefined
               if (blk?.type === 'thinking' && blk.thinking) {
                 markFirstToken()
                 accReasoning += blk.thinking
@@ -707,9 +922,22 @@ export function PlaygroundPage() {
                 markFirstToken()
                 accContent += blk.text
                 syncTurn()
+              } else if (blk?.type === 'tool_use') {
+                markFirstToken()
+                const initArgs =
+                  blk.input && typeof blk.input === 'object' && Object.keys(blk.input as object).length > 0
+                    ? JSON.stringify(blk.input, null, 2)
+                    : ''
+                accToolCalls.push({
+                  id: typeof blk.id === 'string' ? blk.id : '',
+                  name: typeof blk.name === 'string' ? blk.name : 'tool_use',
+                  arguments: initArgs,
+                })
+                activeAnthropicToolIdx = accToolCalls.length - 1
+                syncTurn()
               }
             } else if (evType === 'content_block_delta') {
-              const delta = parsed.delta as { type?: string; thinking?: string; text?: string } | undefined
+              const delta = parsed.delta as { type?: string; thinking?: string; text?: string; partial_json?: string } | undefined
               if (delta?.type === 'thinking_delta' && typeof delta.thinking === 'string') {
                 markFirstToken()
                 accReasoning += delta.thinking
@@ -718,7 +946,15 @@ export function PlaygroundPage() {
                 markFirstToken()
                 accContent += delta.text
                 syncTurn()
+              } else if (delta?.type === 'input_json_delta' && typeof delta.partial_json === 'string') {
+                markFirstToken()
+                if (activeAnthropicToolIdx >= 0 && accToolCalls[activeAnthropicToolIdx]) {
+                  accToolCalls[activeAnthropicToolIdx]!.arguments += delta.partial_json
+                  syncTurn()
+                }
               }
+            } else if (evType === 'content_block_stop') {
+              activeAnthropicToolIdx = -1
             } else if (evType === 'message_delta') {
               const usage = parsed.usage as { input_tokens?: number; output_tokens?: number } | undefined
               if (typeof usage?.input_tokens === 'number' && usage.input_tokens > 0) inputTokens = usage.input_tokens
@@ -769,6 +1005,7 @@ export function PlaygroundPage() {
           estimatedOutput,
           protocol,
           model,
+          ...(reasoningEffort ? { effort: reasoningEffort } : {}),
         },
       })
     } catch (e) {
@@ -778,7 +1015,7 @@ export function PlaygroundPage() {
         syncTurn({
           streaming: false,
           telemetry:
-            accContent || accReasoning
+            accContent || accReasoning || accToolCalls.length > 0
               ? {
                   ttftMs,
                   totalMs,
@@ -788,6 +1025,7 @@ export function PlaygroundPage() {
                   estimatedOutput: outputTokens === null,
                   protocol,
                   model,
+                  ...(reasoningEffort ? { effort: reasoningEffort } : {}),
                 }
               : undefined,
         })
@@ -830,6 +1068,18 @@ export function PlaygroundPage() {
   }
 
   const endpointPath = protocol === 'openai' ? '/v1/chat/completions' : '/v1/messages'
+  const allCatalogModels = catalog.data?.models ?? []
+  const selectedModelMeta = useMemo(
+    () => allCatalogModels.find((m) => m.id === model),
+    [allCatalogModels, model],
+  )
+  const effortOptions = useMemo(() => {
+    const hasMax = selectedModelMeta?.reasoning_efforts?.some((e) => e.toLowerCase() === 'max')
+    return hasMax
+      ? [...BASE_EFFORT_OPTIONS, { value: 'max', label: 'Max' }]
+      : [...BASE_EFFORT_OPTIONS]
+  }, [selectedModelMeta])
+  const hasCustomParams = Boolean(systemPrompt.trim() || reasoningEffort || temperature !== 0.7 || maxTokens !== 4096)
 
   return (
     <div className="flex min-w-0 flex-col">
@@ -837,7 +1087,11 @@ export function PlaygroundPage() {
         title="对话试炼场"
         description={
           <span>
-            双协议真实流式回路实测，直连同源接口 <code className="rounded bg-black/[0.05] px-1.5 py-0.5 font-mono text-xs break-words dark:bg-white/[0.07]">{endpointPath}</code>，实时观测思考过程与首字延迟。
+            双协议真实流式回路实测，直连同源接口{' '}
+            <code className="inline-block rounded bg-black/[0.05] px-1.5 py-0.5 align-baseline font-mono text-xs whitespace-nowrap dark:bg-white/[0.07]">
+              {endpointPath}
+            </code>
+            ，实时观测思考过程与首字延迟。
           </span>
         }
         actions={
@@ -850,56 +1104,75 @@ export function PlaygroundPage() {
         }
       />
 
-      <Card className="flex min-h-[calc(100dvh-13.5rem)] flex-col overflow-hidden">
-        {/* 一体化工具栏（桌面紧凑单栏，390px 手机端自适应折行零溢出） */}
-        <div className="border-b border-black/[0.06] bg-black/[0.015] px-3.5 py-3 sm:px-5 dark:border-white/[0.07] dark:bg-white/[0.02]">
-          <div className="flex min-w-0 flex-wrap items-center gap-2.5">
-            <ModelPicker value={model} onChange={setModel} models={catalog.data?.models ?? []} />
+      <Card className="flex min-h-[calc(100dvh-11.5rem)] min-w-0 flex-col overflow-hidden sm:min-h-[calc(100dvh-13.5rem)]">
+        {/* 一体化响应式工具栏：移动端 (<640px) 模型选择器独占首行完整展示，协议与参数控件紧凑排在次行；桌面端宽幅单行自适应 */}
+        <div className="border-b border-black/[0.06] bg-black/[0.015] px-3 py-2.5 sm:px-5 sm:py-3 dark:border-white/[0.07] dark:bg-white/[0.02]">
+          <div className="flex min-w-0 flex-col gap-2 sm:flex-row sm:flex-wrap sm:items-center sm:gap-2.5">
+            <ModelPicker value={model} onChange={setModel} models={allCatalogModels} />
 
-            <Segmented<Protocol>
-              value={protocol}
-              onChange={setProtocol}
-              options={[
-                {
-                  value: 'openai',
-                  label: (
-                    <span>
-                      OpenAI <span className="hidden md:inline">(/v1/chat/completions)</span>
-                    </span>
-                  ),
-                },
-                {
-                  value: 'anthropic',
-                  label: (
-                    <span>
-                      Anthropic <span className="hidden md:inline">(/v1/messages)</span>
-                    </span>
-                  ),
-                },
-              ]}
-            />
+            <div className="flex w-full min-w-0 flex-wrap items-center justify-between gap-2 sm:ml-auto sm:w-auto sm:justify-end">
+              <Segmented<Protocol>
+                value={protocol}
+                onChange={setProtocol}
+                className="max-w-full shrink-0"
+                options={[
+                  {
+                    value: 'openai',
+                    label: (
+                      <span>
+                        OpenAI <span className="hidden xl:inline">(/v1/chat/completions)</span>
+                      </span>
+                    ),
+                  },
+                  {
+                    value: 'anthropic',
+                    label: (
+                      <span>
+                        Anthropic <span className="hidden xl:inline">(/v1/messages)</span>
+                      </span>
+                    ),
+                  },
+                ]}
+              />
 
-            <div className="ml-auto flex shrink-0 items-center gap-1.5">
-              <Button
-                variant={advancedOpen ? 'secondary' : 'outline'}
-                size="sm"
-                onClick={() => setAdvancedOpen((v) => !v)}
-                aria-expanded={advancedOpen}
-              >
-                <SlidersHorizontal strokeWidth={1.75} />
-                <span>参数</span>
-              </Button>
-              {turns.length > 0 && (
-                <Button variant="ghost" size="icon-sm" onClick={clearConversation} title="清空对话" aria-label="清空对话">
-                  <Trash2 strokeWidth={1.75} />
+              <div className="ml-auto flex shrink-0 items-center gap-1.5 sm:ml-0">
+                <Button
+                  variant={advancedOpen ? 'secondary' : 'outline'}
+                  size="sm"
+                  onClick={() => setAdvancedOpen((v) => !v)}
+                  aria-expanded={advancedOpen}
+                  className="gap-1.5 px-2.5 sm:px-3"
+                >
+                  <SlidersHorizontal strokeWidth={1.75} />
+                  <span>参数</span>
+                  {reasoningEffort && (
+                    <span className="rounded bg-[#0071E3]/12 px-1.5 py-0.5 font-mono text-[10.5px] leading-none font-medium text-[#0071E3] dark:bg-[#0A84FF]/20 dark:text-[#409CFF]">
+                      {reasoningEffort}
+                    </span>
+                  )}
+                  {!reasoningEffort && hasCustomParams && (
+                    <span className="size-1.5 rounded-full bg-[#0071E3] dark:bg-[#0A84FF]" aria-hidden />
+                  )}
                 </Button>
-              )}
+                {turns.length > 0 && (
+                  <Button
+                    variant="ghost"
+                    size="icon-sm"
+                    onClick={clearConversation}
+                    disabled={streaming}
+                    title="清空对话"
+                    aria-label="清空对话"
+                  >
+                    <Trash2 strokeWidth={1.75} />
+                  </Button>
+                )}
+              </div>
             </div>
           </div>
 
           {advancedOpen && (
-            <div className="mt-3 grid min-w-0 gap-3 border-t border-black/[0.06] pt-3 sm:grid-cols-12 dark:border-white/[0.07]">
-              <div className="min-w-0 sm:col-span-7">
+            <div className="mt-3 grid min-w-0 grid-cols-1 gap-3 border-t border-black/[0.06] pt-3 sm:grid-cols-12 dark:border-white/[0.07]">
+              <div className="min-w-0 sm:col-span-12 xl:col-span-5">
                 <Label htmlFor="pg-sys" hint="可选，作为 system 指令下发">
                   System Prompt
                 </Label>
@@ -908,57 +1181,81 @@ export function PlaygroundPage() {
                   value={systemPrompt}
                   onChange={(e) => setSystemPrompt(e.target.value)}
                   placeholder="例如：你是一位严谨的资深系统架构师，回答简洁清晰…"
+                  className="text-base sm:text-[13px]"
                 />
               </div>
-              <div className="min-w-0 sm:col-span-3">
-                <Label htmlFor="pg-temp" hint={`${temperature.toFixed(1)}`}>
-                  Temperature
+
+              <div className="min-w-0 sm:col-span-7 xl:col-span-4">
+                <Label
+                  hint={
+                    selectedModelMeta?.reasoning_efforts?.length
+                      ? `支持 ${selectedModelMeta.reasoning_efforts.join('/')}`
+                      : '按需下发 reasoning_effort'
+                  }
+                >
+                  思考档位 (Effort)
                 </Label>
-                <div className="flex h-9 items-center gap-2.5 px-1">
-                  <input
-                    id="pg-temp"
-                    type="range"
-                    min={0}
-                    max={1.5}
-                    step={0.1}
-                    value={temperature}
-                    onChange={(e) => setTemperature(Number(e.target.value))}
-                    className="h-1.5 w-full cursor-pointer accent-[#0071E3] dark:accent-[#0A84FF]"
-                  />
-                  <span className="w-7 shrink-0 text-right font-sans text-xs font-medium tabular-nums">{temperature.toFixed(1)}</span>
-                </div>
-              </div>
-              <div className="min-w-0 sm:col-span-2">
-                <Label htmlFor="pg-max">Max Tokens</Label>
-                <Input
-                  id="pg-max"
-                  type="number"
-                  min={64}
-                  max={65536}
-                  step={256}
-                  value={maxTokens}
-                  onChange={(e) => setMaxTokens(Math.max(64, Number(e.target.value) || 4096))}
-                  className="font-sans tabular-nums"
+                <Segmented<string>
+                  value={reasoningEffort}
+                  onChange={setReasoningEffort}
+                  className="h-auto w-full flex-wrap gap-0.5 sm:h-9 sm:w-auto sm:flex-nowrap [&_button]:flex-1 [&_button]:justify-center [&_button]:px-2 sm:[&_button]:flex-initial sm:[&_button]:px-2.5"
+                  options={effortOptions}
                 />
+              </div>
+
+              <div className="grid min-w-0 grid-cols-2 gap-2.5 sm:col-span-5 xl:col-span-3">
+                <div className="min-w-0">
+                  <Label htmlFor="pg-temp" hint={`${temperature.toFixed(1)}`}>
+                    Temperature
+                  </Label>
+                  <div className="flex h-9 items-center gap-2 px-1">
+                    <input
+                      id="pg-temp"
+                      type="range"
+                      min={0}
+                      max={1.5}
+                      step={0.1}
+                      value={temperature}
+                      onChange={(e) => setTemperature(Number(e.target.value))}
+                      className="h-1.5 min-w-0 flex-1 cursor-pointer accent-[#0071E3] dark:accent-[#0A84FF]"
+                    />
+                    <span className="w-6 shrink-0 text-right font-sans text-xs font-medium tabular-nums">
+                      {temperature.toFixed(1)}
+                    </span>
+                  </div>
+                </div>
+                <div className="min-w-0">
+                  <Label htmlFor="pg-max">Max Tokens</Label>
+                  <Input
+                    id="pg-max"
+                    type="number"
+                    min={64}
+                    max={65536}
+                    step={256}
+                    value={maxTokens}
+                    onChange={(e) => setMaxTokens(Math.max(64, Number(e.target.value) || 4096))}
+                    className="px-2.5 font-sans text-base tabular-nums sm:text-[13px]"
+                  />
+                </div>
               </div>
             </div>
           )}
         </div>
 
-        {/* 消息流工作区 */}
-        <div className="min-h-[320px] flex-1 overflow-y-auto px-3.5 py-5 sm:px-6">
+        {/* 消息流工作区（严禁任何子项产生横向溢出） */}
+        <div className="min-h-[280px] min-w-0 flex-1 overflow-x-hidden overflow-y-auto px-3 py-4 sm:min-h-[320px] sm:px-6 sm:py-5">
           {turns.length === 0 ? (
-            <div className="mx-auto flex h-full max-w-xl flex-col items-center justify-center py-10 text-center">
+            <div className="mx-auto flex h-full max-w-xl min-w-0 flex-col items-center justify-center py-8 text-center sm:py-10">
               <div className="mb-4 flex size-12 items-center justify-center rounded-2xl border border-black/[0.06] bg-[#0071E3]/[0.08] text-[#0071E3] dark:border-white/[0.08] dark:bg-[#0A84FF]/[0.15] dark:text-[#409CFF]">
                 <MessagesSquare className="size-5" strokeWidth={1.75} />
               </div>
               <h2 className="text-[16px] font-semibold tracking-[-0.01em]">开始流式对话实测</h2>
-              <p className="text-muted-foreground mt-1.5 max-w-md text-[13px] leading-relaxed">
-                当前选用 <span className="text-foreground font-medium">{model}</span>，通过{' '}
+              <p className="text-muted-foreground mt-1.5 max-w-md min-w-0 px-1 text-[13px] leading-relaxed break-words">
+                当前选用 <span className="text-foreground font-mono text-[12.5px] font-medium break-words [overflow-wrap:anywhere]">{model}</span>，通过{' '}
                 <span className="text-foreground font-medium">{protocol === 'openai' ? 'OpenAI Chat' : 'Anthropic Messages'}</span> 协议验证路由选号、思考链路与流式吞吐。
               </p>
 
-              <div className="mt-6 grid w-full gap-2 sm:grid-cols-3">
+              <div className="mt-6 grid w-full min-w-0 gap-2 sm:grid-cols-3">
                 {QUICK_PROMPTS.map((qp) => (
                   <button
                     key={qp.label}
@@ -973,12 +1270,12 @@ export function PlaygroundPage() {
               </div>
             </div>
           ) : (
-            <div className="mx-auto max-w-3xl space-y-5">
+            <div className="mx-auto max-w-3xl min-w-0 space-y-5">
               {turns.map((turn, idx) => {
                 if (turn.role === 'user') {
                   return (
                     <div key={turn.id} className="flex min-w-0 justify-end gap-2.5">
-                      <div className="max-w-[88%] min-w-0 rounded-2xl rounded-tr-md bg-[#0071E3] px-4 py-2.5 text-[13.5px] leading-relaxed whitespace-pre-wrap break-words text-white shadow-[0_1px_2px_rgba(0,113,227,0.2)] sm:max-w-[78%] dark:bg-[#0A84FF]">
+                      <div className="max-w-[90%] min-w-0 overflow-hidden rounded-2xl rounded-tr-md bg-[#0071E3] px-3.5 py-2.5 text-[13.5px] leading-relaxed whitespace-pre-wrap break-words [overflow-wrap:anywhere] text-white shadow-[0_1px_2px_rgba(0,113,227,0.2)] sm:max-w-[78%] sm:px-4 dark:bg-[#0A84FF]">
                         {turn.content}
                       </div>
                       <div className="hidden size-7 shrink-0 items-center justify-center rounded-full border border-black/[0.07] bg-black/[0.04] sm:flex dark:border-white/[0.1] dark:bg-white/[0.06]">
@@ -990,39 +1287,41 @@ export function PlaygroundPage() {
 
                 const isLast = idx === turns.length - 1
                 const tel = turn.telemetry
+                const hasToolCalls = Boolean(turn.toolCalls && turn.toolCalls.length > 0)
                 return (
                   <div key={turn.id} className="flex min-w-0 items-start gap-2.5 sm:gap-3">
                     <div className="mt-0.5 hidden size-7 shrink-0 items-center justify-center rounded-full border border-black/[0.07] bg-[#0071E3]/[0.09] text-[#0071E3] sm:flex dark:border-white/[0.1] dark:bg-[#0A84FF]/[0.16] dark:text-[#409CFF]">
                       <Bot className="size-3.5" strokeWidth={1.75} />
                     </div>
 
-                    <div className="min-w-0 flex-1">
-                      <ReasoningPanel reasoning={turn.reasoning} streaming={turn.streaming} hasContent={Boolean(turn.content)} />
+                    <div className="max-w-full min-w-0 flex-1">
+                      <ReasoningPanel reasoning={turn.reasoning} streaming={turn.streaming} hasContent={Boolean(turn.content || hasToolCalls)} />
 
                       {turn.error ? (
-                        <div className="rounded-xl border border-[#FF453A]/25 bg-[#FF453A]/[0.06] px-4 py-3 text-[13px] text-[#D70015] dark:border-[#FF453A]/30 dark:bg-[#FF453A]/[0.1] dark:text-[#FF6961]">
-                          <div className="flex items-start gap-2">
+                        <div className="max-w-full min-w-0 overflow-hidden rounded-xl border border-[#FF453A]/25 bg-[#FF453A]/[0.06] px-3.5 py-3 text-[13px] text-[#D70015] sm:px-4 dark:border-[#FF453A]/30 dark:bg-[#FF453A]/[0.1] dark:text-[#FF6961]">
+                          <div className="flex min-w-0 items-start gap-2">
                             <AlertCircle className="mt-0.5 size-4 shrink-0" strokeWidth={1.75} />
-                            <div className="min-w-0 flex-1 break-words">{turn.error}</div>
+                            <div className="min-w-0 flex-1 break-words [overflow-wrap:anywhere]">{turn.error}</div>
                           </div>
                         </div>
-                      ) : turn.content ? (
-                        <div className="min-w-0 rounded-2xl rounded-tl-md border border-black/[0.06] bg-[#FAFAFC] px-4 py-3 dark:border-white/[0.07] dark:bg-[#17171C]">
-                          <SafeMarkdown text={turn.content} />
+                      ) : turn.content || hasToolCalls ? (
+                        <div className="max-w-full min-w-0 overflow-hidden rounded-2xl rounded-tl-md border border-black/[0.06] bg-[#FAFAFC] px-3.5 py-3 sm:px-4 dark:border-white/[0.07] dark:bg-[#17171C]">
+                          {turn.content && <SafeMarkdown text={turn.content} />}
+                          {turn.toolCalls && <ToolCallsPanel calls={turn.toolCalls} />}
                           {turn.streaming && (
                             <span className="ml-1 inline-block h-3.5 w-1.5 animate-pulse rounded-xs bg-[#0071E3] align-middle dark:bg-[#0A84FF]" />
                           )}
                         </div>
                       ) : turn.streaming ? (
-                        <div className="text-muted-foreground inline-flex items-center gap-2 rounded-xl border border-black/[0.06] bg-[#FAFAFC] px-3.5 py-2.5 text-xs dark:border-white/[0.07] dark:bg-[#17171C]">
-                          <span className="size-2 animate-ping rounded-full bg-[#0071E3] dark:bg-[#0A84FF]" />
-                          <span>正在等待上游首字响应…</span>
+                        <div className="text-muted-foreground inline-flex max-w-full items-center gap-2 rounded-xl border border-black/[0.06] bg-[#FAFAFC] px-3.5 py-2.5 text-xs dark:border-white/[0.07] dark:bg-[#17171C]">
+                          <span className="size-2 shrink-0 animate-ping rounded-full bg-[#0071E3] dark:bg-[#0A84FF]" />
+                          <span className="truncate">正在等待上游首字响应…</span>
                         </div>
                       ) : null}
 
-                      {/* 底部极客遥测微徽标（全 tabular-nums） */}
+                      {/* 底部极客遥测微徽标（全 tabular-nums + flex-wrap 自然折行） */}
                       {!turn.streaming && (tel || turn.error) && (
-                        <div className="mt-2 flex flex-wrap items-center gap-1.5 text-[11px]">
+                        <div className="mt-2 flex min-w-0 flex-wrap items-center gap-1.5 text-[11px]">
                           {tel && (
                             <>
                               {tel.ttftMs !== null && (
@@ -1048,15 +1347,21 @@ export function PlaygroundPage() {
                                   {fmtInt(tel.outputTokens)} tok
                                 </span>
                               )}
+                              {tel.effort && (
+                                <span className="text-muted-foreground inline-flex items-center gap-1 rounded-md border border-black/[0.06] bg-black/[0.025] px-2 py-0.5 font-mono text-[10.5px] dark:border-white/[0.07] dark:bg-white/[0.04]">
+                                  <Brain className="size-3 text-[#0071E3] dark:text-[#409CFF]" strokeWidth={1.75} />
+                                  {tel.effort}
+                                </span>
+                              )}
                             </>
                           )}
 
-                          <div className="ml-auto flex items-center gap-1">
+                          <div className="ml-auto flex shrink-0 items-center gap-1">
                             {turn.content && (
                               <button
                                 type="button"
                                 onClick={() => void copyReply(turn)}
-                                className="text-muted-foreground hover:text-foreground inline-flex cursor-pointer items-center gap-1 rounded-md px-1.5 py-0.5 transition-colors hover:bg-black/[0.05] dark:hover:bg-white/[0.07]"
+                                className="text-muted-foreground hover:text-foreground inline-flex cursor-pointer items-center gap-1 rounded-md px-2 py-1 transition-all duration-150 active:scale-[0.98] hover:bg-black/[0.05] dark:hover:bg-white/[0.07]"
                               >
                                 {copiedTurnId === turn.id ? (
                                   <Check className="size-3 text-[#30D158]" strokeWidth={2} />
@@ -1070,7 +1375,7 @@ export function PlaygroundPage() {
                               <button
                                 type="button"
                                 onClick={retryLast}
-                                className="text-muted-foreground hover:text-foreground inline-flex cursor-pointer items-center gap-1 rounded-md px-1.5 py-0.5 transition-colors hover:bg-black/[0.05] dark:hover:bg-white/[0.07]"
+                                className="text-muted-foreground hover:text-foreground inline-flex cursor-pointer items-center gap-1 rounded-md px-2 py-1 transition-all duration-150 active:scale-[0.98] hover:bg-black/[0.05] dark:hover:bg-white/[0.07]"
                               >
                                 <RotateCcw className="size-3" strokeWidth={1.75} />
                                 <span>重试</span>
@@ -1088,8 +1393,8 @@ export function PlaygroundPage() {
           )}
         </div>
 
-        {/* 底部消息输入栏 */}
-        <div className="border-t border-black/[0.06] bg-white/70 p-3 sm:px-5 sm:py-3.5 dark:border-white/[0.07] dark:bg-[#121215]/70">
+        {/* 底部消息输入栏（适配移动端虚拟键盘与底部安全区 safe-area-inset-bottom） */}
+        <div className="border-t border-black/[0.06] bg-white/80 px-3 pt-2.5 pb-[max(0.75rem,env(safe-area-inset-bottom))] backdrop-blur-md sm:px-5 sm:pt-3.5 sm:pb-[max(0.875rem,env(safe-area-inset-bottom))] dark:border-white/[0.07] dark:bg-[#121215]/80">
           <form
             onSubmit={(e) => {
               e.preventDefault()
@@ -1109,15 +1414,27 @@ export function PlaygroundPage() {
               rows={2}
               placeholder="输入测试消息…（Enter 发送，Shift + Enter 换行）"
               aria-label="对话输入框"
-              className="placeholder:text-muted-foreground/70 focus-visible:border-ring focus-visible:ring-ring/30 max-h-40 min-h-[44px] min-w-0 flex-1 resize-y rounded-xl border border-black/[0.09] bg-white px-3.5 py-2.5 text-[13.5px] leading-relaxed shadow-[0_1px_2px_rgba(0,0,0,0.02)] outline-none focus-visible:ring-[3px] dark:border-white/[0.1] dark:bg-[#18181C]"
+              className="placeholder:text-muted-foreground/70 focus-visible:border-ring focus-visible:ring-ring/30 max-h-40 min-h-[44px] min-w-0 flex-1 resize-y rounded-xl border border-black/[0.09] bg-white px-3.5 py-2.5 text-base leading-relaxed shadow-[0_1px_2px_rgba(0,0,0,0.02)] outline-none focus-visible:ring-[3px] sm:text-[13.5px] dark:border-white/[0.1] dark:bg-[#18181C]"
             />
             {streaming ? (
-              <Button type="button" variant="destructive" size="md" onClick={stopGeneration} className="h-[44px] px-4">
+              <Button
+                type="button"
+                variant="destructive"
+                size="md"
+                onClick={stopGeneration}
+                className="h-[44px] min-w-[76px] px-3.5 active:scale-[0.98] sm:px-4"
+              >
                 <Square className="fill-current" strokeWidth={1.75} />
                 <span>停止</span>
               </Button>
             ) : (
-              <Button type="submit" variant="default" size="md" disabled={!input.trim()} className="h-[44px] px-4">
+              <Button
+                type="submit"
+                variant="default"
+                size="md"
+                disabled={!input.trim()}
+                className="h-[44px] min-w-[76px] px-3.5 active:scale-[0.98] sm:px-4"
+              >
                 <CornerDownLeft strokeWidth={1.75} />
                 <span>发送</span>
               </Button>

@@ -3,6 +3,7 @@ import {
   CalendarCheck,
   CheckCircle2,
   Clock,
+  ExternalLink,
   Gift,
   Info,
   ListChecks,
@@ -293,32 +294,32 @@ export function TasksPage() {
       />
 
       {/* 1. 自动调度状态卡（后台定时运行） */}
-      <Card className={cn('mb-4 p-4 sm:p-5', !auto && 'border-[#FF9F0A]/40 bg-[#FF9F0A]/[0.05]')}>
-        <div className="flex flex-wrap items-center justify-between gap-3">
-          <div className="flex min-w-0 items-center gap-2.5">
+      <Card className={cn('mb-4 min-w-0 overflow-hidden p-4 sm:p-5', !auto && 'border-[#FF9F0A]/40 bg-[#FF9F0A]/[0.05]')}>
+        <div className="flex flex-wrap items-start justify-between gap-3 sm:items-center">
+          <div className="flex min-w-0 flex-1 items-start gap-2.5 sm:items-center">
             <div
               className={cn(
-                'flex size-8 shrink-0 items-center justify-center rounded-lg',
+                'mt-0.5 flex size-8 shrink-0 items-center justify-center rounded-lg sm:mt-0',
                 auto ? 'bg-black/[0.04] text-foreground dark:bg-white/[0.06]' : 'bg-[#FF9F0A]/15 text-[#B25E00] dark:text-[#FF9F0A]',
               )}
             >
               <Clock className="size-4" strokeWidth={1.75} />
             </div>
-            <div className="min-w-0">
+            <div className="min-w-0 flex-1">
               <div className="flex flex-wrap items-center gap-2">
                 <span className="text-[14.5px] font-semibold tracking-[-0.01em]">自动调度（后台定时运行）</span>
                 <Badge tone={auto ? 'success' : 'warning'} dot>
                   {auto ? '已开启' : '已暂停'}
                 </Badge>
               </div>
-              <p className="text-muted-foreground mt-0.5 text-xs">
+              <p className="text-muted-foreground mt-0.5 text-xs leading-relaxed break-words">
                 {auto
                   ? '按北京时间自动运行以下日常计划（一次性「限时补偿积分」不包含在内，需手动操作）。'
                   : '定时任务已暂停，期间仅通过下方手动按钮触发；重新打开后立即生效，无需重启。'}
               </p>
             </div>
           </div>
-          <div className="flex shrink-0 items-center gap-3">
+          <div className="ml-auto flex shrink-0 items-center gap-3 sm:ml-0">
             <Switch
               label="自动调度"
               checked={auto}
@@ -351,7 +352,7 @@ export function TasksPage() {
       </Card>
 
       {/* 2. 账号覆盖说明（实时基于当前账号池与供应商能力计算） */}
-      <Card className="mb-4 p-4 sm:p-5">
+      <Card className="mb-4 min-w-0 overflow-hidden p-4 sm:p-5">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex min-w-0 items-center gap-2">
             <Info className="text-muted-foreground size-4 shrink-0" strokeWidth={1.75} />
@@ -536,7 +537,7 @@ export function TasksPage() {
       </div>
 
       {/* 4. 最近一次手动执行结果 */}
-      <Card className="mt-4 min-w-0">
+      <Card className="mt-4 min-w-0 overflow-hidden">
         <CardHeader className="flex-wrap gap-3">
           <div className="min-w-0">
             <CardTitle>执行结果</CardTitle>
@@ -890,26 +891,32 @@ function ResultTable({
                     )}
                   </span>
                 </TD>
-                <TD className={cn('min-w-[220px] whitespace-normal break-words text-[12.5px] leading-relaxed', r.status === 'fail' ? 'text-danger' : 'text-muted-foreground')}>
-                  {r.detail}
+                <TD
+                  className={cn(
+                    'min-w-[220px] text-[12.5px] leading-relaxed whitespace-normal break-words [overflow-wrap:anywhere]',
+                    r.status === 'fail' ? 'text-danger' : 'text-muted-foreground',
+                  )}
+                >
+                  <div>{r.detail}</div>
                   {r.provider === 'raccoon' && r.status === 'manual' && (
-                    <div className="mt-2 flex flex-wrap items-center gap-2">
+                    <div className="mt-2 flex flex-wrap items-center gap-1.5">
                       <a
                         href="https://xiaohuanxiong.com/work"
                         target="_blank"
                         rel="noreferrer"
-                        className="text-primary inline-flex items-center gap-1 font-medium underline decoration-dotted underline-offset-2"
+                        className="border-input bg-card text-foreground hover:bg-muted inline-flex h-7 items-center gap-1 rounded-md border px-2.5 text-xs font-medium whitespace-nowrap shadow-xs transition-all active:scale-[0.98]"
                       >
-                        打开官网领取
+                        <ExternalLink className="size-3 shrink-0" strokeWidth={1.75} />
+                        <span>打开官网领取</span>
                       </a>
-                      <span className="text-muted-foreground/40">·</span>
                       <button
                         type="button"
                         onClick={onRefreshRaccoon}
                         disabled={refreshingRaccoon}
-                        className="text-primary cursor-pointer font-medium underline decoration-dotted underline-offset-2 disabled:cursor-not-allowed disabled:opacity-50"
+                        className="border-input bg-card text-foreground hover:bg-muted inline-flex h-7 cursor-pointer items-center gap-1 rounded-md border px-2.5 text-xs font-medium whitespace-nowrap shadow-xs transition-all active:scale-[0.98] disabled:cursor-not-allowed disabled:opacity-50"
                       >
-                        {refreshingRaccoon ? '刷新中…' : '我已领取，刷新状态'}
+                        <RefreshCw className={cn('size-3 shrink-0', refreshingRaccoon && 'animate-spin')} strokeWidth={1.75} />
+                        <span>{refreshingRaccoon ? '刷新中…' : '我已领取，刷新状态'}</span>
                       </button>
                     </div>
                   )}
@@ -944,16 +951,16 @@ function TaskProgress() {
   const nextStepFormatted = nextStep ? formatStepLabel(nextStep.code, nextStep.action) : null
 
   return (
-    <Card className="mt-4 min-w-0">
-      <CardHeader className="flex-wrap gap-3">
+    <Card className="mt-4 min-w-0 overflow-hidden">
+      <CardHeader className="flex-col items-stretch gap-3 sm:flex-row sm:flex-wrap sm:items-center">
         <div className="min-w-0 flex-1">
           <CardTitle>Buddy 每日任务进度（后台异步）</CardTitle>
           <CardDescription>
             仅显示国内版 Buddy 每日任务的后台异步分步进度（一键签到与限时补偿为即时结果，请看上方「执行结果」）；进行中每 5 秒自动刷新。
           </CardDescription>
         </div>
-        <div className="flex max-w-full items-center gap-2">
-          <Select aria-label="选择 Buddy 账号" value={uid} onChange={(e) => setUid(e.target.value)} className="w-44 sm:w-52" disabled={!buddy.length}>
+        <div className="flex w-full min-w-0 items-center gap-2 sm:w-auto">
+          <Select aria-label="选择 Buddy 账号" value={uid} onChange={(e) => setUid(e.target.value)} className="min-w-0 flex-1 text-base sm:w-52 sm:flex-none sm:text-[13px]" disabled={!buddy.length}>
             {!buddy.length && <option value="">没有可用的国内版 Buddy 账号</option>}
             {buddy.map((a) => (
               <option key={a.uid} value={a.uid}>
@@ -1006,15 +1013,15 @@ function TaskProgress() {
           {nextStepFormatted && (
             <div className="mt-3 flex flex-wrap items-center gap-2 rounded-lg border border-[#0071E3]/20 bg-[#0071E3]/[0.05] px-3 py-2 text-xs dark:border-[#0A84FF]/25 dark:bg-[#0A84FF]/[0.08]">
               <Loader2 className="size-3.5 shrink-0 animate-spin text-primary" strokeWidth={1.75} />
-              <span className="text-foreground font-medium">当前队列下一步：{nextStepFormatted.title}</span>
-              <span className="text-muted-foreground font-mono text-[11px]">({nextStepFormatted.raw})</span>
+              <span className="text-foreground font-medium break-words">当前队列下一步：{nextStepFormatted.title}</span>
+              <span className="text-muted-foreground font-mono text-[11px] break-all">({nextStepFormatted.raw})</span>
             </div>
           )}
 
           {st.lastError && (
             <div className="border-danger/25 bg-danger/[0.06] text-danger mt-3 flex items-start gap-2 rounded-lg border px-3 py-2 text-[12.5px] leading-relaxed">
               <AlertTriangle className="mt-0.5 size-4 shrink-0" strokeWidth={1.75} />
-              <span className="min-w-0 flex-1 break-words">最后错误：{st.lastError}</span>
+              <span className="min-w-0 flex-1 break-words [overflow-wrap:anywhere]">最后错误：{st.lastError}</span>
             </div>
           )}
 
@@ -1022,7 +1029,7 @@ function TaskProgress() {
             {st.done.map((d, i) => {
               const step = formatStepLabel(d.code, d.action)
               return (
-                <li key={`${i}-${d.code}-${d.action}`} className="flex items-start gap-3 px-3.5 py-2.5 text-[13px]">
+                <li key={`${i}-${d.code}-${d.action}`} className="flex min-w-0 items-start gap-2.5 px-3 py-2.5 text-[13px] sm:gap-3 sm:px-3.5">
                   <span className="text-muted-foreground mt-0.5 w-5 shrink-0 text-right font-sans text-xs tabular-nums">{i + 1}.</span>
                   {d.ok ? (
                     <CheckCircle2 className="text-success mt-0.5 size-4 shrink-0" strokeWidth={1.75} />
@@ -1031,14 +1038,14 @@ function TaskProgress() {
                   )}
                   <div className="min-w-0 flex-1">
                     <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5">
-                      <span className="font-medium text-foreground">{step.title}</span>
-                      <Badge tone={d.ok ? 'success' : 'danger'} className="h-[18px] px-1.5 text-[10.5px]">
+                      <span className="font-medium text-foreground break-words">{step.title}</span>
+                      <Badge tone={d.ok ? 'success' : 'danger'} className="h-[18px] shrink-0 px-1.5 text-[10.5px]">
                         {d.ok ? '成功' : '失败'}
                       </Badge>
-                      <span className="text-muted-foreground font-mono text-[11px]">{step.raw}</span>
+                      <span className="text-muted-foreground font-mono text-[11px] break-all">{step.raw}</span>
                     </div>
                     {d.detail && (
-                      <div className={cn('mt-0.5 text-xs leading-relaxed break-words', d.ok ? 'text-muted-foreground' : 'text-danger')}>
+                      <div className={cn('mt-0.5 text-xs leading-relaxed break-words [overflow-wrap:anywhere]', d.ok ? 'text-muted-foreground' : 'text-danger')}>
                         {d.detail}
                       </div>
                     )}

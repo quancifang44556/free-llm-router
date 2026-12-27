@@ -16,9 +16,12 @@ Textarea.displayName = 'Textarea'
 
 export function Label({ children, hint, htmlFor }: { children: string; hint?: string; htmlFor?: string }) {
   return (
-    <label htmlFor={htmlFor} className="mb-1.5 flex items-baseline justify-between text-[13px] font-medium">
-      {children}
-      {hint && <span className="text-muted-foreground text-xs font-normal">{hint}</span>}
+    <label
+      htmlFor={htmlFor}
+      className="mb-1.5 flex min-w-0 flex-wrap items-baseline justify-between gap-x-2 gap-y-0.5 text-[13px] font-medium"
+    >
+      <span className="min-w-0 break-words">{children}</span>
+      {hint && <span className="text-muted-foreground text-xs font-normal break-words">{hint}</span>}
     </label>
   )
 }

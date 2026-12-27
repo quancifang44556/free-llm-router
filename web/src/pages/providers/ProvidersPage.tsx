@@ -70,9 +70,12 @@ import { ProviderSheet, type SheetTab } from './ProviderSheet'
 /** 按供应商给出易懂的余额口径说明，避免用户看到 0 积分或 — 时误以为登录失败。 */
 export function providerBalanceHint(provider: Provider | undefined): string {
   if (provider && !provider.capabilities.balance) {
-    return provider.capabilities.balanceBlockedReason || '该供应商未提供在线余额查询接口，不影响正常调用对话。'
+    return (provider.capabilities.balanceBlockedReason || '该供应商未提供在线余额查询接口，不影响正常调用对话。').replace(/\*\*/g, '')
   }
   const id = provider?.id ?? ''
+  if (id === 'zcode') {
+    return 'ZCode 余额按可用 Token 额度统计；生效套餐与活动免费额度卡明细可点进供应商抽屉查看。'
+  }
   if (id === 'qoder' || id === 'qodercn') {
     return 'Qoder 按套餐与赠送积分计费：未开通对应套餐或赠送积分用完时会显示 0（部分模型可能触发 112 套餐限制），登录本身仍是有效的；可点「刷新余额」同步最新数值。'
   }
@@ -357,17 +360,17 @@ export function ProvidersPage() {
           ⇒ `min-w-0` 让子项允许收缩，表格的 `overflow-x-auto` 才真正接管横向滚动
           （用户只在表格区域内横滑，页面本身不横移）。这是 Grid/Flex 的经典陷阱。
         */}
-        <Card className="min-w-0 xl:col-span-2">
+        <Card className="min-w-0 overflow-hidden">
           <CardHeader className="flex-col gap-3 sm:flex-row sm:items-center">
-            <div>
+            <div className="min-w-0">
               <CardTitle>账号</CardTitle>
-              <CardDescription className="font-sans tabular-nums">
+              <CardDescription className="font-sans tabular-nums break-words">
                 共 {accounts.data?.length ?? 0} 个
                 {selectedProvider ? ` · 当前筛选 ${providerName(selectedProvider)}（${rows.length} 个）` : ` · 分布于 ${providerTabs.length} 家供应商`}
               </CardDescription>
             </div>
-            <div className="flex w-full flex-wrap items-center gap-2 sm:w-auto">
-              <div className="relative w-full sm:w-52">
+            <div className="flex w-full min-w-0 flex-wrap items-center gap-2 sm:w-auto">
+              <div className="relative w-full min-w-0 sm:w-52">
                 <Search className="text-muted-foreground absolute top-1/2 left-2.5 size-4 -translate-y-1/2" />
                 {/*
                   ⚠️ `type="search"` + `autoComplete="off"` 是为了**挡住浏览器自动填充**
@@ -385,7 +388,7 @@ export function ProvidersPage() {
               <Segmented<Filter>
                 value={filter}
                 onChange={setFilter}
-                className="h-8 [&_button]:h-6 [&_button]:px-2.5 [&_button]:text-xs"
+                className="h-auto min-h-8 max-w-full flex-wrap [&_button]:h-6 [&_button]:px-2.5 [&_button]:text-xs"
                 options={[
                   { value: 'all', label: '全部' },
                   { value: 'ok', label: '正常' },
@@ -397,7 +400,7 @@ export function ProvidersPage() {
                 <Segmented<ViewMode>
                   value={viewMode}
                   onChange={setViewMode}
-                  className="h-8 [&_button]:h-6 [&_button]:px-2 [&_button]:text-xs"
+                  className="h-auto min-h-8 max-w-full flex-wrap [&_button]:h-6 [&_button]:px-2 [&_button]:text-xs"
                   options={[
                     {
                       value: 'grouped',
@@ -534,11 +537,11 @@ export function ProvidersPage() {
           而内容只有两行供应商 ⇒ 卡片下半部分 400px 全是空白。
           改成贴顶后卡片只占自身内容高度，视觉上不再是「未加载完」的样子。
         */}
-        <Card className="flex flex-col self-start">
-          <CardHeader>
-            <div>
+        <Card className="flex min-w-0 flex-col self-start">
+          <CardHeader className="flex-wrap gap-2">
+            <div className="min-w-0">
               <CardTitle>供应商</CardTitle>
-              <CardDescription>
+              <CardDescription className="font-sans tabular-nums">
                 {withAccounts} 家有账号 · 共 {providers.data?.providers.length ?? 0} 家
               </CardDescription>
             </div>
@@ -587,13 +590,17 @@ export function ProvidersPage() {
                   <button
                     key={p.id}
                     onClick={() => openSheet(p)}
-                    className="hover:bg-muted/70 group flex w-full cursor-pointer items-center gap-3 rounded-lg px-3 py-2.5 text-left"
+                    className="hover:bg-muted/70 group flex w-full min-w-0 cursor-pointer items-center gap-3 rounded-lg px-3 py-2.5 text-left"
                   >
                     <ProviderAvatar id={p.id} name={p.name} />
                     <div className="min-w-0 flex-1">
-                      <div className="flex items-center gap-1.5">
+                      <div className="flex min-w-0 items-center gap-1.5">
                         <span className="truncate text-[13.5px] font-medium">{p.name}</span>
-                        {providers.data?.disabled?.includes(p.id) && <Badge tone="danger">已停用</Badge>}
+                        {providers.data?.disabled?.includes(p.id) && (
+                          <Badge tone="danger" className="shrink-0">
+                            已停用
+                          </Badge>
+                        )}
                         {pin && (
                           <span title={`已指定账号：${pin.nickname || pin.uid}（${PIN_META[pin.mode].label}）`} className="text-primary shrink-0">
                             <Pin className="size-3.5" strokeWidth={2.5} />
@@ -604,7 +611,7 @@ export function ProvidersPage() {
                         {list.length ? (
                           <>
                             <span className="inline-flex items-center gap-1.5">
-                              <span className={cn('size-1.5 rounded-full', ok === list.length ? 'bg-success' : ok ? 'bg-warning' : 'bg-danger')} />
+                              <span className={cn('size-1.5 shrink-0 rounded-full', ok === list.length ? 'bg-success' : ok ? 'bg-warning' : 'bg-danger')} />
                               <span className="font-sans tabular-nums">
                                 {ok}/{list.length} 可用
                               </span>
@@ -620,7 +627,7 @@ export function ProvidersPage() {
                       </div>
                     </div>
                     <HealthBar list={list} />
-                    <ChevronRight className="text-muted-foreground/50 group-hover:text-muted-foreground size-4" />
+                    <ChevronRight className="text-muted-foreground/50 group-hover:text-muted-foreground size-4 shrink-0" />
                   </button>
                 )
               })
@@ -721,7 +728,7 @@ function SortableProviders({ items, counts, onCommit }: { items: Provider[]; cou
             </button>
             <ProviderAvatar id={p.id} name={p.name} />
             <span className="min-w-0 flex-1 truncate text-[13.5px] font-medium">{p.name}</span>
-            <span className="text-muted-foreground text-xs">{n ? `${n} 个账号` : '暂无账号'}</span>
+            <span className="text-muted-foreground shrink-0 font-sans text-xs tabular-nums">{n ? `${n} 个账号` : '暂无账号'}</span>
           </div>
         )
       })}
@@ -1252,7 +1259,7 @@ export function AccountsTable({
                   )
                 })()}
                 {!compact && (
-                  <TD className="tabular text-muted-foreground hidden text-right lg:table-cell">
+                  <TD className="tabular text-muted-foreground hidden text-right font-sans tabular-nums lg:table-cell">
                     <span className="text-foreground">{fmtInt(a.successCount)}</span> / {fmtInt(a.errTotal)}
                   </TD>
                 )}
@@ -1333,12 +1340,12 @@ export function AccountsTable({
                         />
                       </td>
                     )}
-                    <td colSpan={selectable ? totalCols - 1 : totalCols} className="px-4 py-2 align-middle">
-                      <div className="flex flex-wrap items-center justify-between gap-2">
+                    <td colSpan={selectable ? totalCols - 1 : totalCols} className="px-3 py-2 align-middle sm:px-4">
+                      <div className="flex min-w-0 items-center justify-between gap-2">
                         <button
                           type="button"
                           onClick={() => toggleGroup(g.id)}
-                          className="group/grp flex min-w-0 cursor-pointer items-center gap-2 text-left"
+                          className="group/grp flex min-w-0 flex-1 cursor-pointer items-center gap-2 text-left"
                           aria-expanded={!isCollapsed}
                         >
                           {isCollapsed ? (
@@ -1348,8 +1355,8 @@ export function AccountsTable({
                           )}
                           <ProviderAvatar id={g.id} name={g.name} size="sm" />
                           <span className="truncate text-[13px] font-semibold group-hover/grp:underline">{g.name}</span>
-                          <span className="inline-flex items-center gap-1.5 rounded-full border border-black/[0.06] bg-white/80 px-2 py-0.5 font-sans text-[11px] font-medium tabular-nums dark:border-white/[0.08] dark:bg-white/[0.06]">
-                            <span className={cn('size-1.5 rounded-full', dotColor)} />
+                          <span className="inline-flex shrink-0 items-center gap-1.5 rounded-full border border-black/[0.06] bg-white/80 px-2 py-0.5 font-sans text-[11px] font-medium whitespace-nowrap tabular-nums dark:border-white/[0.08] dark:bg-white/[0.06]">
+                            <span className={cn('size-1.5 shrink-0 rounded-full', dotColor)} />
                             {g.ok}/{g.items.length} 可用
                           </span>
                           {(() => {
@@ -1357,13 +1364,13 @@ export function AccountsTable({
                             const tip = providerBalanceHint(prov)
                             if (prov && !prov.capabilities.balance) {
                               return (
-                                <span className="text-muted-foreground hidden text-xs sm:inline" title={tip}>
+                                <span className="text-muted-foreground hidden shrink-0 text-xs whitespace-nowrap sm:inline" title={tip}>
                                   不支持查余额
                                 </span>
                               )
                             }
                             return (
-                              <span className="text-muted-foreground hidden font-sans text-xs tabular-nums sm:inline" title={tip}>
+                              <span className="text-muted-foreground hidden shrink-0 font-sans text-xs whitespace-nowrap tabular-nums sm:inline" title={tip}>
                                 {g.credits > 0 ? `合计 ${fmtInt(g.credits)} 积分` : '0 积分（无额度或未刷新）'}
                               </span>
                             )
@@ -1373,7 +1380,7 @@ export function AccountsTable({
                           <button
                             type="button"
                             onClick={() => onOpenProvider(g.id)}
-                            className="text-muted-foreground hover:text-foreground inline-flex shrink-0 cursor-pointer items-center gap-1 rounded-md px-2 py-1 text-xs font-medium transition-colors hover:bg-black/[0.05] dark:hover:bg-white/[0.06]"
+                            className="text-muted-foreground hover:text-foreground inline-flex shrink-0 cursor-pointer items-center gap-1 rounded-md px-2 py-1 text-xs font-medium whitespace-nowrap transition-colors hover:bg-black/[0.05] dark:hover:bg-white/[0.06]"
                           >
                             <span>管理</span>
                             <ChevronRight className="size-3.5" strokeWidth={1.75} />
@@ -1411,8 +1418,8 @@ export function AccountsTable({
       >
         {confirm && (
           <div className="bg-muted/60 rounded-lg px-4 py-3">
-            <div className="font-medium">{confirm.nickname}</div>
-            <div className="text-muted-foreground font-mono text-xs">{confirm.uid}</div>
+            <div className="font-medium break-words">{confirm.nickname}</div>
+            <div className="text-muted-foreground font-mono text-xs break-all">{confirm.uid}</div>
           </div>
         )}
       </Dialog>
@@ -1515,8 +1522,8 @@ function AccountSafetyDialog({ account, onClose }: { account: Account | null; on
       {account && (
         <div className="space-y-3">
           <div className="bg-muted/60 rounded-lg px-4 py-2.5">
-            <div className="font-medium">{account.nickname || '未命名'}</div>
-            <div className="text-muted-foreground font-mono text-[11.5px]">{account.uid}</div>
+            <div className="font-medium break-words">{account.nickname || '未命名'}</div>
+            <div className="text-muted-foreground font-mono text-[11.5px] break-all">{account.uid}</div>
           </div>
 
           {q.isLoading && <Skeleton className="h-24 w-full" />}
@@ -1575,7 +1582,7 @@ function AccountSafetyDialog({ account, onClose }: { account: Account | null; on
               <SafetyField
           k="maxContextMessages"
           title="上下文消息数上限"
-          desc="0 = 不裁剪。只对国际版生效；裁剪是**有损**的，会把早期消息与工具结果丢掉。"
+          desc="0 = 不裁剪。只对国际版生效；裁剪是有损的，会把早期消息与工具结果丢掉。"
           kind="num"
           overridden={hasOverride('maxContextMessages')}
           current={valueOf('maxContextMessages', 0)}
@@ -1634,8 +1641,8 @@ function SafetyField({
     <div className={cn('rounded-lg border px-3.5 py-3', !overridden && 'bg-muted/40')}>
       <div className="flex items-start gap-3">
         <div className="min-w-0 flex-1">
-          <div className="flex items-center gap-2 text-[13px] font-medium">
-            {title}
+          <div className="flex flex-wrap items-center gap-2 text-[13px] font-medium">
+            <span>{title}</span>
             <Badge tone={overridden ? 'info' : 'neutral'}>
               {overridden ? '本账号单独设置' : `跟随全局（${label}）`}
             </Badge>

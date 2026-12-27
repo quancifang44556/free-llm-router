@@ -238,7 +238,7 @@ export function ModelsPage() {
     toast.success(stop.current ? `已停止，检测了 ${i} 个` : `检测完成：${i} 个模型`, { description: `免费 ${free} 个 · 不可用 ${failed} 个` })
   }
 
-  const renderModelRow = (m: GatewayModel) => {
+  const getModelRowMeta = (m: GatewayModel) => {
     const p = priceOf(m, cache[m.id])
     const agg = isAggregate(m.id)
     const est = agg
@@ -255,48 +255,144 @@ export function ModelsPage() {
           providerUnitRates,
         )
     const busy = probing.has(m.id)
+    return { p, agg, est, busy }
+  }
+
+  /** 手机端 (<640px) 紧凑双层行：上方完整显示长模型 ID 与渠道名，下方展示资费预估与顺手连体操作组。 */
+  const renderMobileModelItem = (m: GatewayModel) => {
+    const { p, agg, est, busy } = getModelRowMeta(m)
+    return (
+      <div
+        key={m.id}
+        className="min-w-0 space-y-2 px-3.5 py-3 transition-colors hover:bg-black/[0.015] dark:hover:bg-white/[0.02]"
+      >
+        <button
+          type="button"
+          className="group block w-full min-w-0 cursor-pointer text-left"
+          onClick={() => copyText(m.id, `已复制 ${m.id}`)}
+          title="点击复制模型 ID"
+        >
+          <div className="font-mono text-[12.5px] leading-snug font-medium break-all group-hover:underline">
+            {m.id}
+          </div>
+          {m.name && m.name !== m.id && (
+            <div className="text-muted-foreground mt-0.5 text-xs leading-snug break-words">{m.name}</div>
+          )}
+        </button>
+
+        <div className="flex min-w-0 flex-wrap items-center justify-between gap-2">
+          <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+            {showOwnerCol && (
+              <span className="inline-flex max-w-[150px] items-center gap-1 rounded-md border border-black/[0.06] bg-black/[0.03] px-1.5 py-0.5 text-[11px] font-medium text-foreground/85 dark:border-white/[0.08] dark:bg-white/[0.05]">
+                <span className="truncate">{nameOf(m.owned_by)}</span>
+              </span>
+            )}
+            {p ? (
+              <Badge tone={p.tone} title={p.title} className="h-5 px-2 text-[11px]">
+                {p.label}
+              </Badge>
+            ) : (
+              <span className="text-muted-foreground text-xs">—</span>
+            )}
+            {agg ? (
+              <span className="text-muted-foreground text-[11px]">随渠道</span>
+            ) : est ? (
+              <span
+                className={cn(
+                  'font-sans text-[11px] tabular-nums',
+                  est.source === 'free' ? 'text-emerald-600 dark:text-emerald-400' : 'text-muted-foreground',
+                )}
+                title={est.title}
+              >
+                1亿: {est.label}
+                {est.sublabel ? ` · ${est.sublabel}` : ''}
+              </span>
+            ) : null}
+          </div>
+
+          <div className="ml-auto inline-flex shrink-0 divide-x divide-black/[0.08] overflow-hidden rounded-lg border border-black/[0.08] bg-white shadow-2xs dark:divide-white/[0.1] dark:border-white/[0.1] dark:bg-zinc-900">
+            <button
+              type="button"
+              onClick={() => navigateToPlayground(m.id)}
+              aria-label={`试聊 ${m.id}`}
+              title="在对话试炼场测试该模型"
+              className="text-foreground/90 inline-flex h-8 cursor-pointer items-center gap-1 px-2.5 text-xs font-medium transition-colors hover:bg-black/[0.04] active:scale-[0.98] dark:hover:bg-white/[0.06]"
+            >
+              <MessageSquare className="size-3.5 shrink-0" strokeWidth={1.75} />
+              <span>试聊</span>
+            </button>
+            {!agg && !catalog.data?.fallback && (
+              <button
+                type="button"
+                disabled={busy || !!batch}
+                onClick={() => probeOne(m)}
+                aria-label={`检测 ${m.id} 资费`}
+                title="发一次 1 token 请求，看实际扣多少积分"
+                className="text-muted-foreground hover:text-foreground inline-flex h-8 cursor-pointer items-center gap-1 px-2 text-xs font-medium transition-colors hover:bg-black/[0.04] active:scale-[0.98] disabled:cursor-not-allowed disabled:opacity-40 dark:hover:bg-white/[0.06]"
+              >
+                {busy ? (
+                  <Loader2 className="size-3.5 animate-spin" strokeWidth={1.75} />
+                ) : (
+                  <FlaskConical className="size-3.5 shrink-0" strokeWidth={1.75} />
+                )}
+                <span>测费</span>
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => copyText(m.id, `已复制 ${m.id}`)}
+              aria-label={`复制模型 ID ${m.id}`}
+              title="复制模型 ID"
+              className="text-muted-foreground hover:text-foreground inline-flex size-8 cursor-pointer items-center justify-center transition-colors hover:bg-black/[0.04] active:scale-[0.98] dark:hover:bg-white/[0.06]"
+            >
+              <Copy className="size-3.5" strokeWidth={1.75} />
+            </button>
+          </div>
+        </div>
+      </div>
+    )
+  }
+
+  /** 平板/桌面端 (>=640px) 高密度表格行：保证长模型 ID 完整可读，窄平板模式同步附带渠道标签。 */
+  const renderModelRow = (m: GatewayModel) => {
+    const { p, agg, est, busy } = getModelRowMeta(m)
     return (
       <TR key={m.id}>
-        <TD className="w-full max-w-0 min-w-0">
+        <TD className="min-w-[220px]">
           <button
             type="button"
-            className="group block max-w-full cursor-pointer text-left"
+            className="group block max-w-full min-w-0 cursor-pointer text-left"
             onClick={() => copyText(m.id, `已复制 ${m.id}`)}
             title="点击复制模型 ID"
           >
-            <div className="truncate font-mono text-[12.5px] font-medium group-hover:underline">{m.id}</div>
-            {m.name && m.name !== m.id && <div className="text-muted-foreground truncate text-xs">{m.name}</div>}
+            <div className="font-mono text-[12.5px] leading-snug font-medium break-all group-hover:underline">
+              {m.id}
+            </div>
+            {((m.name && m.name !== m.id) || showOwnerCol) && (
+              <div className="text-muted-foreground mt-0.5 flex flex-wrap items-center gap-1.5 text-xs">
+                {showOwnerCol && (
+                  <span className="rounded bg-black/[0.04] px-1.5 py-0.5 text-[11px] font-medium text-foreground/80 md:hidden dark:bg-white/[0.06]">
+                    {nameOf(m.owned_by)}
+                  </span>
+                )}
+                {m.name && m.name !== m.id && <span className="break-words">{m.name}</span>}
+              </div>
+            )}
           </button>
         </TD>
         {showOwnerCol && (
           <TD className="text-muted-foreground hidden whitespace-nowrap md:table-cell">{nameOf(m.owned_by)}</TD>
         )}
         <TD className="whitespace-nowrap">
-          <div className="flex flex-col items-start gap-0.5">
-            {p ? (
-              <Badge tone={p.tone} title={p.title}>
-                {p.label}
-              </Badge>
-            ) : (
-              <span className="text-muted-foreground">—</span>
-            )}
-            {/* 移动端紧凑展示 1亿 Token 预估积分，确保 390px 零横向溢出 */}
-            {agg ? (
-              <span className="text-muted-foreground text-[10.5px] sm:hidden">随渠道</span>
-            ) : est ? (
-              <span
-                className={cn(
-                  'font-sans text-[10.5px] tabular-nums sm:hidden',
-                  est.source === 'free' ? 'text-emerald-600 dark:text-emerald-400' : 'text-muted-foreground',
-                )}
-                title={est.title}
-              >
-                {est.label}/亿{est.sublabel ? `·${est.sublabel}` : ''}
-              </span>
-            ) : null}
-          </div>
+          {p ? (
+            <Badge tone={p.tone} title={p.title}>
+              {p.label}
+            </Badge>
+          ) : (
+            <span className="text-muted-foreground">—</span>
+          )}
         </TD>
-        <TD className="hidden whitespace-nowrap sm:table-cell">
+        <TD className="whitespace-nowrap">
           {agg ? (
             <span className="text-muted-foreground text-xs">随渠道</span>
           ) : est ? (
@@ -314,7 +410,7 @@ export function ModelsPage() {
                 {est.label}
               </span>
               {est.sublabel && (
-                <span className="inline-flex items-center gap-1 rounded bg-black/[0.04] px-1.5 py-0.5 text-[10px] text-muted-foreground dark:bg-white/[0.06]">
+                <span className="text-muted-foreground inline-flex items-center gap-1 rounded bg-black/[0.04] px-1.5 py-0.5 text-[10px] dark:bg-white/[0.06]">
                   {est.source === 'measured' && (
                     <span className="size-1.5 rounded-full bg-[#30D158]" aria-hidden />
                   )}
@@ -342,9 +438,9 @@ export function ModelsPage() {
               title="在对话试炼场测试该模型"
             >
               <MessageSquare strokeWidth={1.75} />
-              <span className="hidden sm:inline">试聊</span>
+              <span>试聊</span>
             </Button>
-            {!isAggregate(m.id) && !catalog.data?.fallback && (
+            {!agg && !catalog.data?.fallback && (
               <Button
                 variant="ghost"
                 size="sm"
@@ -381,16 +477,16 @@ export function ModelsPage() {
         actions={
           <>
             {cachedCount > 0 && !batch && (
-              <Button variant="ghost" onClick={() => (clear(), toast.success('已清除检测结果'))}>
+              <Button variant="ghost" size="sm" className="sm:h-9 sm:px-3.5" onClick={() => (clear(), toast.success('已清除检测结果'))}>
                 <Trash2 strokeWidth={1.75} /> 清除检测结果
               </Button>
             )}
             {batch ? (
-              <Button variant="outline" onClick={() => (stop.current = true)}>
+              <Button variant="outline" size="sm" className="sm:h-9 sm:px-3.5" onClick={() => (stop.current = true)}>
                 <Square strokeWidth={1.75} /> 停止（{batch.done}/{batch.total}）
               </Button>
             ) : (
-              <Button onClick={() => setConfirm(true)} disabled={!probeTargets.length || catalog.data?.fallback}>
+              <Button size="sm" className="sm:h-9 sm:px-4" onClick={() => setConfirm(true)} disabled={!probeTargets.length || catalog.data?.fallback}>
                 <FlaskConical strokeWidth={1.75} /> 检测资费
               </Button>
             )}
@@ -399,24 +495,25 @@ export function ModelsPage() {
       />
 
       {catalog.data?.fallback && (
-        <div className="border-primary/25 bg-primary/[0.05] mb-4 flex items-start gap-2.5 rounded-xl border px-4 py-3 text-[13px] leading-relaxed">
+        <div className="border-primary/25 bg-primary/[0.05] mb-4 flex min-w-0 items-start gap-2.5 rounded-xl border px-4 py-3 text-[13px] leading-relaxed break-words">
           <Info className="text-primary mt-0.5 size-4 shrink-0" strokeWidth={1.75} />
-          <span>网关还没拉到任何上游模型（账号未就绪，或上游暂时不可达），下面是内置的已知模型清单，仅供参考。添加可用账号后会显示真实列表。</span>
+          <span className="min-w-0">网关还没拉到任何上游模型（账号未就绪，或上游暂时不可达），下面是内置的已知模型清单，仅供参考。添加可用账号后会显示真实列表。</span>
         </div>
       )}
       {!!catalog.data?.errors.length && !catalog.data.fallback && (
-        <div className="bg-warning/10 text-warning mb-4 rounded-xl px-4 py-3 text-[13px] leading-relaxed">
+        <div className="bg-warning/10 text-warning mb-4 min-w-0 rounded-xl px-4 py-3 text-[13px] leading-relaxed break-words">
           有 {catalog.data.errors.length} 家拉取模型失败：
           {catalog.data.errors.map((e) => `${nameOf(e.provider)}（${e.error}）`).join('；')}
         </div>
       )}
       {batch && (
-        <div className="mb-4 rounded-xl border px-4 py-3">
-          <div className="mb-2 flex items-center justify-between text-[13px]">
-            <span className="flex items-center gap-2 font-medium">
-              <Loader2 className="size-4 animate-spin" strokeWidth={1.75} /> 正在逐个检测资费…
+        <div className="mb-4 min-w-0 rounded-xl border px-4 py-3">
+          <div className="mb-2 flex items-center justify-between gap-2 text-[13px]">
+            <span className="flex min-w-0 items-center gap-2 font-medium">
+              <Loader2 className="size-4 shrink-0 animate-spin" strokeWidth={1.75} />
+              <span className="truncate">正在逐个检测资费…</span>
             </span>
-            <span className="text-muted-foreground tabular font-sans tabular-nums">
+            <span className="text-muted-foreground tabular shrink-0 font-sans tabular-nums">
               {batch.done} / {batch.total}
             </span>
           </div>
@@ -426,7 +523,7 @@ export function ModelsPage() {
 
       <Card className="min-w-0 overflow-hidden">
         {/* 第一层：搜索 + 免费/全部 + 分组/列表视图切换 */}
-        <div className="flex flex-col gap-2 border-b px-4 py-3 sm:flex-row sm:items-center">
+        <div className="flex min-w-0 flex-col gap-2.5 border-b px-3.5 py-3 sm:flex-row sm:items-center sm:gap-2 sm:px-4">
           <div className="relative min-w-0 flex-1">
             <Search className="text-muted-foreground pointer-events-none absolute top-1/2 left-2.5 size-4 -translate-y-1/2" strokeWidth={1.75} />
             <Input
@@ -436,20 +533,20 @@ export function ModelsPage() {
               onChange={(e) => setQ(e.target.value)}
               placeholder="搜索模型 ID / 名称 / 供应商"
               aria-label="搜索模型"
-              className="h-8 pr-7 pl-8 text-[13px]"
+              className="h-9 pr-7 pl-8 text-[16px] sm:h-8 sm:text-[13px]"
             />
             {q && (
               <button
                 type="button"
                 onClick={() => setQ('')}
                 aria-label="清空模型搜索词"
-                className="text-muted-foreground hover:text-foreground absolute top-1/2 right-2 -translate-y-1/2 cursor-pointer rounded p-0.5"
+                className="text-muted-foreground hover:text-foreground absolute top-1/2 right-2 -translate-y-1/2 cursor-pointer rounded p-1"
               >
                 <X className="size-3.5" strokeWidth={1.75} />
               </button>
             )}
           </div>
-          <div className="flex flex-wrap items-center gap-2">
+          <div className="flex min-w-0 flex-wrap items-center gap-2">
             <Segmented<Price>
               value={price}
               onChange={setPrice}
@@ -463,7 +560,7 @@ export function ModelsPage() {
               <Segmented<ViewMode>
                 value={viewMode}
                 onChange={setViewMode}
-                className="h-8 [&_button]:h-6 [&_button]:px-2 [&_button]:text-xs"
+                className="h-8 [&_button]:h-6 [&_button]:px-2.5 [&_button]:text-xs"
                 options={[
                   {
                     value: 'grouped',
@@ -489,10 +586,10 @@ export function ModelsPage() {
           </div>
         </div>
 
-        {/* 第二层：供应商分类胶囊栏（自然换行，无横向滚动条） */}
+        {/* 第二层：供应商分类胶囊栏（flex-wrap 自然换行 + no-scrollbar，严禁在 Windows 露出原生灰滚动条） */}
         {ownerTabs.length > 0 && (
           <div
-            className="flex flex-wrap items-center gap-1.5 border-b border-black/[0.05] bg-black/[0.015] px-4 py-2.5 dark:border-white/[0.06] dark:bg-white/[0.015]"
+            className="no-scrollbar flex min-w-0 flex-wrap items-center gap-1.5 border-b border-black/[0.05] bg-black/[0.015] px-3.5 py-2.5 sm:px-4 dark:border-white/[0.06] dark:bg-white/[0.015]"
             role="tablist"
             aria-label="按供应商筛选模型"
           >
@@ -543,11 +640,11 @@ export function ModelsPage() {
 
         {/* 分组模式下提供快捷全部展开/折叠栏 */}
         {grouped && grouped.length > 1 && (
-          <div className="flex items-center justify-between gap-2 border-b border-black/[0.05] px-4 py-1.5 text-xs dark:border-white/[0.06]">
+          <div className="flex min-w-0 items-center justify-between gap-2 border-b border-black/[0.05] px-3.5 py-1.5 text-xs sm:px-4 dark:border-white/[0.06]">
             <span className="text-muted-foreground font-sans tabular-nums">已按 {grouped.length} 个供应商分类展示</span>
             <button
               type="button"
-              className="text-muted-foreground hover:text-foreground cursor-pointer font-medium transition-colors"
+              className="text-muted-foreground hover:text-foreground shrink-0 cursor-pointer py-0.5 font-medium transition-colors"
               onClick={() => {
                 const allCollapsed = grouped.every((g) => collapsed.has(g.id))
                 setCollapsed(allCollapsed ? new Set() : new Set(grouped.map((g) => g.id)))
@@ -559,7 +656,7 @@ export function ModelsPage() {
         )}
 
         {catalog.isLoading ? (
-          <div className="space-y-2 p-5">
+          <div className="space-y-2 p-4 sm:p-5">
             {Array.from({ length: 8 }, (_, i) => (
               <Skeleton key={i} className="h-10" />
             ))}
@@ -569,80 +666,153 @@ export function ModelsPage() {
             {all.length ? '换个关键词或筛选条件试试。' : '添加账号后，各家可用模型会出现在这里。'}
           </Empty>
         ) : (
-          <Table containerClassName="max-h-[calc(100dvh-280px)] overflow-y-auto">
-            <THead sticky className="border-t-0">
-              <tr>
-                <TH className="w-full">模型</TH>
-                {showOwnerCol && <TH className="hidden md:table-cell">供应商</TH>}
-                <TH>资费</TH>
-                <TH className="hidden sm:table-cell whitespace-nowrap">1亿 Token 预估</TH>
-                <TH className="w-px text-right">操作</TH>
-              </tr>
-            </THead>
-            <tbody>
-              {grouped
-                ? grouped.map((g) => {
+          <>
+            {/* 移动端 (<640px) 专属双层卡片行列表：长模型 ID 100% 完整可读，操作按钮触控顺手 */}
+            <div className="min-w-0 sm:hidden">
+              {grouped ? (
+                <div className="divide-y divide-black/[0.06] dark:divide-white/[0.07]">
+                  {grouped.map((g) => {
                     const isCollapsed = collapsed.has(g.id)
                     return (
-                      <Fragment key={`mgrp:${g.id}`}>
-                        <tr className="border-b border-black/[0.06] bg-black/[0.025] dark:border-white/[0.07] dark:bg-white/[0.03]">
-                          <td colSpan={totalCols} className="px-4 py-2 align-middle">
-                            <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div key={`mgrp-mob:${g.id}`} className="min-w-0">
+                        <div className="flex min-w-0 flex-wrap items-center justify-between gap-2 bg-black/[0.025] px-3.5 py-2.5 dark:bg-white/[0.03]">
+                          <button
+                            type="button"
+                            onClick={() => toggleGroup(g.id)}
+                            className="group/mgrp flex min-w-0 flex-1 cursor-pointer items-center gap-2 text-left"
+                            aria-expanded={!isCollapsed}
+                          >
+                            {isCollapsed ? (
+                              <ChevronRight className="text-muted-foreground size-4 shrink-0" strokeWidth={1.75} />
+                            ) : (
+                              <ChevronDown className="text-muted-foreground size-4 shrink-0" strokeWidth={1.75} />
+                            )}
+                            <OwnerIcon id={g.id} name={g.name} />
+                            <span className="min-w-0 truncate text-[13px] font-semibold group-hover/mgrp:underline">
+                              {g.name}
+                            </span>
+                            <span className="shrink-0 rounded-full border border-black/[0.06] bg-white/80 px-2 py-0.5 font-sans text-[11px] font-medium tabular-nums dark:border-white/[0.08] dark:bg-white/[0.06]">
+                              {fmtInt(g.items.length)}
+                            </span>
+                            {g.freeCount > 0 && (
+                              <Badge tone="success" className="h-5 px-2 font-sans text-[10.5px] tabular-nums">
+                                免费 {fmtInt(g.freeCount)}
+                              </Badge>
+                            )}
+                          </button>
+                          <div className="flex shrink-0 items-center gap-1">
+                            {g.id === 'aggregate' && (
                               <button
                                 type="button"
-                                onClick={() => toggleGroup(g.id)}
-                                className="group/mgrp flex min-w-0 cursor-pointer items-center gap-2 text-left"
-                                aria-expanded={!isCollapsed}
+                                onClick={() => setOrderOpen(true)}
+                                className="text-foreground/85 hover:text-foreground inline-flex h-7 shrink-0 cursor-pointer items-center gap-1 rounded-md border border-black/[0.08] bg-white px-2 text-xs font-medium shadow-xs transition-all duration-150 hover:bg-black/[0.02] active:scale-[0.98] dark:border-white/[0.1] dark:bg-zinc-900 dark:hover:bg-white/[0.06]"
                               >
-                                {isCollapsed ? (
-                                  <ChevronRight className="text-muted-foreground size-4 shrink-0" strokeWidth={1.75} />
-                                ) : (
-                                  <ChevronDown className="text-muted-foreground size-4 shrink-0" strokeWidth={1.75} />
-                                )}
-                                <OwnerIcon id={g.id} name={g.name} />
-                                <span className="truncate text-[13px] font-semibold group-hover/mgrp:underline">{g.name}</span>
-                                <span className="rounded-full border border-black/[0.06] bg-white/80 px-2 py-0.5 font-sans text-[11px] font-medium tabular-nums dark:border-white/[0.08] dark:bg-white/[0.06]">
-                                  {fmtInt(g.items.length)} 个模型
-                                </span>
-                                {g.freeCount > 0 && (
-                                  <Badge tone="success" className="font-sans tabular-nums">
-                                    免费 {fmtInt(g.freeCount)}
-                                  </Badge>
-                                )}
+                                <ArrowUpDown className="size-3" strokeWidth={1.75} />
+                                <span>排序</span>
                               </button>
-                              <div className="flex items-center gap-1">
-                                {g.id === 'aggregate' && (
-                                  <button
-                                    type="button"
-                                    onClick={() => setOrderOpen(true)}
-                                    className="text-foreground/85 hover:text-foreground inline-flex shrink-0 cursor-pointer items-center gap-1 rounded-md border border-black/[0.08] bg-white px-2 py-1 text-xs font-medium shadow-xs transition-all duration-150 hover:bg-black/[0.02] active:scale-[0.98] dark:border-white/[0.1] dark:bg-zinc-900 dark:hover:bg-white/[0.06]"
-                                  >
-                                    <ArrowUpDown className="size-3" strokeWidth={1.75} />
-                                    <span>自定义排序</span>
-                                  </button>
-                                )}
+                            )}
+                            <button
+                              type="button"
+                              onClick={() => setOwner(g.id)}
+                              className="text-muted-foreground hover:text-foreground inline-flex h-7 shrink-0 cursor-pointer items-center gap-0.5 rounded-md px-1.5 text-xs font-medium transition-colors hover:bg-black/[0.05] dark:hover:bg-white/[0.06]"
+                            >
+                              <span>仅看</span>
+                              <ChevronRight className="size-3.5" strokeWidth={1.75} />
+                            </button>
+                          </div>
+                        </div>
+                        {!isCollapsed && (
+                          <div className="divide-y divide-black/[0.05] border-t border-black/[0.05] dark:divide-white/[0.06] dark:border-white/[0.06]">
+                            {g.items.map(renderMobileModelItem)}
+                          </div>
+                        )}
+                      </div>
+                    )
+                  })}
+                </div>
+              ) : (
+                <div className="divide-y divide-black/[0.06] dark:divide-white/[0.07]">
+                  {rows.map(renderMobileModelItem)}
+                </div>
+              )}
+            </div>
+
+            {/* 平板/桌面端 (>=640px) 一体化高密度表格 */}
+            <Table containerClassName="hidden max-h-[calc(100dvh-260px)] overflow-y-auto sm:block">
+              <THead sticky className="border-t-0">
+                <tr>
+                  <TH className="w-full">模型</TH>
+                  {showOwnerCol && <TH className="hidden md:table-cell">供应商</TH>}
+                  <TH>资费</TH>
+                  <TH className="whitespace-nowrap">1亿 Token 预估</TH>
+                  <TH className="w-px text-right">操作</TH>
+                </tr>
+              </THead>
+              <tbody>
+                {grouped
+                  ? grouped.map((g) => {
+                      const isCollapsed = collapsed.has(g.id)
+                      return (
+                        <Fragment key={`mgrp:${g.id}`}>
+                          <tr className="border-b border-black/[0.06] bg-black/[0.025] dark:border-white/[0.07] dark:bg-white/[0.03]">
+                            <td colSpan={totalCols} className="px-4 py-2 align-middle">
+                              <div className="flex flex-wrap items-center justify-between gap-2">
                                 <button
                                   type="button"
-                                  onClick={() => setOwner(g.id)}
-                                  className="text-muted-foreground hover:text-foreground inline-flex shrink-0 cursor-pointer items-center gap-1 rounded-md px-2 py-1 text-xs font-medium transition-colors hover:bg-black/[0.05] dark:hover:bg-white/[0.06]"
+                                  onClick={() => toggleGroup(g.id)}
+                                  className="group/mgrp flex min-w-0 cursor-pointer items-center gap-2 text-left"
+                                  aria-expanded={!isCollapsed}
                                 >
-                                  <span>仅看此家</span>
-                                  <ChevronRight className="size-3.5" strokeWidth={1.75} />
+                                  {isCollapsed ? (
+                                    <ChevronRight className="text-muted-foreground size-4 shrink-0" strokeWidth={1.75} />
+                                  ) : (
+                                    <ChevronDown className="text-muted-foreground size-4 shrink-0" strokeWidth={1.75} />
+                                  )}
+                                  <OwnerIcon id={g.id} name={g.name} />
+                                  <span className="truncate text-[13px] font-semibold group-hover/mgrp:underline">{g.name}</span>
+                                  <span className="rounded-full border border-black/[0.06] bg-white/80 px-2 py-0.5 font-sans text-[11px] font-medium tabular-nums dark:border-white/[0.08] dark:bg-white/[0.06]">
+                                    {fmtInt(g.items.length)} 个模型
+                                  </span>
+                                  {g.freeCount > 0 && (
+                                    <Badge tone="success" className="font-sans tabular-nums">
+                                      免费 {fmtInt(g.freeCount)}
+                                    </Badge>
+                                  )}
                                 </button>
+                                <div className="flex items-center gap-1">
+                                  {g.id === 'aggregate' && (
+                                    <button
+                                      type="button"
+                                      onClick={() => setOrderOpen(true)}
+                                      className="text-foreground/85 hover:text-foreground inline-flex shrink-0 cursor-pointer items-center gap-1 rounded-md border border-black/[0.08] bg-white px-2 py-1 text-xs font-medium shadow-xs transition-all duration-150 hover:bg-black/[0.02] active:scale-[0.98] dark:border-white/[0.1] dark:bg-zinc-900 dark:hover:bg-white/[0.06]"
+                                    >
+                                      <ArrowUpDown className="size-3" strokeWidth={1.75} />
+                                      <span>自定义排序</span>
+                                    </button>
+                                  )}
+                                  <button
+                                    type="button"
+                                    onClick={() => setOwner(g.id)}
+                                    className="text-muted-foreground hover:text-foreground inline-flex shrink-0 cursor-pointer items-center gap-1 rounded-md px-2 py-1 text-xs font-medium transition-colors hover:bg-black/[0.05] dark:hover:bg-white/[0.06]"
+                                  >
+                                    <span>仅看此家</span>
+                                    <ChevronRight className="size-3.5" strokeWidth={1.75} />
+                                  </button>
+                                </div>
                               </div>
-                            </div>
-                          </td>
-                        </tr>
-                        {!isCollapsed && g.items.map(renderModelRow)}
-                      </Fragment>
-                    )
-                  })
-                : rows.map(renderModelRow)}
-            </tbody>
-          </Table>
+                            </td>
+                          </tr>
+                          {!isCollapsed && g.items.map(renderModelRow)}
+                        </Fragment>
+                      )
+                    })
+                  : rows.map(renderModelRow)}
+              </tbody>
+            </Table>
+          </>
         )}
         {!!all.length && (
-          <div className="text-muted-foreground border-t px-5 py-3 font-sans text-xs tabular-nums">
+          <div className="text-muted-foreground border-t px-4 py-3 font-sans text-xs leading-relaxed break-words tabular-nums sm:px-5">
             共 {fmtInt(all.length)} 个模型（{fmtInt(ownerTabs.length)} 个分类），当前显示 {fmtInt(rows.length)} 个
             {catalog.data?.disabledCount ? `；另有 ${fmtInt(catalog.data.disabledCount)} 个已在供应商详情里关闭` : ''}
             {cachedCount ? `；已检测 ${fmtInt(cachedCount)} 个` : ''}
@@ -673,6 +843,7 @@ export function ModelsPage() {
       <Dialog
         open={orderOpen}
         onOpenChange={setOrderOpen}
+        className="max-w-2xl"
         title="自定义聚合路由排序"
         description="调整 aggregate 模型在各渠道间的调用优先级，支持免费优先、拖拽与置顶，保存后双分片即时生效。"
       >

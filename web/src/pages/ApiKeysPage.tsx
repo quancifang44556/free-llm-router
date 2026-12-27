@@ -1,5 +1,5 @@
-import { Copy, Eraser, KeyRound, MoreHorizontal, Pencil, Plus, Power, RotateCcw, ShieldCheck, Trash2 } from 'lucide-react'
-import { useState } from 'react'
+import { Check, Copy, Eraser, KeyRound, MoreHorizontal, Pencil, Plus, Power, RotateCcw, ShieldCheck, Terminal, Trash2 } from 'lucide-react'
+import { useEffect, useRef, useState } from 'react'
 import { toast } from 'sonner'
 import { PageHeader } from '@/components/layout/PageHeader'
 import { Badge } from '@/components/ui/badge'
@@ -25,6 +25,29 @@ export function ApiKeysPage() {
   const [confirm, setConfirm] = useState<ApiKey | null>(null)
   const [rotate, setRotate] = useState<ApiKey | null>(null)
   const [secret, setSecret] = useState('')
+  const [copiedId, setCopiedId] = useState('')
+  const copyTimerRef = useRef<number | null>(null)
+
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current)
+    }
+  }, [])
+
+  const copyWithFeedback = (id: string, text: string, okMsg: string) => {
+    navigator.clipboard?.writeText(text).then(
+      () => {
+        setCopiedId(id)
+        if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current)
+        copyTimerRef.current = window.setTimeout(() => setCopiedId(''), 1800)
+        toast.success(okMsg)
+      },
+      () => toast.error('复制失败，请手动选择复制'),
+    )
+  }
+
+  const chatEndpoint = `${location.origin}/v1/chat/completions`
+  const messagesEndpoint = `${location.origin}/v1/messages`
 
   return (
     <>
@@ -38,7 +61,43 @@ export function ApiKeysPage() {
         }
       />
 
-      <Card>
+      <Card className="min-w-0 overflow-hidden">
+        {/* 一体化网关接入地址顶栏：长英文路径自适应折行防撑破卡片 */}
+        <div className="flex min-w-0 flex-col gap-2 border-b bg-black/[0.015] px-4 py-3 text-xs sm:flex-row sm:flex-wrap sm:items-center sm:justify-between dark:bg-white/[0.02]">
+          <div className="flex min-w-0 items-center gap-2 text-muted-foreground">
+            <Terminal className="size-3.5 shrink-0" strokeWidth={1.75} />
+            <span className="font-medium text-foreground">子密钥接入端点</span>
+          </div>
+          <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+            <button
+              type="button"
+              onClick={() => copyWithFeedback('ep-chat', chatEndpoint, '已复制 OpenAI Chat 接入地址')}
+              className="inline-flex max-w-full min-w-0 cursor-pointer items-center gap-1.5 rounded-md bg-zinc-100 px-2 py-0.5 text-left font-mono text-[11px] text-foreground/90 transition-colors hover:bg-zinc-200/75 active:scale-[0.98] dark:bg-white/[0.05] dark:hover:bg-white/[0.09]"
+              title="点击复制 OpenAI 兼容端点"
+            >
+              <span className="min-w-0 break-all">{chatEndpoint}</span>
+              {copiedId === 'ep-chat' ? (
+                <Check className="size-3.5 shrink-0 text-[#30D158]" strokeWidth={2} />
+              ) : (
+                <Copy className="text-muted-foreground size-3.5 shrink-0" strokeWidth={1.75} />
+              )}
+            </button>
+            <button
+              type="button"
+              onClick={() => copyWithFeedback('ep-msg', messagesEndpoint, '已复制 Anthropic Messages 接入地址')}
+              className="inline-flex max-w-full min-w-0 cursor-pointer items-center gap-1.5 rounded-md bg-zinc-100 px-2 py-0.5 text-left font-mono text-[11px] text-foreground/90 transition-colors hover:bg-zinc-200/75 active:scale-[0.98] dark:bg-white/[0.05] dark:hover:bg-white/[0.09]"
+              title="点击复制 Anthropic 兼容端点"
+            >
+              <span className="min-w-0 break-all">{messagesEndpoint}</span>
+              {copiedId === 'ep-msg' ? (
+                <Check className="size-3.5 shrink-0 text-[#30D158]" strokeWidth={2} />
+              ) : (
+                <Copy className="text-muted-foreground size-3.5 shrink-0" strokeWidth={1.75} />
+              )}
+            </button>
+          </div>
+        </div>
+
         {keys.isLoading ? (
           <div className="space-y-2 p-5">
             {Array.from({ length: 3 }, (_, i) => (
@@ -74,8 +133,22 @@ export function ApiKeysPage() {
                 return (
                   <TR key={k.id}>
                     <TD>
-                      <div className="font-medium">{k.name}</div>
-                      <div className="text-muted-foreground font-mono text-[11.5px]">{k.prefix}••••</div>
+                      <div className="max-w-[160px] truncate font-medium sm:max-w-xs" title={k.name}>
+                        {k.name}
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => copyWithFeedback(`key-${k.id}`, k.prefix, '已复制密钥前缀（完整明文仅创建或重置时展示一次）')}
+                        title="子密钥仅存 SHA-256 哈希；点击复制密钥前缀便于核对客户端配置"
+                        className="mt-1 inline-flex cursor-pointer items-center gap-1.5 rounded-md bg-zinc-100 px-2 py-0.5 font-mono text-[11px] text-muted-foreground transition-colors hover:bg-zinc-200/75 hover:text-foreground active:scale-[0.98] dark:bg-white/[0.05] dark:hover:bg-white/[0.09]"
+                      >
+                        <span>{k.prefix}••••</span>
+                        {copiedId === `key-${k.id}` ? (
+                          <Check className="size-3.5 shrink-0 text-[#30D158]" strokeWidth={2} />
+                        ) : (
+                          <Copy className="size-3.5 shrink-0 opacity-75" strokeWidth={1.75} />
+                        )}
+                      </button>
                     </TD>
                     <TD>
                       {expired ? (
@@ -192,14 +265,14 @@ function Quota({ used, max, unit, compact }: { used: number; max: number; unit: 
   const fmt = compact ? fmtCompact : fmtInt
   if (!max)
     return (
-      <div className="tabular text-[12.5px] leading-5">
+      <div className="tabular font-sans text-[12.5px] leading-5 tabular-nums">
         {fmt(used)} {unit} <span className="text-muted-foreground">/ 不限</span>
       </div>
     )
   const p = pct(used, max)
   return (
     <div className="mb-1">
-      <div className="tabular flex justify-between text-[12.5px]">
+      <div className="tabular flex justify-between font-sans text-[12.5px] tabular-nums">
         <span>
           {fmt(used)} / {fmt(max)} {unit}
         </span>
@@ -210,6 +283,7 @@ function Quota({ used, max, unit, compact }: { used: number; max: number; unit: 
 }
 
 function SecretDialog({ secret, onClose }: { secret: string; onClose: () => void }) {
+  const [copied, setCopied] = useState(false)
   return (
     <Dialog
       open={!!secret}
@@ -218,10 +292,22 @@ function SecretDialog({ secret, onClose }: { secret: string; onClose: () => void
       description="明文只显示这一次，关闭后无法再查看，请立即复制保存。"
       footer={<Button onClick={onClose}>我已保存</Button>}
     >
-      <div className="bg-muted flex items-center gap-2 rounded-lg border px-3 py-2.5">
-        <code className="flex-1 font-mono text-[12.5px] break-all">{secret}</code>
-        <Button variant="outline" size="sm" onClick={() => navigator.clipboard.writeText(secret).then(() => toast.success('已复制'))}>
-          <Copy /> 复制
+      <div className="bg-muted flex min-w-0 flex-wrap items-center gap-2 rounded-lg border px-3 py-2.5">
+        <code className="min-w-0 flex-1 font-mono text-[12.5px] break-all">{secret}</code>
+        <Button
+          variant="outline"
+          size="sm"
+          className="shrink-0"
+          onClick={() =>
+            navigator.clipboard.writeText(secret).then(() => {
+              setCopied(true)
+              toast.success('已复制完整密钥')
+              window.setTimeout(() => setCopied(false), 1800)
+            })
+          }
+        >
+          {copied ? <Check className="text-[#30D158]" strokeWidth={2} /> : <Copy strokeWidth={1.75} />}
+          {copied ? '已复制' : '复制'}
         </Button>
       </div>
     </Dialog>
@@ -326,45 +412,45 @@ function KeyDialog({ open, onOpenChange, editing }: { open: boolean; onOpenChang
       }
     >
       <div className="grid gap-4 sm:grid-cols-2">
-        <div className="sm:col-span-2">
+        <div className="min-w-0 sm:col-span-2">
           <Label htmlFor="k-name">名称</Label>
-          <Input id="k-name" value={form.name} onChange={set('name')} placeholder="例如：cursor-laptop" autoFocus />
+          <Input id="k-name" value={form.name} onChange={set('name')} placeholder="例如：cursor-laptop" className="text-base sm:text-[13px]" autoFocus />
         </div>
-        <div>
+        <div className="min-w-0">
           <Label htmlFor="k-req" hint="次">
             请求上限
           </Label>
-          <Input id="k-req" inputMode="numeric" value={form.maxRequests} onChange={set('maxRequests')} placeholder="不限" />
+          <Input id="k-req" inputMode="numeric" value={form.maxRequests} onChange={set('maxRequests')} placeholder="不限" className="text-base sm:text-[13px]" />
         </div>
-        <div>
+        <div className="min-w-0">
           <Label htmlFor="k-tok" hint="token">
             Token 上限
           </Label>
-          <Input id="k-tok" inputMode="numeric" value={form.maxTokens} onChange={set('maxTokens')} placeholder="不限" />
+          <Input id="k-tok" inputMode="numeric" value={form.maxTokens} onChange={set('maxTokens')} placeholder="不限" className="text-base sm:text-[13px]" />
         </div>
-        <div>
+        <div className="min-w-0">
           <Label htmlFor="k-win" hint="小时">
             统计窗口
           </Label>
-          <Input id="k-win" inputMode="numeric" value={form.windowHours} onChange={set('windowHours')} />
+          <Input id="k-win" inputMode="numeric" value={form.windowHours} onChange={set('windowHours')} className="text-base sm:text-[13px]" />
         </div>
-        <div>
+        <div className="min-w-0">
           <Label htmlFor="k-exp" hint="留空 = 永不过期">
             过期时间
           </Label>
-          <Input id="k-exp" type="datetime-local" value={form.expires} onChange={set('expires')} />
+          <Input id="k-exp" type="datetime-local" value={form.expires} onChange={set('expires')} className="text-base sm:text-[13px]" />
         </div>
-        <div className="sm:col-span-2">
+        <div className="min-w-0 sm:col-span-2">
           <Label htmlFor="k-ip" hint="逗号分隔，支持 CIDR">
             来源 IP
           </Label>
-          <Input id="k-ip" value={form.ips} onChange={set('ips')} placeholder="不限，例如 203.0.113.7, 10.0.0.0/8" />
+          <Input id="k-ip" value={form.ips} onChange={set('ips')} placeholder="不限，例如 203.0.113.7, 10.0.0.0/8" className="text-base sm:text-[13px]" />
         </div>
-        <div className="sm:col-span-2">
+        <div className="min-w-0 sm:col-span-2">
           <Label htmlFor="k-models" hint="逗号或空格分隔">
             允许的模型
           </Label>
-          <Input id="k-models" value={form.models} onChange={set('models')} placeholder="不限，例如 aggregate/auto, buddy/deepseek-v4.1-flash" />
+          <Input id="k-models" value={form.models} onChange={set('models')} placeholder="不限，例如 aggregate/auto, buddy/deepseek-v4.1-flash" className="text-base sm:text-[13px]" />
         </div>
       </div>
     </Dialog>

@@ -8,7 +8,12 @@ export const MenuTrigger = M.Trigger
 export function MenuContent({ children, align = 'end', className }: { children: ReactNode; align?: 'start' | 'end'; className?: string }) {
   return (
     <M.Portal>
-      <M.Content align={align} sideOffset={6} className={cn('bg-popover z-50 min-w-40 rounded-lg border p-1 shadow-lg', className)}>
+      <M.Content
+        align={align}
+        sideOffset={6}
+        collisionPadding={12}
+        className={cn('bg-popover z-50 max-w-[calc(100vw-1.5rem)] min-w-40 rounded-xl border p-1 shadow-lg', className)}
+      >
         {children}
       </M.Content>
     </M.Portal>

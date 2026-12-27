@@ -18,10 +18,13 @@ import {
   collectZcodeClaimablePlans,
   fetchZcodeCaptchaConfig,
   parseCredential,
+  parseZcodeEntitlements,
+  parseZcodeGrants,
   pollZcodeLogin,
   reportZcodeActivationEvents,
   rewriteZcodeAuthorizeUrl,
   submitZcodePlanClaim,
+  zcodeProvider,
   type ZcodeLoginFlow,
 } from '../src/providers/zcode.ts'
 import { ProviderError, type ProviderCredential } from '../src/providers/types.ts'
@@ -304,6 +307,154 @@ test('collectZcodeClaimablePlans：合并 preview + marketing/touch（1亿 Token
   assert.equal(planB.endsAt, 1762592000000)
   assert.deepEqual(result.active.map((p) => p.userPlanId), ['up-1', 'up-2'])
   assert.equal(result.captcha.sceneId, '11xygtvd')
+})
+
+test('collectZcodeClaimablePlans：billing/current 为空 {} 时从 billing/balance data.plans 提取 ZCode Start Plan 的 entitlements（含数组与对象形态）', async () => {
+  const { fetcher } = mockFetch((call) => {
+    if (call.url.includes('/event/report')) return jsonResponse({ code: 0 })
+    if (call.url.includes('/billing/preview')) return jsonResponse({ code: 0, data: { plans: [] } })
+    if (call.url.startsWith(ZCODE_MARKETING_TOUCH_URL)) return jsonResponse({ code: 0, data: { deliveries: [] } })
+    if (call.url.startsWith(ZCODE_BILLING_CURRENT_URL)) return jsonResponse({})
+    if (call.url.includes('/billing/balance')) {
+      return jsonResponse({
+        code: 0,
+        data: {
+          plans: [
+            {
+              plan_name: 'ZCode Start Plan',
+              status: 'active',
+              entitlements: {
+                'GLM-5.4': { limit: 3_000_000, period: 'daily' },
+                'GLM-5.3-Flash': { limit: 5_000_000, period: 'daily' },
+              },
+            },
+          ],
+          balances: [],
+        },
+      })
+    }
+    return jsonResponse({ code: 0, data: { configs: { captcha: { enabled: true, region: 'cn', prefix: 'no8xfe', sceneId: '11xygtvd' } } } })
+  })
+
+  const result = await collectZcodeClaimablePlans(CREDENTIAL, AbortSignal.timeout(10_000), { fetcher })
+  assert.equal(result.active.length, 1)
+  const startPlan = result.active[0]!
+  assert.equal(startPlan.name, 'ZCode Start Plan')
+  assert.deepEqual(
+    startPlan.grants.map((g) => g.formatted),
+    [
+      'GLM-5.4 · 300万 Token（每日）',
+      'GLM-5.3-Flash · 500万 Token（每日）',
+    ],
+  )
+})
+
+test('collectZcodeClaimablePlans：billing/current 无 entitlements 时由同套餐 billing/balance 补全 active[].grants', async () => {
+  const { fetcher } = mockFetch((call) => {
+    if (call.url.includes('/event/report')) return jsonResponse({ code: 0 })
+    if (call.url.includes('/billing/preview')) return jsonResponse({ code: 0, data: { plans: [] } })
+    if (call.url.startsWith(ZCODE_MARKETING_TOUCH_URL)) return jsonResponse({ code: 0, data: { deliveries: [] } })
+    if (call.url.startsWith(ZCODE_BILLING_CURRENT_URL)) {
+      return jsonResponse({
+        code: 0,
+        data: {
+          plans: [
+            { user_plan_id: 'up-start', plan_id: 'zcode-start', plan_name: 'ZCode Start Plan', status: 'active', ends_at: 1762592000 },
+          ],
+        },
+      })
+    }
+    if (call.url.includes('/billing/balance')) {
+      return jsonResponse({
+        code: 0,
+        data: {
+          plans: [
+            {
+              plan_id: 'zcode-start',
+              plan_name: 'ZCode Start Plan',
+              status: 'active',
+              entitlements: [
+                { model: 'GLM-5.4', unit: 'token', total_units: 3_000_000, refresh_period: 'daily' },
+                { models: ['GLM-5.3-Flash'], quota: 5_000_000, reset_period: '1d' },
+              ],
+            },
+          ],
+        },
+      })
+    }
+    return jsonResponse({ code: 0 })
+  })
+
+  const result = await collectZcodeClaimablePlans(CREDENTIAL, AbortSignal.timeout(10_000), { fetcher })
+  assert.equal(result.active.length, 1)
+  assert.equal(result.active[0]!.userPlanId, 'up-start')
+  assert.equal(result.active[0]!.endsAt, 1762592000000)
+  assert.deepEqual(
+    result.active[0]!.grants.map((g) => g.formatted),
+    [
+      'GLM-5.4 · 300万 Token（每日）',
+      'GLM-5.3-Flash · 500万 Token（每日）',
+    ],
+  )
+})
+
+test('parseZcodeGrants / parseZcodeEntitlements：兼容数组、序号字典、模型数值字典与包装对象并过滤非 Token 项', () => {
+  assert.equal(parseZcodeEntitlements, parseZcodeGrants)
+
+  // 1) 序号对象字典 {"0": {...}, "1": {...}} + 缺省 meter
+  const fromIndexed = parseZcodeGrants(
+    {
+      '0': { model_id: 'GLM-5.4', daily_limit: 3_000_000, unit_type: 'tokens' },
+      '1': { show_name: 'GLM-5.3-Flash', limit: '5000000', period: 86_400 },
+      '2': { name: '搜索次数', meter: 'web_search', units: 100, period: 'daily' },
+      '3': { name: '调用次数', unit_type: 'request', units: 200, period: 'daily' },
+    },
+    'ZCode Start Plan',
+  )
+  assert.deepEqual(
+    fromIndexed.map((g) => g.formatted),
+    [
+      'GLM-5.4 · 300万 Token（每日）',
+      'GLM-5.3-Flash · 500万 Token（每日）',
+    ],
+  )
+
+  // 2) 周期分组数值映射 {"daily": {"GLM-5.4": 3000000, "GLM-5.3-Flash": 5000000}}
+  const fromPeriodMap = parseZcodeGrants(
+    {
+      daily: {
+        'GLM-5.4': 3_000_000,
+        'GLM-5.3-Flash': 5_000_000,
+      },
+    },
+    'ZCode Start Plan',
+  )
+  assert.deepEqual(
+    fromPeriodMap.map((g) => g.formatted),
+    [
+      'GLM-5.4 · 300万 Token（每日）',
+      'GLM-5.3-Flash · 500万 Token（每日）',
+    ],
+  )
+
+  // 3) 原型链特殊键名防御（__proto__ / constructor / prototype / toString）
+  const protoPayload = JSON.parse(
+    '{"__proto__":999999,"constructor":{"limit":888888,"period":"daily"},"prototype":777777,"GLM-5.4":{"limit":3000000,"period":"constructor"}}',
+  ) as unknown
+  const fromProto = parseZcodeGrants(protoPayload, 'ZCode Start Plan')
+  assert.equal(fromProto.length, 1)
+  assert.equal(typeof fromProto[0]!.period, 'string')
+  assert.equal(fromProto[0]!.period, 'constructor')
+  assert.equal(fromProto[0]!.formatted, 'GLM-5.4 · 300万 Token（constructor）')
+})
+
+test('zcodeProvider.capabilities.checkinBlockedReason：无裸 markdown 星号且包含验证码/3007/免费额度卡指引', () => {
+  const reason = zcodeProvider.capabilities.checkinBlockedReason ?? ''
+  assert.ok(reason.length > 20)
+  assert.ok(!reason.includes('**'), 'checkinBlockedReason 不得残留未解析的 ** markdown 星号')
+  assert.match(reason, /验证码/)
+  assert.match(reason, /3007/)
+  assert.match(reason, /免费额度卡/)
 })
 
 test('collectZcodeClaimablePlans：单子源失败写 warnings；preview 与 marketing 同时失败才抛错', async () => {

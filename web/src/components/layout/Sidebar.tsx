@@ -1,4 +1,4 @@
-import { Coins, LogOut, Route } from 'lucide-react'
+import { BookOpen, Coins, LogOut, Route } from 'lucide-react'
 import { useAccounts, usePool } from '@/lib/queries'
 import type { View } from '@/lib/router'
 import { cn, fmtCompact, fmtInt } from '@/lib/utils'
@@ -23,18 +23,18 @@ export function Sidebar({ view, onNavigate, onLogout }: { view: View; onNavigate
   const issueCount = c ? c.cooling + c.disabled : 0
 
   return (
-    <div className="flex h-full flex-col select-none">
-      <div className="flex h-14 shrink-0 items-center gap-2.5 border-b border-black/[0.05] px-4 dark:border-white/[0.06]">
+    <div className="flex h-full min-w-0 flex-col select-none">
+      <div className="flex h-14 shrink-0 items-center gap-2.5 border-b border-black/[0.05] pl-4 pr-12 lg:pr-4 dark:border-white/[0.06]">
         <div className="flex size-8 shrink-0 items-center justify-center rounded-xl bg-[#0071E3] text-white shadow-[0_2px_6px_rgba(0,113,227,0.28),inset_0_1px_0_rgba(255,255,255,0.22)] dark:bg-[#0A84FF]">
           <Route className="size-4" strokeWidth={2} />
         </div>
         <div className="min-w-0 leading-tight">
           <div className="truncate text-[13.5px] font-semibold tracking-[-0.01em]">free-llm-router</div>
-          <div className="text-muted-foreground font-sans text-[11px] tabular-nums">控制台 · v{__APP_VERSION__}</div>
+          <div className="text-muted-foreground truncate font-sans text-[11px] tabular-nums">控制台 · v{__APP_VERSION__}</div>
         </div>
       </div>
 
-      <nav className="flex-1 space-y-5 overflow-y-auto px-3 py-4 [&::-webkit-scrollbar]:hidden">
+      <nav className="no-scrollbar flex-1 space-y-5 overflow-y-auto px-3 py-4">
         {NAV.map((g) => (
           <div key={g.group}>
             <div className="text-muted-foreground/75 mb-1.5 px-2.5 text-[11px] font-medium tracking-wider">{g.group}</div>
@@ -48,7 +48,7 @@ export function Sidebar({ view, onNavigate, onLogout }: { view: View; onNavigate
                     onClick={() => onNavigate(it.view)}
                     aria-current={active ? 'page' : undefined}
                     className={cn(
-                      'flex h-8.5 w-full cursor-pointer items-center gap-2.5 rounded-lg px-2.5 text-[13px]',
+                      'flex h-9.5 w-full min-w-0 cursor-pointer items-center gap-2.5 rounded-lg px-2.5 text-[13.5px] lg:h-8.5 lg:text-[13px]',
                       'transition-[background-color,color,transform] duration-150 ease-[cubic-bezier(0.22,1,0.36,1)] active:scale-[0.99] motion-reduce:active:scale-100',
                       active
                         ? 'bg-[#0071E3]/[0.09] text-[#0071E3] font-medium dark:bg-[#0A84FF]/[0.15] dark:text-[#409CFF]'
@@ -58,7 +58,7 @@ export function Sidebar({ view, onNavigate, onLogout }: { view: View; onNavigate
                     <it.icon className="size-[15px] shrink-0" strokeWidth={active ? 2 : 1.75} />
                     <span className="truncate">{it.label}</span>
                     {it.view === 'providers' && issueCount > 0 && (
-                      <span className="ml-auto rounded-full bg-[#FF9F0A]/15 px-1.5 font-sans text-[11px] font-medium text-[#B25E00] tabular-nums dark:bg-[#FF9F0A]/18 dark:text-[#FF9F0A]">
+                      <span className="ml-auto shrink-0 rounded-full bg-[#FF9F0A]/15 px-1.5 font-sans text-[11px] font-medium text-[#B25E00] tabular-nums dark:bg-[#FF9F0A]/18 dark:text-[#FF9F0A]">
                         {issueCount}
                       </span>
                     )}
@@ -71,8 +71,8 @@ export function Sidebar({ view, onNavigate, onLogout }: { view: View; onNavigate
       </nav>
 
       <div className="shrink-0 space-y-2 border-t border-black/[0.05] p-3 dark:border-white/[0.06]">
-        <div className="rounded-xl border border-black/[0.06] bg-white p-2.5 shadow-[0_1px_2px_rgba(0,0,0,0.02)] dark:border-white/[0.07] dark:bg-[#121215] dark:shadow-[inset_0_1px_0_0_rgba(255,255,255,0.05)]">
-          <div className="flex items-center justify-between gap-2 text-[12px]">
+        <div className="min-w-0 rounded-xl border border-black/[0.06] bg-white p-2.5 shadow-[0_1px_2px_rgba(0,0,0,0.02)] dark:border-white/[0.07] dark:bg-[#121215] dark:shadow-[inset_0_1px_0_0_rgba(255,255,255,0.05)]">
+          <div className="flex min-w-0 items-center justify-between gap-2 text-[12px]">
             <span className="flex min-w-0 items-center gap-2 font-medium">
               <span className="relative flex size-2 shrink-0">
                 {c && c.healthy > 0 && (
@@ -87,13 +87,13 @@ export function Sidebar({ view, onNavigate, onLogout }: { view: View; onNavigate
             </span>
           </div>
 
-          <div className="mt-2 flex items-center justify-between gap-2 border-t border-black/[0.05] pt-2 text-[11.5px] dark:border-white/[0.06]">
-            <span className="text-muted-foreground inline-flex min-w-0 items-center gap-1.5 truncate">
+          <div className="mt-2 flex min-w-0 flex-wrap items-center justify-between gap-x-2 gap-y-1 border-t border-black/[0.05] pt-2 text-[11.5px] dark:border-white/[0.06]">
+            <span className="text-muted-foreground inline-flex min-w-0 items-center gap-1.5">
               <Coins className="size-3.5 shrink-0" strokeWidth={1.75} />
               <span className="truncate">可用积分</span>
             </span>
             <span
-              className="shrink-0 font-sans font-semibold tracking-tight tabular-nums"
+              className="font-sans font-semibold tracking-tight tabular-nums"
               title={accounts.data ? `合计 ${fmtInt(totalCredits)} 积分` : undefined}
             >
               {accounts.data ? fmtCompact(totalCredits) : '—'}
@@ -106,14 +106,25 @@ export function Sidebar({ view, onNavigate, onLogout }: { view: View; onNavigate
           </div>
         </div>
 
-        <button
-          type="button"
-          onClick={onLogout}
-          className="text-muted-foreground flex h-8.5 w-full cursor-pointer items-center gap-2.5 rounded-lg px-2.5 text-[12.5px] transition-colors hover:bg-black/[0.04] hover:text-foreground dark:hover:bg-white/[0.06]"
-        >
-          <LogOut className="size-[15px] shrink-0" strokeWidth={1.75} />
-          <span>退出登录</span>
-        </button>
+        <div className="space-y-0.5">
+          <a
+            href="https://github.com/NandaNg314/free-llm-router#readme"
+            target="_blank"
+            rel="noopener noreferrer"
+            className="text-muted-foreground flex h-9 w-full min-w-0 cursor-pointer items-center gap-2.5 rounded-lg px-2.5 text-[12.5px] transition-colors hover:bg-black/[0.04] hover:text-foreground sm:hidden dark:hover:bg-white/[0.06]"
+          >
+            <BookOpen className="size-[15px] shrink-0" strokeWidth={1.75} />
+            <span className="truncate">项目文档</span>
+          </a>
+          <button
+            type="button"
+            onClick={onLogout}
+            className="text-muted-foreground flex h-9 w-full min-w-0 cursor-pointer items-center gap-2.5 rounded-lg px-2.5 text-[12.5px] transition-colors hover:bg-black/[0.04] hover:text-foreground lg:h-8.5 dark:hover:bg-white/[0.06]"
+          >
+            <LogOut className="size-[15px] shrink-0" strokeWidth={1.75} />
+            <span className="truncate">退出登录</span>
+          </button>
+        </div>
       </div>
     </div>
   )

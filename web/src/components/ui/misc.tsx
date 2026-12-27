@@ -20,7 +20,7 @@ export function Segmented<T extends string>({
   return (
     <div
       className={cn(
-        'inline-flex h-9 max-w-full items-center overflow-x-auto rounded-xl bg-black/[0.05] p-1 dark:bg-white/[0.06] [&::-webkit-scrollbar]:hidden',
+        'no-scrollbar inline-flex h-9 max-w-full min-w-0 items-center overflow-x-auto rounded-xl bg-black/[0.05] p-1 dark:bg-white/[0.06]',
         className,
       )}
       role="tablist"

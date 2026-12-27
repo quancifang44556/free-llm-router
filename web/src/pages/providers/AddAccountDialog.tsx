@@ -66,13 +66,13 @@ export function ImportForm({ provider: fixed, providers, onDone }: { provider?: 
   }
 
   return (
-    <div className="space-y-4">
+    <div className="min-w-0 space-y-4">
       {!fixed && providers && (
-        <div>
+        <div className="min-w-0">
           <Label htmlFor="add-provider" hint="可选">
             供应商
           </Label>
-          <Select id="add-provider" value={provider} onChange={(e) => setProvider(e.target.value)} className="w-full">
+          <Select id="add-provider" value={provider} onChange={(e) => setProvider(e.target.value)} className="w-full min-w-0 text-base sm:text-[13px]">
             <option value="">自动识别</option>
             {providers.map((p) => (
               <option key={p.id} value={p.id}>
@@ -82,7 +82,7 @@ export function ImportForm({ provider: fixed, providers, onDone }: { provider?: 
           </Select>
         </div>
       )}
-      <div>
+      <div className="min-w-0">
         <Label htmlFor={`add-json-${fixed ?? 'any'}`} hint="支持 JSON、数组，或直接粘贴 API Key / 令牌（支持多行）">
           凭据 JSON 或访问令牌
         </Label>
@@ -92,9 +92,9 @@ export function ImportForm({ provider: fixed, providers, onDone }: { provider?: 
           onChange={(e) => setText(e.target.value)}
           placeholder={'{"uid": "...", "accessToken": "..."}\n或直接粘贴访问令牌 / API Key（如 ms-... / AIzaSy...，每行一个）'}
           rows={6}
-          className="font-mono text-[12.5px]"
+          className="min-w-0 font-mono text-base sm:text-[12.5px]"
         />
-        {err && <div className="text-danger mt-1.5 text-xs">{err}</div>}
+        {err && <div className="text-danger mt-1.5 text-xs break-words">{err}</div>}
       </div>
       <div className="flex justify-end">
         <Button onClick={submit} disabled={!text.trim() || imp.isPending}>
@@ -146,14 +146,14 @@ export function AddAccountDialog({
                 onOpenChange(false)
                 onLogin(p)
               }}
-              className="hover:bg-muted/70 group flex cursor-pointer items-center gap-3 rounded-lg px-2.5 py-2 text-left"
+              className="hover:bg-muted/70 group flex min-w-0 cursor-pointer items-center gap-3 rounded-lg px-2.5 py-2 text-left"
             >
               <ProviderAvatar id={p.id} name={p.name} size="sm" />
               <span className="min-w-0 flex-1">
                 <span className="block truncate text-[13.5px] font-medium">{p.name}</span>
-                <span className="text-muted-foreground block text-xs">{loginKindLabel(p.id)}</span>
+                <span className="text-muted-foreground block truncate text-xs">{loginKindLabel(p.id)}</span>
               </span>
-              <ChevronRight className="text-muted-foreground/50 group-hover:text-muted-foreground size-4" />
+              <ChevronRight className="text-muted-foreground/50 group-hover:text-muted-foreground size-4 shrink-0" />
             </button>
           ))}
         </div>

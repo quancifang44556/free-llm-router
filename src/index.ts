@@ -6120,9 +6120,13 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
     }
     try {
       const upstream = await fetch(target, {
-        redirect: 'error',
+        redirect: 'manual',
         signal: AbortSignal.timeout(120_000),
       })
+      if (upstream.status >= 300 && upstream.status < 400) {
+        await upstream.body?.cancel().catch(() => {})
+        return jsonError(502, `拒绝跟随媒体重定向：HTTP ${upstream.status}`, 'upstream_error')
+      }
       if (!upstream.ok || upstream.body === null) {
         return jsonError(502, `上游媒体取回失败：HTTP ${upstream.status}`, 'upstream_error')
       }

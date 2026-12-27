@@ -2,6 +2,7 @@ import * as D from '@radix-ui/react-dialog'
 import { useQueryClient } from '@tanstack/react-query'
 import {
   ArrowRight,
+  BookOpen,
   Boxes,
   Check,
   Copy,
@@ -12,6 +13,7 @@ import {
   Route,
   Search,
   Sun,
+  X,
   type LucideIcon,
 } from 'lucide-react'
 import { useEffect, useMemo, useRef, useState } from 'react'
@@ -221,6 +223,16 @@ export function CommandPalette({
         active: routing.data?.strategy === 'random',
         run: () => switchRoute('random', '均衡'),
       },
+      {
+        id: 'act:docs',
+        title: '打开项目文档',
+        subtitle: '在新标签页查看 GitHub 部署与接入指南',
+        keywords: 'docs readme github 文档 说明 帮助 指南',
+        icon: BookOpen,
+        run: () => {
+          window.open('https://github.com/NandaNg314/free-llm-router#readme', '_blank', 'noopener,noreferrer')
+        },
+      },
     ]
 
     for (const a of actions) {
@@ -283,46 +295,52 @@ export function CommandPalette({
         <D.Overlay className="fixed inset-0 z-50 bg-black/35 backdrop-blur-[3px] transition-opacity duration-150" />
         <D.Content
           onKeyDown={handleInputKeyDown}
-          className="glass-surface fixed top-[10vh] left-1/2 z-50 flex max-h-[78dvh] w-[calc(100%-1.5rem)] max-w-[580px] -translate-x-1/2 flex-col overflow-hidden rounded-2xl border border-black/[0.08] bg-white/88 shadow-[0_24px_60px_rgba(0,0,0,0.2)] outline-none dark:border-white/[0.1] dark:bg-[#141418]/90 dark:shadow-[0_28px_70px_rgba(0,0,0,0.7),inset_0_1px_0_0_rgba(255,255,255,0.09)]"
+          className="glass-surface fixed top-[max(0.75rem,env(safe-area-inset-top))] left-1/2 z-50 flex max-h-[calc(100dvh-1.5rem-env(safe-area-inset-top)-env(safe-area-inset-bottom))] w-[calc(100vw-1.25rem)] max-w-[580px] min-w-0 -translate-x-1/2 flex-col overflow-hidden rounded-2xl border border-black/[0.08] bg-white/88 shadow-[0_24px_60px_rgba(0,0,0,0.2)] outline-none sm:top-[10dvh] sm:max-h-[78dvh] sm:w-[calc(100vw-2rem)] dark:border-white/[0.1] dark:bg-[#141418]/90 dark:shadow-[0_28px_70px_rgba(0,0,0,0.7),inset_0_1px_0_0_rgba(255,255,255,0.09)]"
         >
           <D.Title className="sr-only">全局命令面板</D.Title>
           <D.Description className="sr-only">快速搜索页面、模型目录与系统快捷操作</D.Description>
 
-          <div className="flex shrink-0 items-center gap-2.5 border-b border-black/[0.06] px-4 py-3 dark:border-white/[0.08]">
+          <div className="flex min-w-0 shrink-0 items-center gap-2 border-b border-black/[0.06] px-3.5 py-2.5 sm:gap-2.5 sm:px-4 sm:py-3 dark:border-white/[0.08]">
             <Search className="text-muted-foreground size-4 shrink-0" strokeWidth={1.75} />
             <input
               ref={inputRef}
               value={query}
               onChange={(e) => setQuery(e.target.value)}
-              placeholder="跳转页面、搜索模型试聊 (如 deepseek / claude / glm) 或执行操作…"
+              placeholder="跳转页面、搜索模型试聊 (如 deepseek / claude / glm)…"
               aria-label="全局命令搜索"
-              className="placeholder:text-muted-foreground/70 min-w-0 flex-1 bg-transparent text-[14px] outline-none"
+              className="placeholder:text-muted-foreground/70 min-w-0 flex-1 bg-transparent text-[16px] outline-none sm:text-[14px]"
             />
             {query && (
               <button
                 type="button"
                 onClick={() => setQuery('')}
-                className="text-muted-foreground hover:text-foreground cursor-pointer rounded-md px-1.5 py-0.5 text-xs"
+                className="text-muted-foreground hover:text-foreground shrink-0 cursor-pointer rounded-md px-1.5 py-1 text-xs"
               >
                 清空
               </button>
             )}
             <Kbd className="hidden sm:inline-flex">Esc</Kbd>
+            <D.Close
+              className="text-muted-foreground hover:text-foreground -mr-1 inline-flex size-8 shrink-0 cursor-pointer items-center justify-center rounded-lg transition-colors hover:bg-black/[0.05] sm:hidden dark:hover:bg-white/[0.08]"
+              aria-label="关闭命令面板"
+            >
+              <X className="size-4" strokeWidth={1.75} />
+            </D.Close>
           </div>
 
-          <div ref={listRef} className="min-h-0 flex-1 overflow-y-auto p-2 [&::-webkit-scrollbar]:w-1.5">
+          <div ref={listRef} className="min-h-0 min-w-0 flex-1 overflow-y-auto overscroll-contain p-2">
             {items.length === 0 ? (
-              <div className="text-muted-foreground py-12 text-center text-[13px]">
+              <div className="text-muted-foreground px-3 py-10 text-center text-[13px] sm:py-12">
                 未找到匹配的页面、模型或指令
                 {query.trim() && (
-                  <div className="mt-3">
+                  <div className="mt-3 flex justify-center">
                     <button
                       type="button"
                       onClick={() => closeAndRun(() => navigateToPlayground(query.trim()))}
-                      className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg bg-[#0071E3] px-3 py-1.5 text-xs font-medium text-white shadow-xs hover:bg-[#0077ED] dark:bg-[#0A84FF]"
+                      className="inline-flex max-w-full min-w-0 cursor-pointer items-center gap-1.5 rounded-lg bg-[#0071E3] px-3 py-2 text-left text-xs font-medium text-white shadow-xs hover:bg-[#0077ED] dark:bg-[#0A84FF]"
                     >
-                      <MessagesSquare className="size-3.5" strokeWidth={1.75} />
-                      直接用模型「{query.trim()}」打开对话试炼场
+                      <MessagesSquare className="size-3.5 shrink-0" strokeWidth={1.75} />
+                      <span className="min-w-0 break-all">直接用模型「{query.trim()}」打开对话试炼场</span>
                     </button>
                   </div>
                 )}
@@ -339,6 +357,7 @@ export function CommandPalette({
                     <div className="space-y-0.5">
                       {groupItems.map(({ item, idx }) => {
                         const selected = idx === activeIndex
+                        const isModel = Boolean(item.copyText)
                         return (
                           <div
                             key={item.id}
@@ -348,7 +367,7 @@ export function CommandPalette({
                             onMouseEnter={() => setActiveIndex(idx)}
                             onClick={item.onSelect}
                             className={cn(
-                              'flex min-w-0 cursor-pointer items-center gap-3 rounded-xl px-2.5 py-2 transition-colors',
+                              'flex min-w-0 cursor-pointer items-start gap-2.5 rounded-xl px-2.5 py-2 transition-colors sm:items-center sm:gap-3',
                               selected
                                 ? 'bg-[#0071E3]/[0.09] text-[#1D1D1F] dark:bg-[#0A84FF]/[0.16] dark:text-[#EDEDEF]'
                                 : 'text-foreground/90 hover:bg-black/[0.03] dark:hover:bg-white/[0.04]',
@@ -356,7 +375,7 @@ export function CommandPalette({
                           >
                             <div
                               className={cn(
-                                'flex size-8 shrink-0 items-center justify-center rounded-lg border transition-colors',
+                                'mt-0.5 flex size-8 shrink-0 items-center justify-center rounded-lg border transition-colors sm:mt-0',
                                 selected
                                   ? 'border-[#0071E3]/25 bg-[#0071E3]/10 text-[#0071E3] dark:border-[#0A84FF]/30 dark:bg-[#0A84FF]/20 dark:text-[#409CFF]'
                                   : 'border-black/[0.06] bg-white/80 text-muted-foreground dark:border-white/[0.08] dark:bg-white/[0.04]',
@@ -366,15 +385,28 @@ export function CommandPalette({
                             </div>
 
                             <div className="min-w-0 flex-1">
-                              <div className="flex min-w-0 items-center gap-2">
-                                <span className="truncate text-[13.5px] font-medium">{item.title}</span>
+                              <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1">
+                                <span
+                                  className={cn(
+                                    'leading-snug font-medium',
+                                    isModel
+                                      ? 'font-mono text-[12.5px] break-all sm:text-[13px]'
+                                      : 'text-[13.5px] break-words',
+                                  )}
+                                >
+                                  {item.title}
+                                </span>
                                 {item.badge && (
                                   <Badge tone={item.badge.tone} dot={item.badge.tone !== 'neutral'} className="h-[19px] px-2 text-[10.5px]">
                                     {item.badge.text}
                                   </Badge>
                                 )}
                               </div>
-                              {item.subtitle && <div className="text-muted-foreground truncate text-xs">{item.subtitle}</div>}
+                              {item.subtitle && (
+                                <div className="text-muted-foreground mt-0.5 text-xs leading-relaxed break-words sm:truncate">
+                                  {item.subtitle}
+                                </div>
+                              )}
                             </div>
 
                             {item.copyText && (
@@ -383,7 +415,7 @@ export function CommandPalette({
                                 onClick={(e) => void copyModelId(e, item)}
                                 title="复制模型 ID"
                                 aria-label={`复制模型 ID ${item.copyText}`}
-                                className="text-muted-foreground hover:text-foreground inline-flex h-7 shrink-0 cursor-pointer items-center gap-1 rounded-md border border-black/[0.07] bg-white/80 px-2 text-[11px] transition-colors hover:bg-white dark:border-white/[0.1] dark:bg-white/[0.06] dark:hover:bg-white/[0.12]"
+                                className="text-muted-foreground hover:text-foreground mt-0.5 inline-flex h-7 shrink-0 cursor-pointer items-center gap-1 rounded-md border border-black/[0.07] bg-white/80 px-2 text-[11px] transition-colors hover:bg-white sm:mt-0 dark:border-white/[0.1] dark:bg-white/[0.06] dark:hover:bg-white/[0.12]"
                               >
                                 {copiedId === item.id ? (
                                   <Check className="size-3 text-[#30D158]" strokeWidth={2} />
@@ -396,7 +428,7 @@ export function CommandPalette({
 
                             <ArrowRight
                               className={cn(
-                                'size-3.5 shrink-0 transition-transform duration-150',
+                                'mt-2 size-3.5 shrink-0 transition-transform duration-150 sm:mt-0',
                                 selected ? 'translate-x-0 text-[#0071E3] opacity-100 dark:text-[#409CFF]' : '-translate-x-1 opacity-0',
                               )}
                               strokeWidth={1.75}
