@@ -18,9 +18,33 @@ JAVA_DIR = SRC_DIR / "java"
 MANIFEST = SRC_DIR / "AndroidManifest.xml"
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
-SDK = Path(os.environ.get("ANDROID_SDK_ROOT") or os.environ.get("ANDROID_HOME") or ("D:/AndroidSdk" if Path("D:/AndroidSdk").exists() else str(Path.home() / "Android/Sdk")))
-BUILD_TOOLS = SDK / "build-tools" / "36.0.0"
+def _find_build_tools() -> Path:
+    candidates = [
+        os.environ.get("ANDROID_SDK_ROOT"),
+        os.environ.get("ANDROID_HOME"),
+        "D:/AndroidSdk",
+        str(Path.home() / "AppData/Local/Android/Sdk"),
+        str(Path.home() / "Android/Sdk"),
+    ]
+    for c in candidates:
+        if not c:
+            continue
+        bt_root = Path(c) / "build-tools"
+        if not bt_root.is_dir():
+            continue
+        subs = sorted(bt_root.iterdir(), key=lambda p: p.name, reverse=True)
+        for sub in subs:
+            if (sub / "aapt2.exe").is_file() or (sub / "aapt2").is_file():
+                return sub
+    raise RuntimeError("找不到 Android build-tools (需包含 aapt2)")
+
+
+BUILD_TOOLS = _find_build_tools()
+SDK = BUILD_TOOLS.parent.parent
 ANDROID_JAR = SDK / "platforms" / "android-36" / "android.jar"
+if not ANDROID_JAR.is_file():
+    jars = sorted((SDK / "platforms").glob("android-*/android.jar"), reverse=True)
+    ANDROID_JAR = jars[0]
 JBR_HOME = Path(os.environ.get("JAVA_HOME", r"C:\Program Files\Android\Android Studio\jbr"))
 JAVAC = JBR_HOME / "bin" / "javac.exe"
 KEYTOOL = JBR_HOME / "bin" / "keytool.exe"
