@@ -368,6 +368,26 @@ test('Token AES-GCM 加密不回显、双分片持久化、测通接口与端到
     )
     assert.equal(badHdrRes.status, 400)
 
+    // 2.5 管理接口严禁直写 tokenEncrypted 绕过加密：无密钥时不可伪造 hasToken=true，已有密文不可被覆写
+    const forgeEmptyRes = await worker.fetch(
+      new Request('http://localhost/admin/config/otel', {
+        method: 'POST',
+        headers: rt.authHeaders,
+        body: JSON.stringify({
+          enabled: false,
+          endpoint: 'https://otel-collector.example/v1/traces',
+          tokenEncrypted: '{"v":1,"iv":"forged","ct":"forged"}',
+        }),
+      }),
+      rt.env,
+      ctx,
+    )
+    assert.equal(forgeEmptyRes.status, 200)
+    const forgeEmptyJson = (await forgeEmptyRes.json()) as { config: { hasToken: boolean } }
+    assert.equal(forgeEmptyJson.config.hasToken, false, '外部伪造 tokenEncrypted 不得使无密钥状态变成 hasToken=true')
+    const cnAfterForgeEmpty = await rt.env.ACCOUNT_POOL.get(rt.env.ACCOUNT_POOL.idFromName('cn')).getOtelConfig()
+    assert.equal(cnAfterForgeEmpty.tokenEncrypted, undefined, '外部伪造 tokenEncrypted 必须被忽略')
+
     // 3. 正常保存配置：响应绝不回显明文或密文，且同步落库至 cn + global 双分片
     const saveRes = await worker.fetch(
       new Request('http://localhost/admin/config/otel', {
@@ -409,6 +429,23 @@ test('Token AES-GCM 加密不回显、双分片持久化、测通接口与端到
     assert.ok(cnStored.tokenEncrypted && cnStored.tokenEncrypted.includes('"v":1'), '落库必须为 AES-GCM v1 密文')
     assert.equal(cnStored.tokenEncrypted.includes('otel-super-secret'), false, '落库密文不得包含明文')
     assert.deepEqual(glStored, cnStored, 'cn 与 global 双分片配置必须完全同步')
+
+    // 已有密文时提交伪造 tokenEncrypted 不得覆写原密文
+    const forgeOverwriteRes = await worker.fetch(
+      new Request('http://localhost/admin/config/otel', {
+        method: 'POST',
+        headers: rt.authHeaders,
+        body: JSON.stringify({
+          serviceName: 'flr-prod-trace',
+          tokenEncrypted: '{"v":1,"iv":"tampered","ct":"tampered"}',
+        }),
+      }),
+      rt.env,
+      ctx,
+    )
+    assert.equal(forgeOverwriteRes.status, 200)
+    const cnAfterOverwrite = await rt.env.ACCOUNT_POOL.get(rt.env.ACCOUNT_POOL.idFromName('cn')).getOtelConfig()
+    assert.equal(cnAfterOverwrite.tokenEncrypted, cnStored.tokenEncrypted, '伪造 tokenEncrypted 不得覆写既有密文')
 
     // 4. 拦截 fetch：校验一键测通（复用加密 token + 临时覆盖 + clearToken）
     const otelReqs: Array<{ url: string; auth: string | null; body: string }> = []

@@ -190,12 +190,17 @@ function sanitizeSpanName(raw: unknown): string {
 }
 
 /** 清洗 OTLP 存储配置（纯函数，用于 DO 读/写兜底规范化）。 */
-export function sanitizeOtelConfig(raw: unknown, fallback?: OtelStoredConfig): OtelStoredConfig {
+export function sanitizeOtelConfig(
+  raw: unknown,
+  fallback?: OtelStoredConfig,
+  options?: { allowEncryptedToken?: boolean },
+): OtelStoredConfig {
   const base = fallback ?? defaultOtelConfig()
   if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) {
     return { ...base }
   }
   const obj = raw as Record<string, unknown>
+  const allowEncryptedToken = options?.allowEncryptedToken !== false
   const endpoint =
     'endpoint' in obj
       ? obj.endpoint === ''
@@ -228,7 +233,7 @@ export function sanitizeOtelConfig(raw: unknown, fallback?: OtelStoredConfig): O
         : base.headerPrefix,
     sampleRate,
     timeoutMs,
-    ...(typeof obj.tokenEncrypted === 'string' && obj.tokenEncrypted.trim() !== ''
+    ...(allowEncryptedToken && typeof obj.tokenEncrypted === 'string' && obj.tokenEncrypted.trim() !== ''
       ? { tokenEncrypted: obj.tokenEncrypted.trim() }
       : typeof base.tokenEncrypted === 'string' && base.tokenEncrypted !== ''
         ? { tokenEncrypted: base.tokenEncrypted }
@@ -278,7 +283,8 @@ export async function applyOtelConfigPatch(
     }
   }
 
-  const next = sanitizeOtelConfig(obj, current)
+  // 严禁管理接口外部请求体直写 tokenEncrypted 绕过 CREDENTIAL_KEY + AES-GCM 加密校验
+  const next = sanitizeOtelConfig(obj, current, { allowEncryptedToken: false })
   if (obj.clearToken === true) {
     delete next.tokenEncrypted
   } else if (typeof obj.token === 'string' && obj.token.trim() !== '') {
