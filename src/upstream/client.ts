@@ -399,7 +399,7 @@ export function parseEnvelope(text: string): Envelope | undefined {
     if (!Number.isFinite(code)) return undefined
     return {
       code,
-      msg: typeof obj.msg === 'string' ? obj.msg : '',
+      msg: typeof obj.msg === 'string' ? obj.msg : typeof obj.message === 'string' ? obj.message : '',
       data: obj.data,
     }
   } catch {
@@ -554,6 +554,17 @@ function classifyCode11353(bodyText: string): ErrorKind | undefined {
 function resolveKnownEnvelopeKind(httpStatus: number, code: number, bodyText: string): ErrorKind | undefined {
   if (code === 11140) return classifyCode11140(bodyText)
   if (code === 11353) return classifyCode11353(bodyText)
+  // Trae CN 4011 access_rejected [U002]（HTTP 403 或明确携带 access_rejected）：
+  // 属于非官方客户端渠道校验拦截，而非高频限流或令牌过期 —— 归 channel_blocked，
+  // 避免误罚健康账号、无限轮换或触发 WAF IP 误封（Magpie #2998）。
+  if (code === 4011 && (httpStatus === 403 || /access_rejected/i.test(bodyText))) {
+    return 'channel_blocked'
+  }
+  // Trae CN v5 4026（no consumed history prefix available for compaction）：
+  // 扁平化输入超过压缩线，属确定性请求上下文超限，换号同样失败，归 context_exceeded（HTTP 400）。
+  if (code === 4026 && /compaction|history prefix|v5/i.test(bodyText)) {
+    return 'context_exceeded'
+  }
   // 429 + 11102 仍按限流语义处理（`d629a8c`）
   if (code === 11102 && httpStatus === 429) return 'rate_limited'
   return CODE_KIND[code]
