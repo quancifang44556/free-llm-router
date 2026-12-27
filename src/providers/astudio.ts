@@ -361,6 +361,7 @@ async function studioJson(
     })
   }
   if (res.status === 401 || res.status === 403) {
+    await res.body?.cancel().catch(() => {})
     throw new ProviderError({
       provider: ASTUDIO_PROVIDER_ID,
       httpStatus: 401,
@@ -524,13 +525,17 @@ export async function listModels(credential: ProviderCredential, signal: AbortSi
     return ASTUDIO_BOOTSTRAP_MODELS.map((m) => ({ ...m }))
   }
   if (res.status === 401 || res.status === 403) {
+    await res.body?.cancel().catch(() => {})
     throw new ProviderError({
       provider: ASTUDIO_PROVIDER_ID,
       httpStatus: 401,
       message: `AStudio 拒绝了当前凭据（HTTP ${res.status}），请更新凭据或重新登录`,
     })
   }
-  if (!res.ok) return ASTUDIO_BOOTSTRAP_MODELS.map((m) => ({ ...m }))
+  if (!res.ok) {
+    await res.body?.cancel().catch(() => {})
+    return ASTUDIO_BOOTSTRAP_MODELS.map((m) => ({ ...m }))
+  }
   const body = (await res.json().catch(() => null)) as { data?: { models?: unknown } } | null
   const list = Array.isArray(body?.data?.models) ? (body!.data!.models as Array<Record<string, unknown>>) : []
   if (list.length === 0) return ASTUDIO_BOOTSTRAP_MODELS.map((m) => ({ ...m }))

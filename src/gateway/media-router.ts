@@ -1524,7 +1524,6 @@ export async function runMediaVideoSubmit(
     status: 200,
     startedAt,
     logType: hooks.logType,
-    credit: latestTask?.credit,
     recordUsageEntry: false, // 终态已在 runMediaVideoQuery 内幂等记过或尚未出片
     ctx: hooks.ctx,
   })

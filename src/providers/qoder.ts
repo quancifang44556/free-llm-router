@@ -2039,6 +2039,7 @@ async function qwenworkBalance(
     { method: 'GET', headers: authHeaders(), signal: timeout },
   )
   if (!ctxRes.ok) {
+    await ctxRes.body?.cancel().catch(() => {})
     throw new ProviderError({
       provider: product.id,
       httpStatus: ctxRes.status,
@@ -2109,6 +2110,8 @@ async function qwenworkBalance(
           if (unknownDate) { earliestExpiry = 0; expiring = 0 }
           else if (expiring > balanceVal) expiring = balanceVal
         }
+      } else {
+        await wRes.body?.cancel().catch(() => {})
       }
     } catch {
       // wallets 读取失败时仍返回总余额
@@ -2142,6 +2145,7 @@ async function balance(
     signal: signal.aborted ? signal : AbortSignal.any([signal, AbortSignal.timeout(20_000)]),
   })
   if (!res.ok) {
+    await res.body?.cancel().catch(() => {})
     throw new ProviderError({
       provider: product.id,
       httpStatus: res.status,
@@ -2390,6 +2394,7 @@ async function checkin(
       signal: requestSignal,
     })
     if (!res.ok) {
+      await res.body?.cancel().catch(() => {})
       const hint = res.status === 401 || res.status === 403 ? '（凭据失效或地区选错，请重新登录）' : ''
       throw new ProviderError({
         provider: product.id,
@@ -2417,13 +2422,17 @@ async function checkin(
       return undefined
     }
     if (statusRes.status === 401 || statusRes.status === 403) {
+      await statusRes.body?.cancel().catch(() => {})
       throw new ProviderError({
         provider: product.id,
         httpStatus: statusRes.status,
         message: `Qoder 每日签到状态查询失败：http=${statusRes.status}（凭据失效或地区选错，请重新登录）`,
       })
     }
-    if (!statusRes.ok) return undefined
+    if (!statusRes.ok) {
+      await statusRes.body?.cancel().catch(() => {})
+      return undefined
+    }
     const statusBody = await statusRes.json().catch(() => undefined) as Record<string, unknown> | undefined
     if (statusBody === undefined || typeof statusBody !== 'object' || statusBody === null) return undefined
     const status = String(statusBody['status'] ?? '').toUpperCase()
@@ -3037,8 +3046,12 @@ export async function pollQoderLogin(
     },
   )
   // ⚠️ 404 = 尚未授权 → 继续轮询（**不是错误**）。
-  if (res.status === 404) return undefined
+  if (res.status === 404) {
+    await res.body?.cancel().catch(() => {})
+    return undefined
+  }
   if (!res.ok) {
+    await res.body?.cancel().catch(() => {})
     throw new ProviderError({
       provider: product.id,
       httpStatus: res.status,
@@ -3097,7 +3110,10 @@ export async function fetchQoderUserNickname(
       headers: sanitizeQoderHeaders(headers),
       signal: signal.aborted ? signal : AbortSignal.any([signal, AbortSignal.timeout(15_000)]),
     })
-    if (!res.ok) return undefined
+    if (!res.ok) {
+      await res.body?.cancel().catch(() => {})
+      return undefined
+    }
     const body = (await res.json()) as Record<string, unknown>
     if (product.isQwenWork) {
       const data = (body['data'] !== null && typeof body['data'] === 'object' ? body['data'] : body) as Record<string, unknown>

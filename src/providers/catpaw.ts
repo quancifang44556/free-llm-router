@@ -248,7 +248,23 @@ export async function startCatPawLogin(signal: AbortSignal): Promise<CatPawLogin
       message: '妙手登录服务未返回登录入口地址（loginEntryUrl）',
     })
   }
-  const url = new URL(entry)
+  let url: URL
+  try {
+    url = new URL(entry)
+  } catch {
+    throw new ProviderError({
+      provider: CATPAW_PROVIDER_ID,
+      httpStatus: 502,
+      message: '妙手登录服务返回了非法登录入口地址（loginEntryUrl）',
+    })
+  }
+  if (url.protocol !== 'https:') {
+    throw new ProviderError({
+      provider: CATPAW_PROVIDER_ID,
+      httpStatus: 502,
+      message: `妙手登录入口地址必须使用 https 协议（收到 ${url.protocol}）`,
+    })
+  }
   url.searchParams.set('state', state)
   url.searchParams.set('sid', sid)
   url.searchParams.set('redirect', 'http://127.0.0.1:9/catpaw-callback')
@@ -269,6 +285,7 @@ export async function pollCatPawLogin(
     },
   )
   if (!res.ok) {
+    await res.body?.cancel().catch(() => {})
     if (res.status === 404) return undefined
     throw new ProviderError({
       provider: CATPAW_PROVIDER_ID,
@@ -383,6 +400,7 @@ async function fetchLiveModelMap(token: string, signal: AbortSignal): Promise<Ma
     signal: AbortSignal.any([signal, AbortSignal.timeout(META_TIMEOUT_MS)]),
   })
   if (res.status === 401) {
+    await res.body?.cancel().catch(() => {})
     throw new ProviderError({
       provider: CATPAW_PROVIDER_ID,
       httpStatus: 401,
@@ -772,6 +790,7 @@ async function* runConversation(
     signal,
   })
   if (r2.status !== 200) throw stepRefused('event', r2.status, await r2.text().catch(() => ''))
+  await r2.body?.cancel().catch(() => {})
 
   // ③ turn(SSE)
   const r3 = await fetch(`${CATPAW_ORIGIN}/api/agent/conversation/turn`, {
@@ -893,6 +912,7 @@ async function* runConversation(
     }
     yield { done: true, text: finalText, reasoning: finalReasoning, toolUses: [...toolUses.values()], usage: finalUsage }
   } finally {
+    await reader.cancel().catch(() => {})
     reader.releaseLock()
   }
 }
@@ -924,7 +944,8 @@ export async function chat(credential: ProviderCredential, request: ChatRequest)
   const modelType = spec?.type ?? DEFAULT_MODEL_TYPE
   const tools = request.body['tool_choice'] === 'none' ? [] : normalizeTools(request.body['tools'])
   const prompt = buildFlattenedPrompt(messages, tools, request.body['tool_choice'])
-  const signal = AbortSignal.any([request.signal, AbortSignal.timeout(CHAT_TIMEOUT_MS)])
+  const streamAbort = new AbortController()
+  const signal = AbortSignal.any([request.signal, streamAbort.signal, AbortSignal.timeout(CHAT_TIMEOUT_MS)])
 
   const iter = runConversation(credential.accessToken, modelType, prompt, signal)[Symbol.asyncIterator]()
   let first: IteratorResult<CatPawEvent>
@@ -1031,6 +1052,14 @@ export async function chat(credential: ProviderCredential, request: ChatRequest)
         controller.enqueue(encoder.encode('data: [DONE]\n\n'))
       } finally {
         controller.close()
+      }
+    },
+    async cancel() {
+      streamAbort.abort()
+      try {
+        await iter.return(undefined)
+      } catch {
+        // 忽略底层取消异常
       }
     },
   })

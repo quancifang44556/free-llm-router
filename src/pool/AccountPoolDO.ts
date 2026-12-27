@@ -2200,11 +2200,31 @@ export class AccountPoolDO extends DurableObject<Env> {
     // modelCooldowns / disabled / fails —— 那是惩罚态，与余额无关。
     // ⚠️ NaN / Infinity 防护：Math.trunc(NaN) 仍是 NaN，写库后 JSON 变 null，
     // 还会污染余额采样、误触发烧分率熔断。非有限值一律按 0 落盘。
+    // 余额（credits / expiring）保留 6 位小数，避免上游小数积分被截断为 0 或丢精度。
     const safe = (v: number): number => (Number.isFinite(v) ? Math.max(0, Math.trunc(v)) : 0)
-    const credits = safe(balance.credits)
+    const safeCredits = (v: number): number => (Number.isFinite(v) ? Math.round(Math.max(0, v) * 1e6) / 1e6 : 0)
+    const prevCredits = state.credits
+    const prevPeak =
+      typeof state.ceilingPeakCredits === 'number' &&
+      Number.isFinite(state.ceilingPeakCredits) &&
+      state.ceilingPeakCredits >= 0
+        ? state.ceilingPeakCredits
+        : undefined
+    const credits = safeCredits(balance.credits)
     state.credits = credits
-    state.creditsExpiring = safe(balance.expiring)
+    state.creditsExpiring = safeCredits(balance.expiring)
     state.creditsEarliestExpiry = safe(balance.earliestExpiry)
+    // ceiling 独立周期高水位基线：不随 6 条采样窗口滚动而失忆。
+    // 仅在首次建立、创新高、或从 0/低位显著回升时抬高；余额下降时保留原峰值。
+    if (
+      prevPeak === undefined ||
+      credits > prevPeak ||
+      (prevPeak > 0 && ((prevCredits <= 0 && credits > 0) || credits >= prevPeak * 1.5))
+    ) {
+      state.ceilingPeakCredits = credits
+    } else {
+      state.ceilingPeakCredits = prevPeak
+    }
     if (typeof balance.isPaid === 'boolean') {
       state.isPaid = balance.isPaid
     }
@@ -2541,7 +2561,8 @@ export class AccountPoolDO extends DurableObject<Env> {
     return {
       streak: step.streak,
       sameStreak: step.sameStreak,
-      backoffUntil: step.backoffUntil,
+      // 标待重登后不再有退避窗；返回当前时刻而非 0，避免调用方把「无退避」误当成时间回到纪元
+      backoffUntil: step.shouldMarkRelogin ? now : step.backoffUntil,
       waitMs: step.waitMs,
       markedRelogin: step.shouldMarkRelogin,
       deduped: false,
@@ -3201,7 +3222,7 @@ export class AccountPoolDO extends DurableObject<Env> {
     const credit = typeof entry.credit === 'number' && Number.isFinite(entry.credit) ? entry.credit : 0
     const status = typeof entry.status === 'number' ? entry.status : 200
     const type = typeof entry.type === 'string' ? entry.type : status >= 400 ? 'error' : 'api'
-    if (credit > 0 && type === 'api' && status >= 200 && status < 300) {
+    if (credit > 0 && (type === 'api' || type === 'mcp') && status >= 200 && status < 300) {
       try {
         const t = entry.tokens as { input?: number; output?: number } | undefined
         accumulateCreditDaily(this.ctx.storage.sql, {
