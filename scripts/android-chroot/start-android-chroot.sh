@@ -167,14 +167,20 @@ ensure_download_tool() {
     )
     if [ -n "$apt_mirror" ]; then
       local mirror_root="${apt_mirror%/}"
-      local arch_path="ubuntu"
+      local base_url
       if [ "$(uname -m)" = "aarch64" ] || [ "$(uname -m)" = "arm64" ]; then
         case "$mirror_root" in
-          */ubuntu-ports) arch_path="" ;;
-          *) arch_path="ubuntu-ports" ;;
+          */ubuntu-ports) base_url="$mirror_root" ;;
+          */ubuntu) base_url="${mirror_root%/ubuntu}/ubuntu-ports" ;;
+          *) base_url="${mirror_root}/ubuntu-ports" ;;
+        esac
+      else
+        case "$mirror_root" in
+          */ubuntu) base_url="$mirror_root" ;;
+          */ubuntu-ports) base_url="${mirror_root%/ubuntu-ports}/ubuntu" ;;
+          *) base_url="${mirror_root}/ubuntu" ;;
         esac
       fi
-      local base_url="${mirror_root}${arch_path:+/$arch_path}"
       local custom_list="$RUN_DIR/sources.list"
       printf 'deb %s noble main universe\n' "$base_url" > "$custom_list"
       if DEBIAN_FRONTEND=noninteractive apt-get "${apt_opts[@]}" -o Dir::Etc::sourcelist="$custom_list" -o Dir::Etc::sourceparts="-" update -qq; then

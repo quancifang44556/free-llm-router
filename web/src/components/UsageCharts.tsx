@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useEffect, useId, useMemo, useRef, useState } from 'react'
 import { fmtCompact, fmtInt } from '@/lib/utils'
 
 export interface UsageBarDatum {
@@ -335,7 +335,19 @@ export function UsageBarChart({ data }: { data: UsageBarDatum[] }) {
 }
 
 /** 纯原生 SVG 面积折线图：展示 Token 消耗趋势。 */
-export function UsageAreaChart({ data }: { data: UsageAreaDatum[] }) {
+export function UsageAreaChart({
+  data,
+  valueLabel = 'Token',
+  ariaLabel = 'Token 消耗面积图',
+  formatValue = fmtInt,
+}: {
+  data: UsageAreaDatum[]
+  valueLabel?: string
+  ariaLabel?: string
+  formatValue?: (v: number) => string
+}) {
+  const rawId = useId()
+  const gradId = `usage-tk-grad-${rawId.replace(/[^a-zA-Z0-9_-]/g, '')}`
   const { ref, size } = useContainerSize(DEFAULT_WIDTH, DEFAULT_HEIGHT)
   const [activeIdx, setActiveIdx] = useState<number | null>(null)
 
@@ -422,16 +434,16 @@ export function UsageAreaChart({ data }: { data: UsageAreaDatum[] }) {
           viewBox={`0 0 ${layout.width} ${layout.height}`}
           className="block h-full w-full overflow-hidden"
           role="img"
-          aria-label="Token 消耗面积图"
+          aria-label={ariaLabel}
         >
           <defs>
-            <linearGradient id="usage-tk-grad" x1="0" y1="0" x2="0" y2="1">
+            <linearGradient id={gradId} x1="0" y1="0" x2="0" y2="1">
               <stop offset="0%" stopColor="var(--chart-2)" stopOpacity={0.35} />
               <stop offset="100%" stopColor="var(--chart-2)" stopOpacity={0} />
             </linearGradient>
           </defs>
 
-          <path d={layout.areaPath} fill="url(#usage-tk-grad)" />
+          <path d={layout.areaPath} fill={`url(#${gradId})`} />
           <path d={layout.linePath} fill="none" stroke="var(--chart-2)" strokeWidth={2} strokeLinecap="round" strokeLinejoin="round" />
 
           {data.length === 1 && layout.points[0] && (
@@ -463,8 +475,8 @@ export function UsageAreaChart({ data }: { data: UsageAreaDatum[] }) {
           <div className="text-foreground mb-1 font-medium">{activeItem.label}</div>
           <div className="text-muted-foreground flex items-center gap-2">
             <span className="size-2 shrink-0 rounded-sm" style={{ background: 'var(--chart-2)' }} />
-            <span>Token</span>
-            <span className="tabular text-foreground ml-auto pl-4 font-sans font-medium tabular-nums">{fmtInt(safeNonNeg(activeItem.tokens))}</span>
+            <span>{valueLabel}</span>
+            <span className="tabular text-foreground ml-auto pl-4 font-sans font-medium tabular-nums">{formatValue(safeNonNeg(activeItem.tokens))}</span>
           </div>
         </div>
       )}

@@ -23,7 +23,7 @@ import {
   Trash2,
   X,
 } from 'lucide-react'
-import { useEffect, useMemo, useState, type ReactNode } from 'react'
+import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { toast } from 'sonner'
 import { PageHeader } from '@/components/layout/PageHeader'
 import { AggregateOrderCard } from '@/components/AggregateOrderCard'
@@ -611,7 +611,7 @@ const STRATEGIES: { value: Strategy; title: string; desc: string }[] = [
     desc: '积分最早过期的账号先用，少浪费',
   },
   { value: 'roundrobin', title: '轮询', desc: '最久没用的账号先用，负载均匀' },
-  { value: 'random', title: '随机', desc: '每次随机挑一个可用账号' },
+  { value: 'random', title: '均衡', desc: '每次按积分权重均衡挑选可用账号' },
   { value: 'pace', title: '速率平滑', desc: '按距过期剩余小时数的额度速率均匀消化' },
   { value: 'ceiling', title: '上限保留', desc: '单号消耗达上限占比时自动排后保留余量' },
 ]
@@ -648,10 +648,23 @@ function RoutingCard() {
   const save = useSaveRouting()
   const [form, setForm] = useState<RoutingConfig | null>(null)
   const [fallbackText, setFallbackText] = useState('')
+  const latestRef = useRef({ form, fallbackText })
+  latestRef.current = { form, fallbackText }
+  const baselineRef = useRef({ form: '', fallback: '' })
   useEffect(() => {
-    if (q.data) {
-      setForm(q.data)
-      setFallbackText(formatFallbackMap(q.data.modelFallbackMap))
+    if (!q.data) return
+    const nextForm = q.data
+    const nextFallback = formatFallbackMap(q.data.modelFallbackMap)
+    const next = { form: JSON.stringify(nextForm), fallback: nextFallback }
+    const prevBase = baselineRef.current
+    baselineRef.current = next
+    const cur = latestRef.current
+    const curForm = cur.form ? JSON.stringify(cur.form) : ''
+    const wasDirty = cur.form !== null && (curForm !== prevBase.form || cur.fallbackText !== prevBase.fallback)
+    // 首次加载、未修改或保存成功（等于服务端最新值）时同步；否则保留正在编辑的草稿
+    if (cur.form === null || !wasDirty || (curForm === next.form && cur.fallbackText === next.fallback)) {
+      setForm(nextForm)
+      setFallbackText(nextFallback)
     }
   }, [q.data])
 
@@ -891,9 +904,18 @@ function UnifiedModelsCard() {
   const q = useUnifiedModelsConfig()
   const save = useSaveUnifiedModels()
   const [draft, setDraft] = useState<UnifiedModelsConfig | null>(null)
+  const draftRef = useRef(draft)
+  draftRef.current = draft
+  const baselineRef = useRef('')
 
   useEffect(() => {
-    if (q.data) setDraft(q.data)
+    if (!q.data) return
+    const nextJson = JSON.stringify(q.data)
+    const prevBase = baselineRef.current
+    baselineRef.current = nextJson
+    const cur = draftRef.current
+    const curJson = cur ? JSON.stringify(cur) : null
+    if (cur === null || curJson === prevBase || curJson === nextJson) setDraft(q.data)
   }, [q.data])
 
   const normalizedDraft = useMemo(() => (draft ? normalizeDraftConfig(draft) : null), [draft])
@@ -1113,8 +1135,17 @@ function AutomationScheduleCard() {
   const q = useRoutingConfig()
   const save = useSaveRouting()
   const [form, setForm] = useState<RoutingConfig | null>(null)
+  const formRef = useRef(form)
+  formRef.current = form
+  const baselineRef = useRef('')
   useEffect(() => {
-    if (q.data) setForm(q.data)
+    if (!q.data) return
+    const nextJson = JSON.stringify(q.data)
+    const prevBase = baselineRef.current
+    baselineRef.current = nextJson
+    const cur = formRef.current
+    const curJson = cur ? JSON.stringify(cur) : null
+    if (cur === null || curJson === prevBase || curJson === nextJson) setForm(q.data)
   }, [q.data])
 
   const dirty =
@@ -1258,8 +1289,17 @@ function SafetyCard() {
   const q = useSafetyConfig()
   const save = useSaveSafety()
   const [form, setForm] = useState<SafetyConfig | null>(null)
+  const formRef = useRef(form)
+  formRef.current = form
+  const baselineRef = useRef('')
   useEffect(() => {
-    if (q.data) setForm(q.data)
+    if (!q.data) return
+    const nextJson = JSON.stringify(q.data)
+    const prevBase = baselineRef.current
+    baselineRef.current = nextJson
+    const cur = formRef.current
+    const curJson = cur ? JSON.stringify(cur) : null
+    if (cur === null || curJson === prevBase || curJson === nextJson) setForm(q.data)
   }, [q.data])
   const dirty = !!form && !!q.data && JSON.stringify(form) !== JSON.stringify(q.data)
   const set = <K extends keyof SafetyConfig>(k: K, v: SafetyConfig[K]) => setForm((f) => (f ? { ...f, [k]: v } : f))
@@ -1402,11 +1442,21 @@ function CorsCard() {
   const save = useSaveCorsConfig()
   const [enabled, setEnabled] = useState(false)
   const [originsText, setOriginsText] = useState('')
+  const latestRef = useRef({ enabled, originsText })
+  latestRef.current = { enabled, originsText }
+  const baselineRef = useRef({ enabled: false, origins: '', initialized: false })
 
   useEffect(() => {
-    if (q.data) {
+    if (!q.data) return
+    const nextOrigins = q.data.origins.join(', ')
+    const prevBase = baselineRef.current
+    baselineRef.current = { enabled: q.data.enabled, origins: nextOrigins, initialized: true }
+    const cur = latestRef.current
+    const wasDirty =
+      prevBase.initialized && (cur.enabled !== prevBase.enabled || cur.originsText !== prevBase.origins)
+    if (!prevBase.initialized || !wasDirty || (cur.enabled === q.data.enabled && cur.originsText === nextOrigins)) {
       setEnabled(q.data.enabled)
-      setOriginsText(q.data.origins.join(', '))
+      setOriginsText(nextOrigins)
     }
   }, [q.data])
 

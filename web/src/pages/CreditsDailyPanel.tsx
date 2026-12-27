@@ -1,5 +1,5 @@
-import { Calendar, ChevronLeft, ChevronRight, Coins, Flame, RefreshCw, TrendingDown } from 'lucide-react'
-import { useMemo, useState } from 'react'
+import { Calendar, ChevronLeft, ChevronRight, Coins, Flame, RefreshCw, TrendingUp } from 'lucide-react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { StatCard } from '@/components/StatCard'
 import { UsageAreaChart } from '@/components/UsageCharts'
 import { Button } from '@/components/ui/button'
@@ -23,9 +23,25 @@ const QUICK_DATES = [
 
 export function CreditsDailyPanel() {
   const [date, setDate] = useState<string>(() => currentCstDate())
+  const [today, setToday] = useState(() => currentCstDate())
+  const prevTodayRef = useRef(today)
   const [groupBy, setGroupBy] = useState<'model' | 'account'>('model')
-  const today = currentCstDate()
   const yesterday = currentCstDate(-1)
+
+  // 每 60 秒检测 UTC+8 是否跨午夜；跨日后若用户正停留在旧的「今天」，自动推进到新的一天
+  useEffect(() => {
+    const timer = window.setInterval(() => {
+      const next = currentCstDate()
+      setToday((prev) => (next === prev ? prev : next))
+    }, 60_000)
+    return () => window.clearInterval(timer)
+  }, [])
+  useEffect(() => {
+    const prev = prevTodayRef.current
+    if (prev === today) return
+    prevTodayRef.current = today
+    setDate((d) => (d === prev ? today : d))
+  }, [today])
 
   const data = useDailyCredits(date)
   const accounts = useAccounts()
@@ -34,8 +50,6 @@ export function CreditsDailyPanel() {
   const isYesterday = date === yesterday
 
   const nickOf = (uid: string) => accounts.data?.find((a) => a.uid === uid)?.nickname
-  const maxUid = useMemo(() => (d ? Math.max(0, ...d.deltas.accounts.map((x) => x.uid.length)) : 0), [d])
-  void maxUid
 
   const accountProvider = useMemo(() => {
     const m = new Map<string, string>()
@@ -55,6 +69,10 @@ export function CreditsDailyPanel() {
     [d],
   )
   const totalRequests = useMemo(() => (d ? d.byModel.reduce((s, r) => s + r.requests, 0) : 0), [d])
+  const trendTotal = useMemo(
+    () => (d ? Math.round(d.trend.reduce((s, t) => s + t.credits, 0) * 1e6) / 1e6 : 0),
+    [d],
+  )
 
   const trendSeries = useMemo(
     () =>
@@ -65,7 +83,6 @@ export function CreditsDailyPanel() {
     [d],
   )
 
-  const modelMax = d ? Math.max(0, ...d.byModel.map((r) => r.credits)) : 0
   const accountMax = d ? Math.max(0, ...d.byAccount.map((r) => Math.max(r.credits, r.snapshotBurned ?? 0))) : 0
 
   return (
@@ -157,7 +174,7 @@ export function CreditsDailyPanel() {
           label="签到与入账观测"
           value={d ? fmtCredits(d.deltas.totalGained) : '--'}
           sub="余额上升段累计（未与扣分混算）"
-          icon={TrendingDown}
+          icon={TrendingUp}
           tone="success"
           loading={!d}
         />
@@ -178,13 +195,21 @@ export function CreditsDailyPanel() {
             <CardTitle>近 7 日实测积分消耗趋势</CardTitle>
             <CardDescription>截至所选日期的近 7 个自然日逐笔扣分汇总（UTC+8）</CardDescription>
           </div>
-          <div className="font-sans text-lg font-semibold tracking-tight tabular-nums">{fmtCredits(loggedTotal)} 分</div>
+          <div className="text-right">
+            <div className="font-sans text-lg font-semibold tracking-tight tabular-nums">{fmtCredits(trendTotal)} 分</div>
+            <div className="text-muted-foreground text-[11px] tabular-nums">当日 {fmtCredits(loggedTotal)}</div>
+          </div>
         </CardHeader>
         <div className="h-44 px-2 pb-3">
           {!d ? (
             <Skeleton className="mx-3 h-full" />
           ) : (
-            <UsageAreaChart data={trendSeries} />
+            <UsageAreaChart
+              data={trendSeries}
+              valueLabel="消耗积分"
+              ariaLabel="近 7 日积分消耗面积图"
+              formatValue={fmtCredits}
+            />
           )}
         </div>
       </Card>
@@ -242,7 +267,7 @@ export function CreditsDailyPanel() {
                     </TD>
                     <TD>
                       <div className="flex items-center gap-2">
-                        <Progress value={modelMax > 0 ? (r.credits / modelMax) * 100 : 0} />
+                        <Progress value={loggedTotal > 0 ? pct(r.credits, loggedTotal) : 0} />
                         <span className="text-muted-foreground w-10 text-right font-sans text-xs tabular-nums">
                           {loggedTotal > 0 ? pct(r.credits, loggedTotal).toFixed(0) : '0'}%
                         </span>

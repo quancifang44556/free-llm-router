@@ -152,9 +152,8 @@ export function CommandPalette({
     }
 
     // 3. 快捷动作
-    const switchRoute = (strategy: Strategy, label: string) => {
+    const switchRoute = (strategy: Strategy) => {
       saveRouting.mutate(routing.data ? { ...routing.data, strategy } : { strategy })
-      toast.success(`路由策略已切换为「${label}」`)
     }
 
     const actions: { id: string; title: string; subtitle: string; keywords: string; icon: LucideIcon; active?: boolean; run: () => void }[] = [
@@ -203,7 +202,7 @@ export function CommandPalette({
         keywords: 'routing strategy expiry 路由 策略 临期优先',
         icon: Route,
         active: routing.data?.strategy === 'expiry',
-        run: () => switchRoute('expiry', '临期优先'),
+        run: () => switchRoute('expiry'),
       },
       {
         id: 'act:route-rr',
@@ -212,7 +211,7 @@ export function CommandPalette({
         keywords: 'routing strategy roundrobin 路由 策略 轮询',
         icon: Route,
         active: routing.data?.strategy === 'roundrobin',
-        run: () => switchRoute('roundrobin', '轮询'),
+        run: () => switchRoute('roundrobin'),
       },
       {
         id: 'act:route-random',
@@ -221,7 +220,7 @@ export function CommandPalette({
         keywords: 'routing strategy random balanced 路由 策略 均衡 随机',
         icon: Route,
         active: routing.data?.strategy === 'random',
-        run: () => switchRoute('random', '均衡'),
+        run: () => switchRoute('random'),
       },
       {
         id: 'act:route-pace',
@@ -230,7 +229,7 @@ export function CommandPalette({
         keywords: 'routing strategy pace 路由 策略 速率 平滑 消化',
         icon: Route,
         active: routing.data?.strategy === 'pace',
-        run: () => switchRoute('pace', '速率平滑'),
+        run: () => switchRoute('pace'),
       },
       {
         id: 'act:route-ceiling',
@@ -239,7 +238,7 @@ export function CommandPalette({
         keywords: 'routing strategy ceiling 路由 策略 上限 保留 水位 退让',
         icon: Route,
         active: routing.data?.strategy === 'ceiling',
-        run: () => switchRoute('ceiling', '上限保留'),
+        run: () => switchRoute('ceiling'),
       },
       {
         id: 'act:docs',

@@ -7,7 +7,7 @@
 
 ## 这是什么
 
-一个体积极小（约 62 KB）、**无需 Root** 的安卓工具 App（包名 `com.free.llmrouter.tokentool`）。
+一个体积极小（约 65 KB）、**无需 Root** 的安卓工具 App（包名 `com.free.llmrouter.tokentool`）。
 它在**本机自己的安卓应用进程内**加载手机已安装的官方 WorkBuddy App 中的**国内完整版图灵盾库（`libturingbase.so`）**，生成与桌面端官方 SDK 同类的完整 `v3:` 风控令牌（通常约 1100–1600 字符），并通过 HTTP `PUT /admin/device-token` 推送给 `free-llm-router` 网关（支持同时或分别推给本机 chroot、电脑局域网 IP、公网服务器）。
 
 ## 常见问题（必须先了解）
@@ -60,7 +60,7 @@ python build-apk.py
 
 ## English
 
-The Token Helper (package `com.free.llmrouter.tokentool`) is a tiny (~62 KB) root-free Android app released under the **MIT License**. It is 100% open source and can be freely studied or adapted by other projects.
+The Token Helper (package `com.free.llmrouter.tokentool`) is a tiny (~65 KB) root-free Android app released under the **MIT License**. It is 100% open source and can be freely studied or adapted by other projects.
 
 - **Official WorkBuddy APK required on the phone**: The helper loads `libturingbase.so` (the domestic full-featured Turing SDK inside the official WorkBuddy Android app) at runtime via `PathClassLoader` inside its own normal Android process. Official WorkBuddy must remain installed on the phone, **but does not need to be opened or logged into**. The Token Helper itself never requires any login.
 - **Domestic vs Overseas SDK**: Domestic (`workbuddy.cn`) tokens come from `libturingbase.so` via the bridge methods `c(int, String[])` (init) and `a()` (instance method). Do not confuse them with `d` / `b` (`pri_mini`, overseas-only, ~635 chars).

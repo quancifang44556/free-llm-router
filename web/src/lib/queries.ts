@@ -129,7 +129,7 @@ export function useDailyCredits(date: string) {
             hit.burned = Math.round((hit.burned + d.burned) * 1e6) / 1e6
             hit.gained = Math.round((hit.gained + d.gained) * 1e6) / 1e6
             hit.netDelta = Math.round((hit.netDelta + d.netDelta) * 1e6) / 1e6
-            hit.endCredits = d.endCredits
+            hit.endCredits = Math.round((hit.endCredits + d.endCredits) * 1e6) / 1e6
             hit.samples += d.samples
           } else {
             deltaMap.set(d.uid, { ...d })
@@ -148,7 +148,13 @@ export function useDailyCredits(date: string) {
             : { uid, credits: 0, requests: 0, inputTokens: 0, outputTokens: 0, snapshotBurned: d?.burned ?? 0, snapshotGained: d?.gained ?? 0, snapshotNetDelta: d?.netDelta ?? 0 },
         )
       }
-      byAccount.sort((a, b) => b.credits - a.credits || (b.snapshotBurned ?? 0) - (a.snapshotBurned ?? 0))
+      byAccount.sort(
+        (a, b) =>
+          b.credits - a.credits ||
+          (b.snapshotBurned ?? 0) - (a.snapshotBurned ?? 0) ||
+          (b.snapshotGained ?? 0) - (a.snapshotGained ?? 0) ||
+          a.uid.localeCompare(b.uid),
+      )
 
       const trendMap = new Map<string, { day: string; credits: number; requests: number }>()
       for (const p of parts)

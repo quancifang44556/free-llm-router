@@ -15,7 +15,7 @@
 
 为什么不用「无 APK 裸 `app_process`」？我们实测了 Android 17（API 37）系统源码：AMS（`ActivityManagerService`）在查询 `settings` 内容提供器时强制要求调用方的 `IApplicationThread` 非空且已在系统 Zygote 注册的 `ProcessRecord` 中（裸 `app_process` 进程尝试 `attachApplication` 会直接被系统 `SIGKILL`）。因此本模块采用业界最稳、最省电且**绝不注入系统进程**的方案：
 
-- **模块内嵌一个约 35 KB、无桌面图标、零界面的隐藏工作组件**（独立包名 `com.free.llmrouter.wkroot`，与你的「Token 助手」`com.free.llmrouter.tokentool` 完全分开、互不影响）：刷入模块时自动安装，卸载模块时自动卸载。
+- **模块内嵌一个约 21 KB、无桌面图标、零界面的隐藏工作组件**（独立包名 `com.free.llmrouter.wkroot`，与你的「Token 助手」`com.free.llmrouter.tokentool` 完全分开、互不影响）：刷入模块时自动安装，卸载模块时自动卸载。
 - **Root 自动放行电池白名单（免手动设置）**：模块自动通过 `cmd deviceidle whitelist` 与 `appops` 把这个独立工作组件加入系统 Doze 电池白名单，并配合 Root 守护唤醒，**不需要你去系统设置里手动点电池优化**。
 - **按需唤醒、用完自杀（最省电核心）**：平时手机上只有一个极小的 root shell 循环用 `sleep` 休眠（0% CPU，几 MB 内存，无任何 Java 进程常驻）；每 180 秒到点时 Root 用 `am startservice` 特权唤醒工作组件刷票，生成并推送完成后**工作组件立即 `killProcess` 自杀退出释放全部内存**，平时回到零 Java 工作进程占用。
 

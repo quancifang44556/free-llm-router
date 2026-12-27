@@ -87,7 +87,7 @@ const readme = `free-llm-router —— 安卓 chroot Ubuntu 24.04 / Linux ARM64 
        每 3–4 分钟定时执行一次远程推送（目标地址填本手机局域网 IP，需先把本包 .env 的 HOST 设为 0.0.0.0 并重启）：
          node generate.cjs --sdk "C:\\Users\\<你>\\AppData\\Local\\Programs\\WorkBuddy\\resources\\app.asar.unpacked\\native\\turing-sdk" ^
            --push "http://<手机IP>:11451" --api-key "<本机主密钥>" --ttl 900
-     - 国际版 WorkBuddy 与其余 16 家渠道完全不需要此令牌，ARM 上直接满血可用。
+     - 国际版 WorkBuddy 与其余 21 家渠道完全不需要此令牌，ARM 上直接满血可用。
 
 所有数据保存在本目录的 .env 与 data/router.db，升级与备份请同时保留这两个位置。
 `

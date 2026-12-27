@@ -4,12 +4,12 @@
 
 **[English](./README.md) | 简体中文**
 
-**把 17 家大模型供应商的账号池，汇成统一的 OpenAI + Anthropic 兼容 API 网关。**
+**把 23 家大模型供应商的账号池，汇成统一的 OpenAI + Anthropic 兼容 API 网关。**
 
 智能选号 · 冷却与容灾 · 11-128 抢救与 6004 降级链 · SQLite 索引日志与真实扣分账本 · 签到与自动任务 · 生图 / 视频 / 混元 3D / 语音 / 联网检索 · 现代化管理面板
 
 ![OpenAI & Anthropic 兼容](https://img.shields.io/badge/API-OpenAI%20%2B%20Anthropic-412991)
-![17 家供应商](https://img.shields.io/badge/%E4%BE%9B%E5%BA%94%E5%95%86-17%20%E5%AE%B6-orange)
+![23 家供应商](https://img.shields.io/badge/%E4%BE%9B%E5%BA%94%E5%95%86-23%20%E5%AE%B6-orange)
 ![本地版支持](https://img.shields.io/badge/%E6%9C%AC%E5%9C%B0%E7%89%88-Windows%20%7C%20macOS%20%7C%20Linux-0078D4)
 ![Node](https://img.shields.io/badge/Node-%E2%89%A5%2022.13-339933)
 ![双运行时](https://img.shields.io/badge/%E8%BF%90%E8%A1%8C%E6%97%B6-Node.js%20%7C%20Cloudflare%20Workers-F38020)
@@ -25,7 +25,7 @@
 ## 目录
 
 - [核心特性](#核心特性)
-- [支持的 17 家供应商](#支持的-17-家供应商)
+- [支持的 23 家供应商](#支持的-23-家供应商)
 - [快速开始](#快速开始)
   - [方式 A：本地版（无需服务器）](#方式-a本地版无需服务器)
   - [方式 B：VPS / NAS / Docker](#方式-bvps--nas--docker)
@@ -63,9 +63,9 @@
 
 ---
 
-## 支持的 17 家供应商
+## 支持的 23 家供应商
 
-全部 17 家供应商均采用 **100% 纯 Web Standard API** 实现（`src/providers/` 零 `node:*` 依赖），一套源码同时运行于 Node.js 与 Cloudflare Workers。
+全部 23 家供应商均采用 **100% 纯 Web Standard API** 实现（`src/providers/` 零 `node:*` 依赖），一套源码同时运行于 Node.js 与 Cloudflare Workers。
 
 | # | 供应商 ID | 平台名称 | 登录 / 导入方式 | 余额 | 签到 / 任务 | 协议与模型亮点 |
 |---:|---|---|---|---|---|---|
@@ -86,6 +86,12 @@
 | 15 | `gemini` | Google Gemini / Code Assist | API Key（`AIza...`）/ OAuth | — | — | 官方 OpenAI 兼容 + Cloud Code Assist 双线 |
 | 16 | `modelscope` | 魔搭社区（国内 / 国际） | Token（`ms-...`） | 支持 | — | 过滤 8 条僵尸模型、补 `include_usage`、支持 `.cn` 与 `.ai` 站 |
 | 17 | `meoo` | 阿里秒悟（Meoo） | AK（`meoo_...`）/ Cookie | 支持 | Cookie / 只读 | 清理不兼容模型，仅保留兼容网关真实支持模型 |
+| 18 | `qwenwork` | 阿里千问办公（QwenWork 国内版） | PKCE 设备码 | 支持 | — | 复用 COSY 协议（`qoder_work` / `qwork` 场景）、注入 QwenWork 官方身份提示、上游无每日签到接口 |
+| 19 | `qwenwork-intl` | 阿里千问办公（QwenWork 国际版） | PKCE 设备码 | 支持 | — | `gateway.qwenwork.ai` 三档路由池（`qwork-auto` / `qwork-advanced` / `qwork-ultimate`） |
+| 20 | `comate` | 百度文心快码（Comate） | 设备码 / `comate:` | 支持 | — | Zulu CLI 协议（`v2/conversation → task → execute`）、XML/原生工具调用桥接、内联图片上传 |
+| 21 | `catpaw` | 美团妙手（CatPaw） | 网页登录 / 导入 | 支持 | — | `round → event → turn` 累积 SSE 差分桥接、流前余额门禁、`X-Auth-Token` 查余额 |
+| 22 | `astudio` | 科大讯飞星辰（AStudio） | 导入（`astron-session.json`） | 支持 | 支持 | Responses → Chat SSE 转换、通用 + 星火双积分池、每日登录赠送流水实证签到 |
+| 23 | `bailucode` | 白鹿 AI（BAILU） | 导入（`sk-...` / Cookie JSON） | 支持 | 支持 | OpenAI 兼容网关、门户 Cookie 解析 Credits/API 额度、每日三项签到奖励（Cap 人机验证如实提示） |
 
 > 注：Croli 支持已于 v2.3.0 移除（含供应商、登录流程、出口池与界面）。
 
@@ -96,9 +102,9 @@
 > **国内版 `Buddy` 设备令牌（`X-Device-Token`）说明**：国内版 `Buddy` 需要官方 `v3:` 设备令牌并**每 3–4 分钟持续刷新**（并非推一次即可长期有效），该令牌来自官方桌面版 WorkBuddy 的闭源 `native/turing-sdk`（官方不提供 Linux/ARM 原生库）。
 > - **Windows 本机部署**：安装官方 WorkBuddy 后网关自动探测并每 4 分钟自动刷新，零配置；
 > - **Linux / Docker / ARM64 / 安卓 chroot 部署**：网关本体无需安装官方 WorkBuddy。只需在**任意一台已安装官方 WorkBuddy 的 Windows 电脑**上定时运行本地包自带的 `scripts/device-token/generate.cjs` 远程推送（加 `--push <网关地址> --api-key <主密钥> --ttl 900`，每 3–4 分钟执行一次），或在 VPS 上用 wine 定时写 `DEVICE_TOKEN_FILE` 即可；
-> - **纯安卓手机无电脑场景（免 Root「Token 助手」App，MIT 开源）**：**手机上必须安装官方 WorkBuddy 且不可卸载**（约 62 KB 的小工具在运行时直接调用官方 WorkBuddy 内置的国内完整版图灵盾库 `libturingbase.so`，**官方 WorkBuddy 无需打开、官方 App 内也无需登录，Token 助手本身同样无需登录任何账号**）。从 Releases 下载安装 `free-llm-router-token-helper-v1.0.2.apk`，填入目标网关地址和 `API_KEY` 并开启自动续期（默认每 180 秒刷新推送 `ttl_seconds=900`，产出约 1100–1600 字符完整 `v3:` 令牌）。既可推给同机 chroot 网关（`http://127.0.0.1:11451`），也可推给同一 Wi-Fi 下的电脑局域网 IP（如 `http://192.168.x.x:11451`）或公网远程网关。后台保活采用前台服务 + `AlarmManager` + 开机自启，但**小米 / vivo / OPPO / 华为等国产 ROM 必须在 App 内点按钮开启「忽略电池优化」和系统「自启动」并锁定最近任务卡片，切勿手动强行停止**。若网关里的国内版账号此前已失效/被吊销，首次推送成功后仍需在面板重新微信扫码登录一次。它与 Windows 自动探测 / `generate.cjs` / wine 刷票完全独立、互不影响（注意：若网关配置了 `DEVICE_TOKEN_FILE` 文件刷票，文件热读优先级高于全局推送）。完整源码与技术原理说明供其他开源项目参考：[`tools/android-token-helper/`](./tools/android-token-helper)；
-> - **Root 手机专属（Root 模块版，内置 WebUI，作者：酷安 `@Enki_Ng`，MIT 开源）**：从 Releases 下载 `free-llm-router-token-root-module-v1.0.0.zip`，在 KernelSU / KernelSU Next / SukiSU Ultra（内置 WebUI 图形配置）或 Magisk / APatch（`action.sh` 与手动命令）中刷入。模块内嵌一个 20 KB 无界面工作组件（包名 `com.free.llmrouter.wkroot`，与你的 Token 助手 App 完全独立、互不冲突）：平时只有极轻量 Root shell 分段休眠，按间隔（默认 180 秒可调）唤醒组件刷出国内完整 `v3:` 令牌（约 1490 字符）并 `PUT /admin/device-token` 推给网关，**每次刷完插件立即自杀退出进程（零 Java 内存常驻、无前台通知、无桌面图标）**。Root 自动加 Doze 电池白名单与后台运行权限，**无需手动开自启动、无需忽略电池优化、无需锁后台卡片**；官方 WorkBuddy 依然**只需正常安装（无需打开、无需登录、不可卸载或冻结）**。模块声明 `SKIPMOUNT=true`，零 `/system` 挂载、不改 SELinux 与系统属性。完整源码与供第三方参考的服务端接口契约文档见 [`tools/root-token-module/`](./tools/root-token-module)；
-> - **国际版 `WorkBuddy` 与其余 16 家渠道**：无需安装官方 WorkBuddy，无需此令牌。
+> - **纯安卓手机无电脑场景（免 Root「Token 助手」App，MIT 开源）**：**手机上必须安装官方 WorkBuddy 且不可卸载**（约 65 KB 的小工具在运行时直接调用官方 WorkBuddy 内置的国内完整版图灵盾库 `libturingbase.so`，**官方 WorkBuddy 无需打开、官方 App 内也无需登录，Token 助手本身同样无需登录任何账号**）。从 Releases 下载安装 `free-llm-router-token-helper-v1.0.2.apk`，填入目标网关地址和 `API_KEY` 并开启自动续期（默认每 180 秒刷新推送 `ttl_seconds=900`，产出约 1100–1600 字符完整 `v3:` 令牌）。既可推给同机 chroot 网关（`http://127.0.0.1:11451`），也可推给同一 Wi-Fi 下的电脑局域网 IP（如 `http://192.168.x.x:11451`）或公网远程网关。后台保活采用前台服务 + `AlarmManager` + 开机自启，但**小米 / vivo / OPPO / 华为等国产 ROM 必须在 App 内点按钮开启「忽略电池优化」和系统「自启动」并锁定最近任务卡片，切勿手动强行停止**。若网关里的国内版账号此前已失效/被吊销，首次推送成功后仍需在面板重新微信扫码登录一次。它与 Windows 自动探测 / `generate.cjs` / wine 刷票完全独立、互不影响（注意：若网关配置了 `DEVICE_TOKEN_FILE` 文件刷票，文件热读优先级高于全局推送）。完整源码与技术原理说明供其他开源项目参考：[`tools/android-token-helper/`](./tools/android-token-helper)；
+> - **Root 手机专属（Root 模块版，内置 WebUI，作者：酷安 `@Enki_Ng`，MIT 开源）**：从 Releases 下载 `free-llm-router-token-root-module-v1.0.0.zip`，在 KernelSU / KernelSU Next / SukiSU Ultra（内置 WebUI 图形配置）或 Magisk / APatch（`action.sh` 与手动命令）中刷入。模块内嵌一个 21 KB 无界面工作组件（包名 `com.free.llmrouter.wkroot`，与你的 Token 助手 App 完全独立、互不冲突）：平时只有极轻量 Root shell 分段休眠，按间隔（默认 180 秒可调）唤醒组件刷出国内完整 `v3:` 令牌（约 1490 字符）并 `PUT /admin/device-token` 推给网关，**每次刷完插件立即自杀退出进程（零 Java 内存常驻、无前台通知、无桌面图标）**。Root 自动加 Doze 电池白名单与后台运行权限，**无需手动开自启动、无需忽略电池优化、无需锁后台卡片**；官方 WorkBuddy 依然**只需正常安装（无需打开、无需登录、不可卸载或冻结）**。模块声明 `SKIPMOUNT=true`，零 `/system` 挂载、不改 SELinux 与系统属性。完整源码与供第三方参考的服务端接口契约文档见 [`tools/root-token-module/`](./tools/root-token-module)；
+> - **国际版 `WorkBuddy` 与其余 21 家渠道**：无需安装官方 WorkBuddy，无需此令牌。
 
 ### 方式 A：本地版（无需服务器）
 
@@ -185,8 +191,8 @@ npm run deploy
 ## 媒体、混元 3D、语音与 MCP
 
 - **生图 / 改图**：`POST /v1/images/generations`、`POST /v1/images/edits`（支持 JSON 与 OpenAI SDK multipart；国际版 `hy-image-3.5`、国内版 `hunyuan-image-alpha` / 改图自动 `hunyuan-image-alpha-edit`；支持 `response_format=b64_json`）
-- **视频生成**：`POST /v1/videos/generations`、`GET /v1/videos/tasks`
-- **混元 3D**：`POST /v1/3d/generations`、`GET /v1/3d/tasks`、`GET /v1/3d/:jobId`（支持 `GLB` / `OBJ` / `FBX` / `STL` / `USDZ`）
+- **视频生成**：`POST /v1/videos/generations`、`POST /v1/videos/tasks`
+- **混元 3D**：`POST /v1/3d/generations`、`POST /v1/3d/tasks`、`GET /v1/3d/:jobId`（支持 `GLB` / `OBJ` / `FBX` / `STL` / `USDZ`）
 - **语音合成 / 识别**：`POST /v1/audio/speech`（TTS）、`POST /v1/audio/transcriptions`（ASR）
 - **联网检索与抓取**：`POST /v1/search`、`POST /v1/fetch`、伪模型 `wb-search` / `wb-fetch` / `wb-search-fetch`，及 Anthropic / Responses 托管网页工具自动预检索注入
 - **MCP 服务**：`/mcp` 原生暴露 8 项工具供 Agent 自动发现调用
@@ -225,8 +231,8 @@ CN_UPSTREAM_PROXY=http://127.0.0.1:18118
 | 分类 | 核心端点 |
 |---|---|
 | **数据面** | `GET /v1/models`、`GET /v1/balance-summary`、`POST /v1/chat/completions`、`POST /v1/responses`、`POST /v1/messages`、`POST /v1/messages/count_tokens` |
-| **媒体与工具** | `/v1/images/*`、`/v1/videos/*`、`/v1/3d/*`、`/v1/audio/*`、`/v1/search`、`/v1/fetch`、`/mcp` |
-| **管理与观测** | `/admin/accounts`、`/admin/accounts/balance`、`/admin/packages`、`/admin/logs`、`/admin/credits/analytics`、`/admin/usage`、`/admin/apikeys`、`/admin/config/routing`、`/admin/config/unified-models`、`/admin/permanent-locks`、`/admin/checkin/all`、`/admin/campaign` |
+| **媒体与工具** | `/v1/images/*`、`/v1/videos/*`、`/v1/3d/*`、`/v1/audio/*`、`/v1/search`、`/v1/fetch`、`/v1/tools/search`、`/v1/tools/fetch`、`/mcp` |
+| **管理与观测** | `/admin/accounts`、`/admin/accounts/balance`、`/admin/packages`、`/admin/logs`、`/admin/credits/analytics`、`/admin/credits/daily`、`/admin/config/gateway-middleware`、`/admin/device-token`、`/admin/usage`、`/admin/apikeys`、`/admin/config/routing`、`/admin/config/unified-models`、`/admin/permanent-locks`、`/admin/checkin/all`、`/admin/campaign` |
 | **健康探测** | `GET /health`、`GET /healthz`、`GET /version` |
 
 ---
