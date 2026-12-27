@@ -153,6 +153,9 @@ export function computeAccountUsedPct(state: AccountState): CeilingMetrics {
 
 /**
  * 按 `pace` 策略对候选池排序（不修改入参，返回新数组）。
+ *
+ * 将速率预量化为微单位整数（`paceMicro = Math.round(pace * 1e6)`）按字典序比较，
+ * 严格满足全序传递性，排序结果与入参排列顺序完全无关。
  */
 export function rankAccountsByPace(
   pool: readonly AccountState[],
@@ -160,16 +163,18 @@ export function rankAccountsByPace(
   pickedAt: (uid: string) => number,
   fallbackWindowHours = DEFAULT_PACE_WINDOW_HOURS,
 ): AccountState[] {
-  const scored = pool.map((state) => ({
-    state,
-    metrics: computeAccountPace(state, now, fallbackWindowHours),
-    lastPicked: pickedAt(state.uid),
-  }))
-  scored.sort((a, b) => {
-    if (a.metrics.tier !== b.metrics.tier) return a.metrics.tier - b.metrics.tier
-    if (Math.abs(a.metrics.pace - b.metrics.pace) > 1e-6) {
-      return b.metrics.pace - a.metrics.pace
+  const scored = pool.map((state) => {
+    const metrics = computeAccountPace(state, now, fallbackWindowHours)
+    return {
+      state,
+      tier: metrics.tier,
+      paceMicro: Math.round(metrics.pace * 1_000_000),
+      lastPicked: pickedAt(state.uid),
     }
+  })
+  scored.sort((a, b) => {
+    if (a.tier !== b.tier) return a.tier - b.tier
+    if (a.paceMicro !== b.paceMicro) return b.paceMicro - a.paceMicro
     if (a.lastPicked !== b.lastPicked) return a.lastPicked - b.lastPicked
     return a.state.uid.localeCompare(b.state.uid)
   })
@@ -180,8 +185,11 @@ export function rankAccountsByPace(
  * 按 `ceiling` 策略对候选池排序（不修改入参，返回新数组）。
  *
  * - 未达消耗上限（`usedPct < ceilingPct`）的账号恒排在已达上限账号之前；
- * - 未达上限梯队内：优先低水位账号（差值 ≥ 5% 时优先低消耗），水位接近时按最久未用轮换；
- * - 全池均达上限时：兜底按消耗占比升序（余量最多者优先），再按最久未用轮换。
+ * - 未达上限梯队内：按 5% 离散水位桶（`Math.floor(usedPct / 5)`）升序优先低水位，
+ *   同水位桶内按最久未用轮换、余额多优先、uid 稳定兜底；
+ * - 全池均达上限时：兜底按预量化消耗占比（`Math.round(usedPct * 1e6)`）升序（余量最多者优先），
+ *   再按最久未用轮换；
+ * - 全部比较键均经离散化预处理，严格满足传递性与输入排列无关。
  */
 export function rankAccountsByCeiling(
   pool: readonly AccountState[],
@@ -193,7 +201,8 @@ export function rankAccountsByCeiling(
     const metrics = computeAccountUsedPct(state)
     return {
       state,
-      usedPct: metrics.usedPct,
+      usedBucket: Math.floor(metrics.usedPct / 5),
+      usedMicro: Math.round(metrics.usedPct * 1_000_000),
       overCeiling: metrics.hasBaseline && metrics.usedPct >= limit,
       lastPicked: pickedAt(state.uid),
     }
@@ -201,11 +210,11 @@ export function rankAccountsByCeiling(
   scored.sort((a, b) => {
     if (a.overCeiling !== b.overCeiling) return a.overCeiling ? 1 : -1
     if (a.overCeiling && b.overCeiling) {
-      if (Math.abs(a.usedPct - b.usedPct) > 1e-6) return a.usedPct - b.usedPct
+      if (a.usedMicro !== b.usedMicro) return a.usedMicro - b.usedMicro
       if (a.lastPicked !== b.lastPicked) return a.lastPicked - b.lastPicked
       return a.state.uid.localeCompare(b.state.uid)
     }
-    if (Math.abs(a.usedPct - b.usedPct) >= 5) return a.usedPct - b.usedPct
+    if (a.usedBucket !== b.usedBucket) return a.usedBucket - b.usedBucket
     if (a.lastPicked !== b.lastPicked) return a.lastPicked - b.lastPicked
     if (a.state.credits !== b.state.credits) return b.state.credits - a.state.credits
     return a.state.uid.localeCompare(b.state.uid)

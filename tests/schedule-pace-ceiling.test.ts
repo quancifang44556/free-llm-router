@@ -235,6 +235,83 @@ test('ceiling 纯函数：低水位优先、触顶降级留余量、全池触顶
   )
 })
 
+function permutations<T>(items: readonly T[]): T[][] {
+  if (items.length <= 1) return [[...items]]
+  const out: T[][] = []
+  for (let i = 0; i < items.length; i += 1) {
+    const head = items[i]!
+    const rest = [...items.slice(0, i), ...items.slice(i + 1)]
+    for (const tail of permutations(rest)) {
+      out.push([head, ...tail])
+    }
+  }
+  return out
+}
+
+test('严格弱序传递性：ceiling 分桶与 pace/ceiling 量化比较对任意输入排列保持完全一致结果', () => {
+  const now = 1_700_000_000_000
+
+  // 1. ceiling 未触顶三元组：10% (picked=300)、14% (picked=200)、18% (picked=100)
+  // 若按差值阈值比较会产生循环偏序 B < A < C < B；改为 5% 离散分桶后（桶2: A,B；桶3: C），
+  // 全部 6 种排列均恒定输出 ['acc-14', 'acc-10', 'acc-18']。
+  const makeUsed = (uid: string, remaining: number, peak = 1000) => {
+    const s = createAccountState({ uid, nickname: uid, realm: 'cn', provider: 'buddy' })
+    s.credits = remaining
+    s.samples = [{ at: now - HOUR_MS, credits: peak }, { at: now, credits: remaining }]
+    return s
+  }
+  const c10 = makeUsed('acc-10', 900) // 10% -> bucket 2
+  const c14 = makeUsed('acc-14', 860) // 14% -> bucket 2
+  const c18 = makeUsed('acc-18', 820) // 18% -> bucket 3
+  const cPicked: Record<string, number> = { 'acc-10': 300, 'acc-14': 200, 'acc-18': 100 }
+  for (const perm of permutations([c10, c14, c18])) {
+    const ranked = rankAccountsByCeiling(perm, (uid) => cPicked[uid] ?? 0, 80)
+    assert.deepEqual(
+      ranked.map((a) => a.uid),
+      ['acc-14', 'acc-10', 'acc-18'],
+    )
+  }
+
+  // 2. ceiling 全池触顶微差边界（85.0000000% / 85.0000006% / 85.0000012%）
+  // 量化为整数微百分比后：o1=85000000，o2 与 o3 同为 85000001，同格内按 lastPicked 升序 o3(100) < o2(200)，
+  // 全部 6 种排列均恒定输出 ['o1', 'o3', 'o2']，满足严格弱序传递性。
+  const o1 = makeUsed('o1', 150_000_000, 1_000_000_000) // 85.0000000% -> 85000000
+  const o2 = makeUsed('o2', 149_999_994, 1_000_000_000) // 85.0000006% -> 85000001
+  const o3 = makeUsed('o3', 149_999_988, 1_000_000_000) // 85.0000012% -> 85000001
+  const oPicked: Record<string, number> = { o1: 300, o2: 200, o3: 100 }
+  const overBaseline = rankAccountsByCeiling([o1, o2, o3], (uid) => oPicked[uid] ?? 0, 80).map((a) => a.uid)
+  assert.deepEqual(overBaseline, ['o1', 'o3', 'o2'])
+  for (const perm of permutations([o1, o2, o3])) {
+    assert.deepEqual(
+      rankAccountsByCeiling(perm, (uid) => oPicked[uid] ?? 0, 80).map((a) => a.uid),
+      overBaseline,
+    )
+  }
+
+  // 3. pace 微差边界（10.0000000 / 10.0000006 / 10.0000012）
+  // 量化为整数微速率后：p1=10000000，p2 与 p3 同为 10000001，同格内按 lastPicked 升序 p2(200) < p3(300)，
+  // 全部 6 种排列均恒定输出 ['p2', 'p3', 'p1']。
+  const makePace = (uid: string, creditsExpiring: number) => {
+    const s = createAccountState({ uid, nickname: uid, realm: 'cn', provider: 'buddy' })
+    s.credits = creditsExpiring
+    s.creditsExpiring = creditsExpiring
+    s.creditsEarliestExpiry = now + 10 * HOUR_MS
+    return s
+  }
+  const p1 = makePace('p1', 100) // pace = 10.0000000 -> 10000000
+  const p2 = makePace('p2', 100.000006) // pace = 10.0000006 -> 10000001
+  const p3 = makePace('p3', 100.000012) // pace = 10.0000012 -> 10000001
+  const pPicked: Record<string, number> = { p1: 100, p2: 200, p3: 300 }
+  const paceBaseline = rankAccountsByPace([p1, p2, p3], now, (uid) => pPicked[uid] ?? 0).map((a) => a.uid)
+  assert.deepEqual(paceBaseline, ['p2', 'p3', 'p1'])
+  for (const perm of permutations([p1, p2, p3])) {
+    assert.deepEqual(
+      rankAccountsByPace(perm, now, (uid) => pPicked[uid] ?? 0).map((a) => a.uid),
+      paceBaseline,
+    )
+  }
+})
+
 test('AccountPoolDO.pick：默认策略兼容、pace/ceiling 重启持久化、expiring/ 前缀与 pin/preferred 优先级', async () => {
   const dbPath = dbFile('do-pick-persist')
   wipe(dbPath)
