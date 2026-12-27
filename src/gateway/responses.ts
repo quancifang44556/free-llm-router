@@ -54,6 +54,8 @@ import {
 } from './stream.js'
 import { handleChatCompletions } from './server.js'
 import { buildWebToolContext, detectServerWebTools, lastUserTextFromResponses } from './web-tools.js'
+import { subkeyOf } from './authz.js'
+import { checkMediaSubkeyModel } from './media-router.js'
 import type { Env } from '../env.js'
 
 // ─────────────────────────── 请求侧 ───────────────────────────
@@ -1727,6 +1729,20 @@ export async function handleResponses(
 
   // 托管网页工具（web_search / web_fetch）由网关执行预检索后注入上下文。
   const serverTools = detectServerWebTools(body.tools)
+  // 🔴 子密钥模型白名单同样约束托管联网工具：未授权时直接 403，绝不代跑搜索/抓取。
+  const subkey = subkeyOf(ctx)
+  if (
+    serverTools.search
+    && checkMediaSubkeyModel(subkey, ['wb-search', 'workbuddy/wb-search', 'buddy/wb-search']) !== undefined
+  ) {
+    return { response: errorJson('该 API Key 不被允许使用模型「wb-search」', 403, 'permission_error') }
+  }
+  if (
+    serverTools.fetch
+    && checkMediaSubkeyModel(subkey, ['wb-fetch', 'workbuddy/wb-fetch', 'buddy/wb-fetch']) !== undefined
+  ) {
+    return { response: errorJson('该 API Key 不被允许使用模型「wb-fetch」', 403, 'permission_error') }
+  }
   if (serverTools.search || serverTools.fetch) {
     const webContext = await buildWebToolContext({
       search: serverTools.search,

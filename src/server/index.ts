@@ -381,7 +381,16 @@ export function startServer(options: ServerOptions = {}) {
       res.once('finish', releaseTracked)
       res.once('close', releaseTracked)
     }
-    const proto = (req.headers['x-forwarded-proto'] as string) || 'http'
+    // ⚠️ 仅在显式信任反向代理（trustProxy）时采纳 x-forwarded-proto，且只认单值 http/https；
+    // 多段/非法值/未开 trustProxy 一律回落 http（防止客户端伪造协议影响生成的 URL）。
+    const forwardedProtoRaw = req.headers['x-forwarded-proto']
+    const forwardedProto = (typeof forwardedProtoRaw === 'string' ? forwardedProtoRaw : '')
+      .split(',')[0]
+      ?.trim()
+      .toLowerCase()
+    const proto = trustProxy === true && (forwardedProto === 'http' || forwardedProto === 'https')
+      ? forwardedProto
+      : 'http'
     const reqHost = (req.headers['host'] as string) || `${host}:${port}`
     const fullUrl = `${proto}://${reqHost}${req.url || '/'}`
 
@@ -459,18 +468,20 @@ export function startServer(options: ServerOptions = {}) {
       // SSE 立即刷出响应头（长思考期间可能长时间没有首块数据）
       prepareSseResponse(res, response.headers)
 
-      const pathname = (req.url || '/').split('?')[0] ?? '/'
+      // ⚠️ 必须用已规范化的 rawPathname（而不是含 `?`/`..` 的 req.url）：
+      // 否则 `/panel/..%2f..` 之类的未规范化路径可以绕过缓存边界，把任意响应塞进缓存。
+      // 同时限制缓存条目数（≤64），避免未知路径/变体路径造成无界内存增长（OOM DoS）。
       if (
         response.body &&
         response.status === 200 &&
-        pathname.startsWith('/panel/') &&
+        rawPathname.startsWith('/panel/') &&
         !response.headers.has('content-encoding') &&
         /\bgzip\b/.test(String(req.headers['accept-encoding'] ?? ''))
       ) {
-        let gz = gzipCache.get(pathname)
+        let gz = gzipCache.get(rawPathname)
         if (gz === undefined) {
           gz = gzipSync(Buffer.from(await response.arrayBuffer()))
-          gzipCache.set(pathname, gz)
+          if (gzipCache.size < 64) gzipCache.set(rawPathname, gz)
         } else {
           await response.body.cancel()
         }
@@ -496,14 +507,16 @@ export function startServer(options: ServerOptions = {}) {
         res.end()
       }
     } catch (err: any) {
-      console.error(`[Unhandled Error] ${req.method} ${req.url}:`, err)
+      // ⚠️ 只打印规范化后的路径，避免 req.url 里可能携带的 `?key=` 等敏感 query 进入日志；
+      // HTTP 500 响应体固定为脱敏文案，不透出 err.message（可能含上游原文/内部路径）。
+      console.error(`[Unhandled Error] ${req.method} ${rawPathname}:`, err)
       if (!res.headersSent) {
         res.statusCode = 500
         res.setHeader('content-type', 'application/json')
         res.end(
           JSON.stringify({
             error: 'Internal Server Error',
-            message: err?.message || 'Server encountered an unexpected error',
+            message: 'Server encountered an unexpected error',
           }),
         )
       } else {
