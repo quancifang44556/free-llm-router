@@ -54,6 +54,7 @@ import {
 } from './payload.js'
 import { BodyTooLargeError, readJsonCapped } from './body.js'
 import { resolveSafetyFor, safetyConfigFor } from './safety.js'
+import { prepareGatewayPrivacyStage } from './privacy-redact.js'
 import { throttleUpstream } from './throttle.js'
 import { ERROR_CHECK_FRAMES, ERROR_HINT_PATTERN, aggregateSse, createFrameTranslator, detectErrorFrame, doneFrame, errorFrame, isEmptyAssistantTurn, mayHaveUsage, parseSseLine, sseHeaders, translateFrame } from './stream.js'
 import { jsonError, parseRetryAfterMs } from './http.js'
@@ -1529,10 +1530,28 @@ export async function handleChatCompletions(
   // `expiring/` 前缀剥掉后 provider 仍是默认供应商，但 `model` 已经从
   // `expiring/kimi-k3.1-pro` 变成 `kimi-k3.1-pro` —— 那时**必须**改写请求体，
   // 否则上游照样收到带 `expiring/` 的模型名（2026-11-07 线上事故：traceId=246c9152）。
+  // ── 统一网关处理链（③ 出站隐私脱敏，进入上游载荷构造与 wrapContinuationStream 前） ──
+  // 顺序约定（与 #4 中间件、#6 意图路由协调）：
+  //   意图路由(外层) → 请求侧改写/出站中间件 → 出站隐私脱敏(此处) → 上游传输/自愈/续写
+  //   → 入站隐私还原(streamResponse 前) → 响应观测/标签互转中间件 → streamResponse
+  // 不原地修改 rawBody，确保跨渠道容灾按新目标供应商独立评估，且 wrapContinuationStream 续写只携占位符绝不泄密。
+  const buddyPrivacyRes = await prepareGatewayPrivacyStage({
+    poolNamespace: env.ACCOUNT_POOL,
+    credentialKey: env.CREDENTIAL_KEY,
+    rawBody,
+    providerId: DEFAULT_PROVIDER,
+    model,
+    signal: request.signal,
+  })
+  if (!buddyPrivacyRes.ok) {
+    return { response: jsonError(buddyPrivacyRes.status, buddyPrivacyRes.message, buddyPrivacyRes.code) }
+  }
+  const buddyPrivacy = buddyPrivacyRes.stage
+  const buddyRedactedBody = buddyPrivacy.body
   const upstreamBody =
-    model !== rawModel && rawBody !== null && typeof rawBody === 'object' && !Array.isArray(rawBody)
-      ? { ...(rawBody as Record<string, unknown>), model }
-      : rawBody
+    model !== rawModel && buddyRedactedBody !== null && typeof buddyRedactedBody === 'object' && !Array.isArray(buddyRedactedBody)
+      ? { ...(buddyRedactedBody as Record<string, unknown>), model }
+      : buddyRedactedBody
 
   let prepared: string
   try {
@@ -2479,8 +2498,9 @@ export async function handleChatCompletions(
         })
       : screenedBuddy.stream
 
+    // ── 统一网关处理链（⑤ 入站隐私还原：位于流式帧转换与 wrapContinuationStream 续写之后、streamResponse 前） ──
     return {
-      response: await streamResponse(buddyStream, {
+      response: await streamResponse(buddyPrivacy.restoreStream(buddyStream), {
         // ⚠️ 诊断 + 记账分界：客户端断开**不得**记成账号失败
         //（否则用户的取消动作会熔断健康账号，见 `nonStreamingResponse` 的说明）。
         clientGone: () => request.signal.aborted,
@@ -3179,13 +3199,23 @@ export async function handleProviderChat(input: {
   }
 
   const pool = env.ACCOUNT_POOL.get(env.ACCOUNT_POOL.idFromName(activeRealm))
-  // ⚠️ 与 WorkBuddy 路径同理：请求体里的 `model` 必须换成**去前缀**的裸名。
-  // 各 provider 的 `chat()` 会把它直接放进上游请求，带前缀会被上游判为
-  // 「没有这个模型」—— 而这个错误又会被记成模型级冷却（见上面的长注释）。
-  const body =
-    rawBody !== null && typeof rawBody === 'object' && !Array.isArray(rawBody)
-      ? { ...(rawBody as Record<string, unknown>), model }
-      : (rawBody as Record<string, unknown>)
+  // ── 统一网关处理链（③ 出站隐私脱敏，具名/聚合供应商唯一挂载点；保留 rawBody 供跨渠道容灾重判） ──
+  // ⚠️ 与 WorkBuddy 路径同理：请求体里的 `model` 同步换成去前缀的裸名（避免上游 11102 误写 6 小时冷却），
+  // 且所有后续 sendBody / attemptBody / wrapContinuationStream 续写仅携占位符绝不泄漏敏感原文。
+  const providerPrivacyRes = await prepareGatewayPrivacyStage({
+    poolNamespace: env.ACCOUNT_POOL,
+    credentialKey: env.CREDENTIAL_KEY,
+    rawBody,
+    providerId,
+    model,
+    rewriteModel: true,
+    signal: request.signal,
+  })
+  if (!providerPrivacyRes.ok) {
+    return { response: jsonError(providerPrivacyRes.status, providerPrivacyRes.message, providerPrivacyRes.code) }
+  }
+  const providerPrivacy = providerPrivacyRes.stage
+  const body = providerPrivacy.body as Record<string, unknown>
   const tried = input.tried
   const requestStartedAt = Date.now()
   let lastError: { status: number; message: string; kind?: string } | undefined
@@ -3583,7 +3613,7 @@ export async function handleProviderChat(input: {
             }
             const startedAt2 = Date.now()
             return {
-              response: await streamResponse(peekedRetry.stream, {
+              response: await streamResponse(providerPrivacy.restoreStream(peekedRetry.stream), {
                 // ⚠️ 诊断 + 记账分界：客户端断开**不得**记成账号失败
                 //（否则用户的取消动作会熔断健康账号，见 `nonStreamingResponse` 的说明）。
                 clientGone: () => request.signal.aborted,
@@ -3976,7 +4006,7 @@ export async function handleProviderChat(input: {
             }
             const startedAt2 = Date.now()
             return {
-              response: await streamResponse(peekedRetry.stream, {
+              response: await streamResponse(providerPrivacy.restoreStream(peekedRetry.stream), {
                 onFirstChunk: () => {
                   const t = pool.noteSuccess(picked.uid, Date.now(), undefined, modelForAttempt, undefined, false).catch(logPoolError('noteSuccess'))
                   if (ctx !== undefined) ctx.waitUntil(t)
@@ -4385,8 +4415,9 @@ export async function handleProviderChat(input: {
         })
       : screened.stream
 
+    // ── 统一网关处理链（⑤ 入站隐私还原：位于流式帧转换与 wrapContinuationStream 续写之后、streamResponse 前） ──
     return {
-      response: await streamResponse(providerStream, {
+      response: await streamResponse(providerPrivacy.restoreStream(providerStream), {
         // ⚠️ 诊断 + 记账分界：客户端断开**不得**记成账号失败
         //（否则用户的取消动作会熔断健康账号，见 `nonStreamingResponse` 的说明）。
         clientGone: () => request.signal.aborted,

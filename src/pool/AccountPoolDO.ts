@@ -30,6 +30,15 @@ import { resolveBurnRate, resolveMaxContextMessages } from '../env.js'
 // 由 DO 在"面板没存值"时回落到此 —— 这是限速唯一的开启途径。
 import { resolveRateJitterMs, resolveRateLimitQps, resolveSafetyFor } from '../gateway/safety.js'
 import {
+  mergeAndValidatePrivacyRedactConfig,
+  normalizeStoredPrivacyRedactConfig,
+  toPublicPrivacyRedactConfig,
+  type PrivacyRedactPublicConfig,
+  type PrivacyRedactUpdateInput,
+  type RuntimePrivacyRedactConfig,
+  type StoredPrivacyRedactConfig,
+} from '../gateway/privacy-redact.js'
+import {
   defaultUnifiedModelsConfig,
   sanitizeUnifiedModelsConfig,
   type UnifiedModelsConfig,
@@ -1125,6 +1134,7 @@ export class AccountPoolDO extends DurableObject<Env> {
    */
   private cachedRoutingConfig?: RoutingConfig
   private cachedSafetyConfig?: SafetyConfig
+  private cachedPrivacyRedactConfig?: StoredPrivacyRedactConfig
   private cachedExclusiveModels?: string[] | null
   private cachedCorsConfig?: PersistedCorsConfig | null
   private cachedUnifiedModelsConfig?: UnifiedModelsConfig
@@ -1557,6 +1567,78 @@ export class AccountPoolDO extends DurableObject<Env> {
     // ⚠️ 必须清缓存：合并结果（stored ?? env）变了，不复算的话本实例继续用旧值。
     this.cachedSafetyConfig = undefined
     return await this.getSafetyConfig()
+  }
+
+  /** 读取隐私脱敏的完整持久化形态（含密文 `encryptedApiKey`，仅内部与双分片同步使用）。 */
+  async getStoredPrivacyRedactConfig(): Promise<StoredPrivacyRedactConfig> {
+    if (this.cachedPrivacyRedactConfig !== undefined) return this.cachedPrivacyRedactConfig
+    const raw = await this.ctx.storage.get<unknown>('systemPrivacyRedactConfig')
+    const normalized = normalizeStoredPrivacyRedactConfig(raw)
+    this.cachedPrivacyRedactConfig = normalized
+    return normalized
+  }
+
+  /** 读取对管理面板暴露的安全脱敏配置（绝不回显明文或密文 `apiKey`，只返回 `hasApiKey`）。 */
+  async getPrivacyRedactConfig(): Promise<PrivacyRedactPublicConfig> {
+    const stored = await this.getStoredPrivacyRedactConfig()
+    return toPublicPrivacyRedactConfig(stored)
+  }
+
+  /**
+   * 读取供网关/沙盒运行的隐私脱敏配置（按需解密可选语义推理模型的 `apiKey`，仅驻留内存）。
+   *
+   * 密钥生命周期语义：
+   * - 未配置密文 `apiKey` 时不要求 `CREDENTIAL_KEY`（占位符使用确定性回落种子，规则脱敏照常可用）；
+   * - 若已存储密文 `apiKey` 但 `CREDENTIAL_KEY` 缺失或已轮换导致 AES-GCM 解密失败，
+   *   不抛异常击穿配置读取（避免误把规则脱敏回落为关闭态裸奔），而是返回 `modelApiKeyDecryptError`，
+   *   交由网关推理阶段按 `onError`（默认 `fail_closed` 返回 503 / `rules_only` 降级保留规则脱敏）处置。
+   */
+  async getRuntimePrivacyRedactConfig(): Promise<RuntimePrivacyRedactConfig> {
+    const stored = await this.getStoredPrivacyRedactConfig()
+    const pub = toPublicPrivacyRedactConfig(stored)
+    const cipher = stored.modelDetector.encryptedApiKey
+    if (cipher === undefined || cipher.trim() === '') {
+      return pub
+    }
+    try {
+      const key = requireCredentialKey(this.env.CREDENTIAL_KEY)
+      const decrypted = await decryptCredential<string>(key, cipher)
+      return {
+        ...pub,
+        ...(typeof decrypted === 'string' && decrypted !== '' ? { modelApiKey: decrypted } : {}),
+      }
+    } catch (err) {
+      const detail = err instanceof Error ? err.message : String(err)
+      return {
+        ...pub,
+        modelApiKeyDecryptError: `推理模型 API Key 无法解密（可能未配置或已轮换 CREDENTIAL_KEY，请在面板重新保存：${detail}）`,
+      }
+    }
+  }
+
+  /** 校验并持久化隐私脱敏配置补丁；可选推理模型 `apiKey` 严格要求 `CREDENTIAL_KEY` 并经 AES-GCM 加密落库（绝不明文存盘）。 */
+  async setPrivacyRedactConfig(input: PrivacyRedactUpdateInput): Promise<{
+    publicConfig: PrivacyRedactPublicConfig
+    stored: StoredPrivacyRedactConfig
+  }> {
+    const current = await this.getStoredPrivacyRedactConfig()
+    const next = await mergeAndValidatePrivacyRedactConfig(current, input, async (plain) => {
+      const key = requireCredentialKey(this.env.CREDENTIAL_KEY)
+      return await encryptCredential(key, plain)
+    })
+    await this.ctx.storage.put('systemPrivacyRedactConfig', next)
+    this.cachedPrivacyRedactConfig = next
+    return {
+      publicConfig: toPublicPrivacyRedactConfig(next),
+      stored: next,
+    }
+  }
+
+  /** 将已归一化/已加密的完整隐私脱敏配置同步镜像到另一个分片（保持双分片一致）。 */
+  async syncStoredPrivacyRedactConfig(stored: StoredPrivacyRedactConfig): Promise<void> {
+    const normalized = normalizeStoredPrivacyRedactConfig(stored)
+    await this.ctx.storage.put('systemPrivacyRedactConfig', normalized)
+    this.cachedPrivacyRedactConfig = normalized
   }
 
   /** 账号池计数摘要（供 `/healthz` 与面板）。 */

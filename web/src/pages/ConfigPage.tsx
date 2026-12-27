@@ -27,6 +27,7 @@ import { useEffect, useMemo, useState, type ReactNode } from 'react'
 import { toast } from 'sonner'
 import { PageHeader } from '@/components/layout/PageHeader'
 import { AggregateOrderCard } from '@/components/AggregateOrderCard'
+import { PrivacyRedactCard } from '@/components/PrivacyRedactCard'
 import { SystemUpdateCard } from '@/components/SystemUpdateCard'
 import { useHashParam } from '@/lib/router'
 import { Badge } from '@/components/ui/badge'
@@ -85,7 +86,7 @@ const GROUPS: GroupMeta[] = [
   { id: 'connect', label: '快速接入', shortLabel: '快速接入', icon: Terminal, desc: '双协议接入片段与只读额度汇总接口' },
   { id: 'routing', label: '路由与统一模型', shortLabel: '路由与映射', icon: Route, desc: '选号策略、流式续写与出口感知别名映射' },
   { id: 'automation', label: '自动化与防封', shortLabel: '自动化防封', icon: ShieldCog, desc: '国内福利错峰排程、续期与风控规避阈值' },
-  { id: 'security', label: '安全与跨域', shortLabel: '安全与跨域', icon: Lock, desc: '数据面 CORS 白名单与永久积分保护锁' },
+  { id: 'security', label: '安全与跨域', shortLabel: '安全与跨域', icon: Lock, desc: '双向隐私脱敏、数据面 CORS 白名单与永久积分保护锁' },
   { id: 'status', label: '运行态与维护', shortLabel: '运行态维护', icon: Activity, desc: '账号池健康度、WAF 拦截解除与冷却清理' },
 ]
 
@@ -151,6 +152,12 @@ export function ConfigPage() {
         group: 'automation',
         keywords: '防封 风控规避 会话链 sessionTrace b3 x-conversation 模型级冷却 modelCooldownEnabled 单请求消息数上限 上下文裁剪 maxContextMessages 消耗熔断 burnRate qps 限速 随机抖动 rateJitterMs',
         render: () => <SafetyCard />,
+      },
+      {
+        id: 'privacy-redaction',
+        group: 'security',
+        keywords: '隐私 脱敏 去敏 密钥 pii redaction masking redact magpie 邮箱 手机 身份证 银行卡 占位符 还原 白名单 推理模型 ollama sidecar fail-closed 拦截',
+        render: () => <PrivacyRedactCard />,
       },
       {
         id: 'cors-security',

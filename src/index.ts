@@ -171,6 +171,19 @@ import {
 } from './gateway/media-router.js'
 import { resetSafetyConfigCache, resolveSafetyFor } from './gateway/safety.js'
 import {
+  PrivacyRedactConfigError,
+  PrivacyRedactFailClosedError,
+  clearPrivacyRedactStats,
+  getPrivacyRedactStats,
+  mergeAndValidatePrivacyRedactConfig,
+  redactSingleText,
+  resetPrivacyRedactConfigCache,
+  testPrivacyModelDetector,
+  toPublicPrivacyRedactConfig,
+  type PrivacyRedactUpdateInput,
+  type RuntimePrivacyRedactConfig,
+} from './gateway/privacy-redact.js'
+import {
   emptyApiKeyUsage,
   generateApiKey,
   hashApiKey,
@@ -4375,6 +4388,134 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
     // 立刻失效网关侧缓存：否则面板点完还要等 TTL 才看到效果，用户会以为没保存。
     resetSafetyConfigCache()
     return json({ ok: true, config })
+  }
+
+  // ── 双向隐私脱敏配置与观测（主密钥鉴权；配置双分片同步，可选推理 API Key AES-GCM 加密落库） ──
+  if (path === '/admin/config/privacy-redact' && request.method === 'GET') {
+    const cnPool = env.ACCOUNT_POOL.get(env.ACCOUNT_POOL.idFromName('cn'))
+    const config = await cnPool.getPrivacyRedactConfig()
+    return json({ ok: true, config, stats: getPrivacyRedactStats() })
+  }
+  if (path === '/admin/config/privacy-redact' && (request.method === 'PUT' || request.method === 'POST')) {
+    const body = (await request.json().catch(() => null)) as PrivacyRedactUpdateInput | null
+    if (body === null || typeof body !== 'object' || Array.isArray(body)) {
+      return json({ ok: false, error: '请求体必须是合法 JSON 对象' }, 400)
+    }
+    try {
+      const cnPool = env.ACCOUNT_POOL.get(env.ACCOUNT_POOL.idFromName('cn'))
+      const { publicConfig, stored } = await cnPool.setPrivacyRedactConfig(body)
+      const globalPool = env.ACCOUNT_POOL.get(env.ACCOUNT_POOL.idFromName('global'))
+      await globalPool.syncStoredPrivacyRedactConfig(stored)
+      resetPrivacyRedactConfigCache()
+      return json({ ok: true, config: publicConfig, stats: getPrivacyRedactStats() })
+    } catch (err) {
+      const status = err instanceof PrivacyRedactConfigError ? err.status : 400
+      return json({ ok: false, error: err instanceof Error ? err.message : String(err) }, status)
+    }
+  }
+  if (path === '/admin/config/privacy-redact/test' && request.method === 'POST') {
+    const body = (await request.json().catch(() => null)) as {
+      text?: unknown
+      useModel?: unknown
+      draftConfig?: PrivacyRedactUpdateInput
+    } | null
+    if (body === null || typeof body.text !== 'string') {
+      return json({ ok: false, error: '请提供待预览的 text 字符串' }, 400)
+    }
+    if (body.text.length > 64 * 1024) {
+      return json({ ok: false, error: '单次预览文本长度不能超过 64 KiB' }, 400)
+    }
+    try {
+      const cnPool = env.ACCOUNT_POOL.get(env.ACCOUNT_POOL.idFromName('cn'))
+      let runtimeCfg: RuntimePrivacyRedactConfig = await cnPool.getRuntimePrivacyRedactConfig()
+      // 若面板传入尚未保存的草稿配置，就地合并但不落库（明文 apiKey 仅在内存中用于本次测试）
+      if (body.draftConfig !== undefined && body.draftConfig !== null && typeof body.draftConfig === 'object') {
+        const stored = await cnPool.getStoredPrivacyRedactConfig()
+        let draftApiKey = runtimeCfg.modelApiKey
+        let draftDecryptError = runtimeCfg.modelApiKeyDecryptError
+        const merged = await mergeAndValidatePrivacyRedactConfig(stored, body.draftConfig, async (plain) => {
+          draftApiKey = plain
+          draftDecryptError = undefined
+          return '__draft__'
+        })
+        if (body.draftConfig.modelDetector?.clearApiKey === true || body.draftConfig.modelDetector?.apiKey === '') {
+          draftApiKey = undefined
+          draftDecryptError = undefined
+        }
+        runtimeCfg = {
+          ...toPublicPrivacyRedactConfig(merged),
+          ...(draftApiKey !== undefined && draftApiKey !== '' ? { modelApiKey: draftApiKey } : {}),
+          ...(draftDecryptError !== undefined ? { modelApiKeyDecryptError: draftDecryptError } : {}),
+        }
+      }
+      const res = await redactSingleText(body.text, runtimeCfg, {
+        salt: typeof env.CREDENTIAL_KEY === 'string' ? env.CREDENTIAL_KEY : '',
+        useModel: body.useModel === true,
+        signal: request.signal,
+      })
+      return json({
+        ok: true,
+        redactedText: res.redactedText,
+        restoredText: res.restoredText,
+        roundtripOk: res.restoredText === body.text,
+        hits: res.hits,
+        hitCount: res.hits.length,
+        modelUsed: res.modelUsed,
+        modelDegraded: res.modelDegraded,
+        ...(res.modelError !== undefined ? { modelError: res.modelError } : {}),
+      })
+    } catch (err) {
+      if (err instanceof PrivacyRedactConfigError) {
+        return json({ ok: false, error: err.message }, 400)
+      }
+      if (err instanceof PrivacyRedactFailClosedError) {
+        return json({ ok: false, error: err.message, code: err.code }, 503)
+      }
+      return json({ ok: false, error: err instanceof Error ? err.message : String(err) }, 500)
+    }
+  }
+  if (path === '/admin/config/privacy-redact/test-model' && request.method === 'POST') {
+    const body = (await request.json().catch(() => ({}))) as {
+      sampleText?: unknown
+      draftConfig?: PrivacyRedactUpdateInput
+    }
+    try {
+      const cnPool = env.ACCOUNT_POOL.get(env.ACCOUNT_POOL.idFromName('cn'))
+      let runtimeCfg: RuntimePrivacyRedactConfig = await cnPool.getRuntimePrivacyRedactConfig()
+      if (body.draftConfig !== undefined && body.draftConfig !== null && typeof body.draftConfig === 'object') {
+        const stored = await cnPool.getStoredPrivacyRedactConfig()
+        let draftApiKey = runtimeCfg.modelApiKey
+        let draftDecryptError = runtimeCfg.modelApiKeyDecryptError
+        const merged = await mergeAndValidatePrivacyRedactConfig(stored, body.draftConfig, async (plain) => {
+          draftApiKey = plain
+          draftDecryptError = undefined
+          return '__draft__'
+        })
+        if (body.draftConfig.modelDetector?.clearApiKey === true || body.draftConfig.modelDetector?.apiKey === '') {
+          draftApiKey = undefined
+          draftDecryptError = undefined
+        }
+        runtimeCfg = {
+          ...toPublicPrivacyRedactConfig(merged),
+          ...(draftApiKey !== undefined && draftApiKey !== '' ? { modelApiKey: draftApiKey } : {}),
+          ...(draftDecryptError !== undefined ? { modelApiKeyDecryptError: draftDecryptError } : {}),
+        }
+      }
+      const sample =
+        typeof body.sampleText === 'string' && body.sampleText.trim() !== ''
+          ? body.sampleText.slice(0, 4096)
+          : undefined
+      const result = await testPrivacyModelDetector(runtimeCfg, sample, { signal: request.signal })
+      return json(result, result.ok ? 200 : 502)
+    } catch (err) {
+      const status = err instanceof PrivacyRedactConfigError ? err.status : 400
+      return json({ ok: false, error: err instanceof Error ? err.message : String(err) }, status)
+    }
+  }
+  if (path === '/admin/config/privacy-redact/stats/clear' && request.method === 'POST') {
+    const body = (await request.json().catch(() => ({}))) as { clearVault?: unknown }
+    clearPrivacyRedactStats(body.clearVault === true)
+    return json({ ok: true, stats: getPrivacyRedactStats() })
   }
 
   // ── 数据面 CORS 白名单配置（持久化于 AccountPoolDO，跨 isolate 与容器重启生效；未覆盖时回落 CORS_ORIGINS 环境变量） ──
