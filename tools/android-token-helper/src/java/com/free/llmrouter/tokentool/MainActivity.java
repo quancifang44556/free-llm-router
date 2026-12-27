@@ -210,6 +210,13 @@ public class MainActivity extends Activity {
         });
         content.addView(batteryBtn, lp(-1, dp(44)));
 
+        // OEM autostart settings shortcut (MIUI / OriginOS / ColorOS / HarmonyOS)
+        Button autostartBtn = secondaryButton("打开系统自启动设置（小米/vivo/OPPO/华为必开）");
+        LinearLayout.LayoutParams asLp = lp(-1, dp(44));
+        asLp.setMargins(0, dp(10), 0, 0);
+        autostartBtn.setOnClickListener(v -> openAutostartSettings());
+        content.addView(autostartBtn, asLp);
+
         // Notes card
         LinearLayout notes = cardContainer();
         LinearLayout.LayoutParams nLp = lp(-1, -2);
@@ -217,11 +224,13 @@ public class MainActivity extends Activity {
         content.addView(notes, nLp);
         notes.addView(text("使用须知", 14, TEXT_MAIN, true));
         String[] lines = new String[]{
-            "1. 无需登录账号：本工具生成的是手机设备级令牌，不需要登录任何账号；需先在手机安装官方 WorkBuddy App。",
-            "2. 推给本机网关：与手机 chroot 同机时填 http://127.0.0.1:11451；推给电脑/服务器：同一 Wi-Fi 填电脑局域网 IP（如 http://192.168.1.5:11451），异地填公网域名 https://你的域名。",
-            "3. API_KEY：填目标网关的主密钥（chroot 内执行 cat /opt/free-llm-router/.env 可查看）。",
-            "4. 网关账号登录说明：Token 助手无需登录，但如果网关面板里的国内版（CN）账号此前已失效/被吊销，首次推送成功后请到网关面板重新微信扫码登录一次以绑定有效令牌；后续保持本工具在线即可自动续期。",
-            "5. 不影响原有用法：若你的 Windows 电脑已用桌面 WorkBuddy 自动刷票，请勿对同一批账号混用来源，保持固定来源更稳。"
+            "1. 必须安装官方 WorkBuddy：本工具只有约 62 KB，是在本机内存中直接调用官方 WorkBuddy App 内置的国内图灵盾库（libturingbase.so）来生成完整令牌。手机上必须安装官方 WorkBuddy 且不要卸载，但无需打开官方 App、官方 App 内也无需登录！",
+            "2. 本工具自身无需登录：生成的是手机设备级风控令牌，不需要登录任何第三方或腾讯账号。",
+            "3. 推给本机网关：与手机 chroot 同机时填 http://127.0.0.1:11451；推给电脑/服务器：同一 Wi-Fi 填电脑局域网 IP（如 http://192.168.1.5:11451），异地填公网域名 https://你的域名。",
+            "4. API_KEY：填目标网关的主密钥（chroot 内执行 cat /opt/free-llm-router/.env 可查看）。注意若网关配置了 DEVICE_TOKEN_FILE 文件刷票，文件优先级高于手机推送。",
+            "5. 网关账号登录说明：Token 助手无需登录，但如果网关面板里的国内版（CN）账号此前已失效/被吊销，首次推送成功后请到网关面板重新微信扫码登录一次以绑定有效令牌；后续保持本工具在线即可自动续期。",
+            "6. 后台保活说明：请同时开启「自动续期开关」+「忽略电池优化」+「系统自启动」。小米/vivo/OPPO/华为等国产 ROM 必须在系统设置中手动允许自启动，并在最近任务卡片下拉锁定本 App；不要手动「强行停止」本应用（强行停止会禁用闹钟与开机自启，直到下次手动打开）。",
+            "7. 不影响原有用法：若你的 Windows 电脑已用桌面 WorkBuddy 自动刷票，或网关已用 wine 定时刷 DEVICE_TOKEN_FILE，可保持原状独立运行，不必对同一网关混用多个来源。"
         };
         for (String s : lines) {
             TextView t = text(s, 12, TEXT_SUB, false);
@@ -351,6 +360,38 @@ public class MainActivity extends Activity {
             primaryBtn.setText("立即生成并推送一次");
         }
         autoSwitch.setChecked(p.getBoolean(Prefs.KEY_ENABLED, false));
+    }
+
+    private void openAutostartSettings() {
+        String mfr = Build.MANUFACTURER == null ? "" : Build.MANUFACTURER.toLowerCase();
+        Intent intent = new Intent();
+        try {
+            if (mfr.contains("xiaomi") || mfr.contains("redmi")) {
+                intent.setClassName("com.miui.securitycenter", "com.miui.permcenter.autostart.AutoStartManagementActivity");
+            } else if (mfr.contains("vivo") || mfr.contains("iqoo")) {
+                intent.setClassName("com.vivo.permissionmanager", "com.vivo.permissionmanager.activity.BgStartUpManagerActivity");
+            } else if (mfr.contains("oppo") || mfr.contains("realme") || mfr.contains("oneplus")) {
+                intent.setClassName("com.coloros.safecenter", "com.coloros.safecenter.permission.startup.StartupAppListActivity");
+            } else if (mfr.contains("huawei") || mfr.contains("honor")) {
+                intent.setClassName("com.huawei.systemmanager", "com.huawei.systemmanager.startupmgr.ui.StartupNormalAppListActivity");
+            } else if (mfr.contains("samsung")) {
+                intent.setClassName("com.samsung.android.lool", "com.samsung.android.sm.battery.ui.BatteryActivity");
+            }
+            if (intent.getComponent() != null) {
+                intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                startActivity(intent);
+                showHud("请在列表中找到「Token 助手」并允许自启动");
+                return;
+            }
+        } catch (Throwable ignore) {}
+        try {
+            Intent details = new Intent(android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS);
+            details.setData(android.net.Uri.parse("package:" + getPackageName()));
+            startActivity(details);
+            showHud("未找到专用自启动页，请在应用详情中开启后台运行权限");
+        } catch (Throwable t) {
+            showHud("请前往系统设置手动开启 Token 助手自启动");
+        }
     }
 
     private void showHud(String msg) {

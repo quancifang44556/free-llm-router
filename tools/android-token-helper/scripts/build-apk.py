@@ -65,7 +65,7 @@ BUILD_DIR = OUT_DIR / "build"
 KEYSTORE_DIR = Path(os.environ.get("FLR_KEYSTORE_DIR") or str(Path.home() / ".keystores"))
 KEYSTORE = KEYSTORE_DIR / "flr-token-helper.jks"
 KEYSTORE_PASS = os.environ.get("FLR_KEYSTORE_PASS", "flr-token-helper-2026")
-APK_NAME = "free-llm-router-token-helper-v1.0.1.apk"
+APK_NAME = "free-llm-router-token-helper-v1.0.2.apk"
 APK_OUT = OUT_DIR / APK_NAME
 
 # 确认 release-local 已被 git 忽略，避免 keystore 入库
@@ -82,6 +82,14 @@ if not KEYSTORE.exists():
         "-keyalg", "RSA", "-keysize", "2048", "-validity", "10950",
         "-dname", "CN=free-llm-router Token Helper, OU=Tools, O=free-llm-router, L=Local, C=CN"
     ], check=True)
+
+# 从 AndroidManifest.xml 读取版本号，保证版本唯一来源
+import re
+manifest_text = MANIFEST.read_text(encoding="utf-8")
+version_code = re.search(r'android:versionCode="(\d+)"', manifest_text).group(1)
+version_name = re.search(r'android:versionName="([^"]+)"', manifest_text).group(1)
+APK_NAME = f"free-llm-router-token-helper-v{version_name}.apk"
+APK_OUT = OUT_DIR / APK_NAME
 
 # 1. Generate icon PNG
 for density in ["mipmap-mdpi", "mipmap-hdpi", "mipmap-xhdpi", "mipmap-xxhdpi", "mipmap-xxxhdpi"]:
@@ -120,8 +128,8 @@ subprocess.run([
     "--java", str(gen_r),
     "--min-sdk-version", "24",
     "--target-sdk-version", "34",
-    "--version-code", "2",
-    "--version-name", "1.0.1",
+    "--version-code", str(version_code),
+    "--version-name", str(version_name),
     str(flat_zip)
 ], check=True)
 

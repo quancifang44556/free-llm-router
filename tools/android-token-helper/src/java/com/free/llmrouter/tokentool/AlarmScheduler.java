@@ -22,9 +22,11 @@ public final class AlarmScheduler {
             if (am == null) return;
             Intent intent = new Intent(ctx, TokenService.class);
             intent.setAction("com.free.llmrouter.tokentool.ACTION_TICK");
-            PendingIntent pi = PendingIntent.getService(
-                    ctx, REQ_CODE, intent,
-                    PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+            PendingIntent pi = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O
+                    ? PendingIntent.getForegroundService(ctx, REQ_CODE, intent,
+                            PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE)
+                    : PendingIntent.getService(ctx, REQ_CODE, intent,
+                            PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
 
             am.cancel(pi);
             long triggerAt = SystemClock.elapsedRealtime() + Math.max(60_000L, intervalMs);
@@ -42,9 +44,11 @@ public final class AlarmScheduler {
             if (am == null) return;
             Intent intent = new Intent(ctx, TokenService.class);
             intent.setAction("com.free.llmrouter.tokentool.ACTION_TICK");
-            PendingIntent pi = PendingIntent.getService(
-                    ctx, REQ_CODE, intent,
-                    PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+            PendingIntent pi = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O
+                    ? PendingIntent.getForegroundService(ctx, REQ_CODE, intent,
+                            PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE)
+                    : PendingIntent.getService(ctx, REQ_CODE, intent,
+                            PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
             am.cancel(pi);
             pi.cancel();
         } catch (Throwable ignore) {}

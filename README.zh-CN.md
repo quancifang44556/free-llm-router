@@ -96,7 +96,7 @@
 > **国内版 `Buddy` 设备令牌（`X-Device-Token`）说明**：国内版 `Buddy` 需要官方 `v3:` 设备令牌并**每 3–4 分钟持续刷新**（并非推一次即可长期有效），该令牌来自官方桌面版 WorkBuddy 的闭源 `native/turing-sdk`（官方不提供 Linux/ARM 原生库）。
 > - **Windows 本机部署**：安装官方 WorkBuddy 后网关自动探测并每 4 分钟自动刷新，零配置；
 > - **Linux / Docker / ARM64 / 安卓 chroot 部署**：网关本体无需安装官方 WorkBuddy。只需在**任意一台已安装官方 WorkBuddy 的 Windows 电脑**上定时运行本地包自带的 `scripts/device-token/generate.cjs` 远程推送（加 `--push <网关地址> --api-key <主密钥> --ttl 900`，每 3–4 分钟执行一次），或在 VPS 上用 wine 定时写 `DEVICE_TOKEN_FILE` 即可；
-> - **纯安卓手机无电脑场景（免 Root「Token 助手」App）**：在手机安装官方 WorkBuddy App 后，再从 Releases 下载安装 `free-llm-router-token-helper-v1.0.1.apk`，填入目标网关地址和 `API_KEY` 并开启自动续期（默认每 180 秒刷新推送 `ttl_seconds=900`）。既可推给同机 chroot 网关（`http://127.0.0.1:11451`），也可推给同一 Wi-Fi 下的电脑局域网 IP（如 `http://192.168.x.x:11451`）或公网远程网关。**Token 助手本身无需登录任何账号**；但若网关内的国内版账号此前已失效/被吊销，首次推送成功后仍需在网关面板重新微信扫码登录一次。它与 Windows 自动探测 / `generate.cjs` 方案完全独立、互不影响，不配置推送就不会触碰网关；
+> - **纯安卓手机无电脑场景（免 Root「Token 助手」App，MIT 开源）**：**手机上必须安装官方 WorkBuddy 且不可卸载**（约 62 KB 的小工具在运行时直接调用官方 WorkBuddy 内置的国内完整版图灵盾库 `libturingbase.so`，**官方 WorkBuddy 无需打开、官方 App 内也无需登录，Token 助手本身同样无需登录任何账号**）。从 Releases 下载安装 `free-llm-router-token-helper-v1.0.2.apk`，填入目标网关地址和 `API_KEY` 并开启自动续期（默认每 180 秒刷新推送 `ttl_seconds=900`，产出约 1100–1600 字符完整 `v3:` 令牌）。既可推给同机 chroot 网关（`http://127.0.0.1:11451`），也可推给同一 Wi-Fi 下的电脑局域网 IP（如 `http://192.168.x.x:11451`）或公网远程网关。后台保活采用前台服务 + `AlarmManager` + 开机自启，但**小米 / vivo / OPPO / 华为等国产 ROM 必须在 App 内点按钮开启「忽略电池优化」和系统「自启动」并锁定最近任务卡片，切勿手动强行停止**。若网关里的国内版账号此前已失效/被吊销，首次推送成功后仍需在面板重新微信扫码登录一次。它与 Windows 自动探测 / `generate.cjs` / wine 刷票完全独立、互不影响（注意：若网关配置了 `DEVICE_TOKEN_FILE` 文件刷票，文件热读优先级高于全局推送）。完整源码与技术原理说明供其他开源项目参考：[`tools/android-token-helper/`](./tools/android-token-helper)；
 > - **国际版 `WorkBuddy` 与其余 16 家渠道**：无需安装官方 WorkBuddy，无需此令牌。
 
 ### 方式 A：本地版（无需服务器）
@@ -255,4 +255,4 @@ CN_UPSTREAM_PROXY=http://127.0.0.1:18118
 - 仅接入本人拥有且合法授权的账号。
 - 严禁把同一套带一次性 OAuth `refreshToken` 的账号同时跑在多个开启自动续期的实例上（会互相吊销会话）。
 - 严禁向公开仓库提交 `.env`、`data/router.db`、API 密钥或真实服务器隐私信息。
-- 本项目基于 **MIT License** 开源。
+- 本项目基于 **[MIT License](./LICENSE)** 开源。网关本体与安卓「Token 助手」（`tools/android-token-helper/`）全部开源，欢迎其他开源项目自由参考、借鉴与二次开发（保留版权与许可证声明即可）。

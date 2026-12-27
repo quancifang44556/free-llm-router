@@ -41,7 +41,7 @@ const SOURCE_LABELS: Record<DeviceTokenStatus['source'], string> = {
   none: '未配置',
 }
 
-const ANDROID_HELPER_DESC = '手机需已安装官方 WorkBuddy App（Token 助手无需登录任何账号）。下载安装后，既可填 http://127.0.0.1:11451 推给本机 chroot 网关，也可填电脑局域网 IP（如 http://192.168.x.x:11451）或公网域名，把手机生成的令牌推给电脑或远程网关使用。'
+const ANDROID_HELPER_DESC = '手机上必须已安装官方 WorkBuddy App（助手运行时直接调用其内置的国内图灵盾库 libturingbase.so；官方 App 无需打开、内部也无需登录，但不可卸载）。助手自身只有约 62 KB 且完全开源（tools/android-token-helper）。下载安装后，既可填 http://127.0.0.1:11451 推给本机 chroot 网关，也可填电脑局域网 IP（如 http://192.168.x.x:11451）或公网域名，推给电脑或远程网关使用。'
 
 function fmtRelativeTime(ts: number): string {
   if (!ts || ts <= 0) return '—'
@@ -167,6 +167,9 @@ export function DeviceTokenSection() {
           </p>
           <p className="text-muted-foreground mt-1">
             <span className="text-foreground font-medium">需要登录吗？</span> Token 助手本身无需登录任何账号（令牌只与手机设备指纹有关）。但若网关里的国内版账号此前已失效/被吊销，首次推送成功后仍需在面板重新微信扫码登录一次以绑定有效令牌。
+          </p>
+          <p className="text-muted-foreground mt-1">
+            <span className="text-foreground font-medium">后台保活与开源：</span> 开启自动续期开关（默认 180 秒）、点「忽略电池优化」，并在小米 / vivo / OPPO / 华为等系统里手动允许「自启动」并锁定最近任务卡片，切勿手动强行停止。Token 助手为 MIT 开源（源码在 tools/android-token-helper），欢迎其他项目参考。
           </p>
           <div className="mt-2 flex flex-wrap items-center gap-2">
             <a

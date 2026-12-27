@@ -28,11 +28,18 @@ public class TokenService extends Service {
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private volatile boolean runningCycle = false;
     private volatile boolean serviceActive = false;
+    private volatile boolean destroyed = false;
+    private final Runnable retryRunNow = new Runnable() {
+        @Override public void run() {
+            if (!destroyed) runOneCycle(true, pendingCompletion);
+        }
+    };
+    private Runnable pendingCompletion;
     private final Runnable periodicTask = new Runnable() {
         @Override
         public void run() {
             if (!serviceActive) return;
-            runOneCycle(false);
+            runOneCycle(false, null);
             scheduleNext();
         }
     };
@@ -72,6 +79,8 @@ public class TokenService extends Service {
         String action = intent != null ? intent.getAction() : null;
         if (ACTION_STOP.equals(action)) {
             serviceActive = false;
+            pendingCompletion = null;
+            mainHandler.removeCallbacks(retryRunNow);
             mainHandler.removeCallbacks(periodicTask);
             stopForeground(true);
             stopSelf();
@@ -86,20 +95,36 @@ public class TokenService extends Service {
         }
 
         if (ACTION_RUN_NOW.equals(action)) {
-            runOneCycle(false);
-            if (serviceActive) scheduleNext();
-            else stopForeground(false);
+            runOneCycle(false, new Runnable() {
+                @Override public void run() {
+                    if (serviceActive) scheduleNext();
+                    else {
+                        stopForeground(false);
+                        stopSelf();
+                    }
+                }
+            });
         } else if (ACTION_TICK.equals(action)) {
-            runOneCycle(false);
-            if (serviceActive) scheduleNext();
+            runOneCycle(false, new Runnable() {
+                @Override public void run() {
+                    if (serviceActive) scheduleNext();
+                    else {
+                        stopForeground(false);
+                        stopSelf();
+                    }
+                }
+            });
         } else {
             if (serviceActive) {
                 // 启动时先立即跑一次（若 60 秒内刚成功过则只排下一次）
                 long lastOk = Prefs.get(this).getLong(Prefs.KEY_LAST_SUCCESS_AT, 0L);
                 if (System.currentTimeMillis() - lastOk > 60_000L) {
-                    runOneCycle(false);
+                    runOneCycle(false, null);
                 }
                 scheduleNext();
+            } else {
+                stopForeground(false);
+                stopSelf();
             }
         }
         return START_STICKY;
@@ -115,8 +140,15 @@ public class TokenService extends Service {
         notifyUiChanged();
     }
 
-    private void runOneCycle(boolean force) {
-        if (runningCycle) return;
+    private void runOneCycle(boolean force, final Runnable onComplete) {
+        if (runningCycle) {
+            if (onComplete != null) {
+                pendingCompletion = onComplete;
+                mainHandler.removeCallbacks(retryRunNow);
+                mainHandler.postDelayed(retryRunNow, 800);
+            }
+            return;
+        }
         runningCycle = true;
         updateNotification("正在本机生成图灵盾令牌...");
 
@@ -170,6 +202,13 @@ public class TokenService extends Service {
                     if (fWl != null) {
                         try { fWl.release(); } catch (Throwable ignore) {}
                     }
+                    if (onComplete != null) {
+                        mainHandler.post(new Runnable() {
+                            @Override public void run() {
+                                if (!destroyed) onComplete.run();
+                            }
+                        });
+                    }
                 }
             }
         }, "token-gen-cycle");
@@ -220,7 +259,10 @@ public class TokenService extends Service {
 
     @Override
     public void onDestroy() {
+        destroyed = true;
         serviceActive = false;
+        pendingCompletion = null;
+        mainHandler.removeCallbacks(retryRunNow);
         mainHandler.removeCallbacks(periodicTask);
         super.onDestroy();
     }
