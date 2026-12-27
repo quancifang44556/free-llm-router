@@ -186,7 +186,52 @@ export async function checkinActivity(
   }
 }
 
-/** 国内版签到允许单次重试的瞬时错误匹配规则（排除 11140 账号封禁）。 */
+/** 签到风控安全拦截匹配规则（如 WorkBuddy AI 2026-12-22 实测 `This check-in was blocked for security reasons.`，plugins#2845）。 */
+export const CHECKIN_SECURITY_BLOCKED_RE =
+  /blocked\s+for\s+security(?:\s+reasons)?|security\s+reasons|安全原因.{0,8}拦截|签到.{0,8}风控拦截/i
+
+const BEIJING_OFFSET_MS = 8 * 60 * 60 * 1000
+const ONE_DAY_MS = 24 * 60 * 60 * 1000
+
+/**
+ * 计算下一个北京时间次日 `00:00:00.000`（UTC+8）对应的 epoch ms。
+ *
+ * 边界行为与 Magpie `checkinRefused` 一致：
+ * - `2026-12-22T14:31:00+08:00` → `2026-12-22T16:00:00.000Z`（12-23 00:00+08）
+ * - `2026-12-22T23:59:59+08:00` → `2026-12-22T16:00:00.000Z`
+ * - `2026-12-23T00:00:00+08:00` → `2026-12-23T16:00:00.000Z`（12-24 00:00+08）
+ */
+export function nextBeijingMidnightMs(now = Date.now()): number {
+  return (Math.floor((now + BEIJING_OFFSET_MS) / ONE_DAY_MS) + 1) * ONE_DAY_MS - BEIJING_OFFSET_MS
+}
+
+/**
+ * 判断签到报错是否命中上游风控安全拦截（`blocked for security reasons` 等）。
+ *
+ * 命中后当日自动签到应熔断锁定至北京时间次日 00:00，避免每小时 cron 持续撞枪口；
+ * 手动触发仍允许显式重试。
+ */
+export function isCheckinSecurityBlockedError(errorOrText: unknown): boolean {
+  if (typeof errorOrText === 'string') {
+    return CHECKIN_SECURITY_BLOCKED_RE.test(errorOrText)
+  }
+  if (errorOrText instanceof UpstreamError) {
+    return CHECKIN_SECURITY_BLOCKED_RE.test(`${errorOrText.message}\n${errorOrText.detail}`)
+  }
+  if (errorOrText instanceof Error) {
+    const detail = (errorOrText as { detail?: unknown }).detail
+    const text = typeof detail === 'string' ? `${errorOrText.message}\n${detail}` : errorOrText.message
+    return CHECKIN_SECURITY_BLOCKED_RE.test(text)
+  }
+  if (errorOrText !== null && typeof errorOrText === 'object') {
+    const o = errorOrText as Record<string, unknown>
+    const parts = [o.text, o.message, o.msg, o.detail].filter((v): v is string => typeof v === 'string')
+    return parts.some((p) => CHECKIN_SECURITY_BLOCKED_RE.test(p))
+  }
+  return false
+}
+
+/** 国内版签到允许单次重试的瞬时错误匹配规则（排除 11140 账号封禁与安全风控拦截）。 */
 export const TRANSIENT_CHECKIN_ERROR_RE =
   /请求处理中|稍后重试|Temporary failure|HTTP 429|\b429\b|timeout|超时/i
 
@@ -201,7 +246,8 @@ export interface DailyCheckinOptions {
 /**
  * 判断签到错误是否为可安全单次重试的瞬时故障。
  *
- * ⚠️ 严格排除 `11140`（账号风控限制）：风控拒签时重试只会加深异常特征，必须立刻停手。
+ * ⚠️ 严格排除 `11140`（账号风控限制）与 `blocked for security`（安全风控拒签，即使包在 503/10000 里）：
+ * 风控拒签时重试只会加深异常特征，必须立刻停手并锁定至次日北京时间 00:00。
  */
 export function isTransientCheckinError(input: {
   httpStatus?: number
@@ -210,6 +256,7 @@ export function isTransientCheckinError(input: {
   text?: string
 }): boolean {
   if (input.code === 11140 || input.kind === 'request_illegal') return false
+  if (typeof input.text === 'string' && CHECKIN_SECURITY_BLOCKED_RE.test(input.text)) return false
   if (input.httpStatus === 429) return true
   return typeof input.text === 'string' && TRANSIENT_CHECKIN_ERROR_RE.test(input.text)
 }
@@ -311,13 +358,23 @@ export async function dailyCheckin(
     if (!res.ok) {
       const c = classify(res.httpStatus, res.raw)
       const effectiveCode = c.code ?? code
+      const fullText = `${msg}\n${c.msg}\n${res.raw}`
+      if (isCheckinSecurityBlockedError(fullText)) {
+        throw new UpstreamError({
+          kind: c.kind,
+          httpStatus: res.httpStatus,
+          code: effectiveCode,
+          message: `签到触发风控安全拦截（当日锁至北京时间次日 00:00）：${msg || c.msg || res.raw.slice(0, 120)}`,
+          detail: res.raw.slice(0, 400),
+        })
+      }
       if (
         attempt === 0 &&
         isTransientCheckinError({
           httpStatus: res.httpStatus,
           code: effectiveCode,
           kind: c.kind,
-          text: `${c.msg}\n${res.raw}`,
+          text: fullText,
         })
       ) {
         await waitBeforeRetry()

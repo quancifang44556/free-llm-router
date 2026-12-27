@@ -519,3 +519,123 @@ function mapModels(models: unknown[]): OpenAiModel[] {
   }
   return out
 }
+
+// ─────────────────── 国内版 DeepSeek 峰谷时段 & 免费 Token 窗提示 ───────────────────
+
+const MODEL_BEIJING_OFFSET_MS = 8 * 60 * 60 * 1000
+const MODEL_HOUR_MS = 60 * 60 * 1000
+const MODEL_DAY_MS = 24 * MODEL_HOUR_MS
+
+/** 国内版 DeepSeek 峰谷计费时段快照（北京时间 UTC+8）。 */
+export interface DeepseekPricingPeriod {
+  /** `peak` = 高峰原价时段；`offpeak` = 闲时谷段（5 折/低消耗窗口）。 */
+  period: 'peak' | 'offpeak'
+  label: string
+  badge: string
+  schedule: string
+  /** 下一次峰谷切换的 epoch ms（UTC）。 */
+  nextChangeAt: number
+}
+
+/** 免费模型独立 Token 额度窗口提示（用于 WorkBuddy AI 的免费模型）。 */
+export interface ModelFreeWindowHint {
+  /** 固定窗口长度（小时），如 `kimi-k3.2-flash` 为 `5`，`deepseek-v4.1-flash` 为 `24`。 */
+  windowHours: number
+  /** 社区实测估算上限（含 `cache_read`）。 */
+  estimatedTokens: number
+  /** 简洁展示文案。 */
+  label: string
+  /** 悬浮/详情说明。 */
+  hint: string
+}
+
+/** WorkBuddy AI `kimi-k3.2-flash` 5 小时免费窗口元数据（plugins#2953，实测 24.92M–25.62M / 5h）。 */
+export const KIMI_K32_FLASH_FREE_WINDOW: Readonly<ModelFreeWindowHint> = {
+  windowHours: 5,
+  estimatedTokens: 25_000_000,
+  label: '5h 免费窗 ~25M',
+  hint: 'WorkBuddy AI 免费模型独立限额：每 5 小时约 25M tokens（含 cache_read，按首个请求起算 5h 固定窗）',
+}
+
+/** WorkBuddy AI `deepseek-v4.1-flash` 24 小时免费窗口元数据（plugins#2877，实测 48.7M–50.5M / 24h）。 */
+export const WORKBUDDY_DEEPSEEK_FREE_WINDOW: Readonly<ModelFreeWindowHint> = {
+  windowHours: 24,
+  estimatedTokens: 50_000_000,
+  label: '24h 免费窗 ~50M',
+  hint: 'WorkBuddy AI 免费模型独立限额：每 24 小时约 50M tokens（含 cache_read，deepseek-v4.1-flash 与 -sg 共享）',
+}
+
+/** 是否为 DeepSeek 系列模型 ID（自动剥离 `provider/` 前缀）。 */
+export function isCnDeepseekModel(modelId: string): boolean {
+  const trimmed = modelId.trim()
+  const slash = trimmed.lastIndexOf('/')
+  const bare = (slash >= 0 ? trimmed.slice(slash + 1) : trimmed).trim().toLowerCase()
+  return bare.startsWith('deepseek-')
+}
+
+/**
+ * 计算北京时间当前是否处于国内版 DeepSeek 峰谷时段。
+ *
+ * - **高峰时段（`peak`）**：周一至周五 `09:00–12:00` 与 `14:00–18:00`（UTC+8）；
+ * - **闲时谷段（`offpeak`）**：工作日其余时段（`12:00–14:00`、`18:00–次日 09:00`）及周六周日全天。
+ */
+export function getCnDeepseekPricingPeriod(now = Date.now()): DeepseekPricingPeriod {
+  const cst = new Date(now + MODEL_BEIJING_OFFSET_MS)
+  const day = cst.getUTCDay() // 0=周日, 1..5=周一..周五, 6=周六
+  const hour = cst.getUTCHours()
+  const dayStartUtc = Math.floor((now + MODEL_BEIJING_OFFSET_MS) / MODEL_DAY_MS) * MODEL_DAY_MS - MODEL_BEIJING_OFFSET_MS
+  const isWeekday = day >= 1 && day <= 5
+  const isPeak = isWeekday && ((hour >= 9 && hour < 12) || (hour >= 14 && hour < 18))
+
+  let nextChangeAt: number
+  if (isPeak) {
+    nextChangeAt = dayStartUtc + (hour < 12 ? 12 : 18) * MODEL_HOUR_MS
+  } else if (isWeekday && hour < 9) {
+    nextChangeAt = dayStartUtc + 9 * MODEL_HOUR_MS
+  } else if (isWeekday && hour >= 12 && hour < 14) {
+    nextChangeAt = dayStartUtc + 14 * MODEL_HOUR_MS
+  } else {
+    // 工作日 >=18:00 或周末：找下一个工作日的 09:00 (UTC+8)
+    const daysToNextWeekday = day === 5 ? 3 : day === 6 ? 2 : 1
+    nextChangeAt = dayStartUtc + daysToNextWeekday * MODEL_DAY_MS + 9 * MODEL_HOUR_MS
+  }
+
+  return isPeak
+    ? {
+        period: 'peak',
+        label: '高峰时段',
+        badge: '峰时原价',
+        schedule: '工作日 09:00–12:00 / 14:00–18:00 (UTC+8)',
+        nextChangeAt,
+      }
+    : {
+        period: 'offpeak',
+        label: '闲时谷段',
+        badge: '谷时 5 折',
+        schedule: '工作日 09:00–12:00 / 14:00–18:00 外及周末全天 (UTC+8)',
+        nextChangeAt,
+      }
+}
+
+/**
+ * 获取 WorkBuddy AI 免费模型的独立 Token 窗口提示（不命中或为付费变体时返回 `undefined`）。
+ *
+ * - 国际版 `workbuddy` + `kimi-k3.2-flash`（免费，不含 `kimi-k3.2-flash-paid`）→ 5 小时 ~25M tokens；
+ * - 国际版 `workbuddy` + `deepseek-v4.1-flash` / `deepseek-v4.1-flash-sg`（免费）→ 24 小时 ~50M tokens。
+ */
+export function getWorkbuddyFreeWindowHint(
+  providerId: string,
+  modelId: string,
+  isFree?: boolean,
+): ModelFreeWindowHint | undefined {
+  if (providerId.trim().toLowerCase() !== 'workbuddy') return undefined
+  if (isFree === false) return undefined
+  const trimmed = modelId.trim()
+  const slash = trimmed.lastIndexOf('/')
+  const bare = (slash >= 0 ? trimmed.slice(slash + 1) : trimmed).trim().toLowerCase()
+  if (bare === 'kimi-k3.2-flash') return { ...KIMI_K32_FLASH_FREE_WINDOW }
+  if (bare === 'deepseek-v4.1-flash' || bare === 'deepseek-v4.1-flash-sg') {
+    return { ...WORKBUDDY_DEEPSEEK_FREE_WINDOW }
+  }
+  return undefined
+}

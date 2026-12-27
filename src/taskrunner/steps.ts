@@ -81,6 +81,8 @@ export interface RunContext {
   nickname: string
   /** 日志分组用的 realm。 */
   realm: string
+  /** 触发来源（`'cron'` 表示自动定时任务，`'manual'` 表示人工手动触发；缺省按 `'manual'` 处理）。 */
+  triggeredBy?: 'cron' | 'manual'
 }
 
 /**

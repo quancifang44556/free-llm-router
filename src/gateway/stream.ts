@@ -220,11 +220,118 @@ export function normalizeEmptyChoicesUsageFrame(rawData: string): string {
   return JSON.stringify(frame)
 }
 
-export function createFrameTranslator(): { translate: (rawData: string) => string } {
+/** 正文头部重复回显 `reasoning_content` 剥离的最小思考长度阈值（太短易误删正常正文，对齐 Magpie 0.2.79）。 */
+export const REASONING_ECHO_MIN_LEN = 16
+
+/** 思考缓存最大字节/字符上限（64 KiB），超过即放弃检测直接透传以守住内存与 10ms CPU 预算。 */
+export const REASONING_ECHO_MAX_LEN = 65_536
+
+/**
+ * 正文头部重复回显 `reasoning_content` 剥离状态机（对齐 Magpie `echoText`，commit `05537dee`）。
+ *
+ * WorkBuddy 的 DeepSeek 系列端点会间歇把当轮已下发的 `reasoning_content` 原样（或连续两遍）
+ * 回显在 `content` 开头，有时直接粘连在真实正文前且无分隔符。
+ *
+ * 状态流转：
+ * - `init`：累积思考片段（不超过 {@link REASONING_ECHO_MAX_LEN}）；首段正文到达时进入判定；
+ * - `hold`：暂存疑似与思考前缀重合的正文，命中完整回显则循环剥离（支持 1× / 2× / N× 与前导空白）；
+ * - `pass`：一旦确认不再匹配回显即永久透传（O(1) 零开销，不拖慢长流）。
+ * - `end()`：流结束/遇到工具调用/finish_reason 时把未满整段的真前缀原样吐出，绝不误吞正常短回复。
+ */
+export interface ReasoningEchoStripper {
+  reason(piece: string): void
+  push(text: string): string
+  end(): string
+  isPassed(): boolean
+  readonly stripped: number
+}
+
+export function createReasoningEchoStripper(): ReasoningEchoStripper {
+  let reasoning = ''
+  let target = ''
+  let buf = ''
+  let state: 'init' | 'hold' | 'pass' = 'init'
+  let capped = false
+  let stripped = 0
+
+  return {
+    reason(piece: string): void {
+      if (state !== 'init' || capped || typeof piece !== 'string' || piece === '') return
+      if (reasoning.length + piece.length > REASONING_ECHO_MAX_LEN) {
+        capped = true
+        return
+      }
+      reasoning += piece
+    },
+    push(text: string): string {
+      if (typeof text !== 'string' || text === '') return ''
+      if (state === 'pass') return text
+      if (state === 'init') {
+        target = reasoning.trim()
+        if (capped || target.length < REASONING_ECHO_MIN_LEN) {
+          state = 'pass'
+          return text
+        }
+        state = 'hold'
+      }
+      buf += text
+      for (;;) {
+        const rest = buf.trimStart()
+        if (rest === '') return ''
+        if (rest.startsWith(target)) {
+          stripped += 1
+          buf = rest.slice(target.length)
+          continue
+        }
+        if (target.startsWith(rest)) return ''
+        state = 'pass'
+        const out = stripped > 0 ? rest : buf
+        buf = ''
+        return out
+      }
+    },
+    end(): string {
+      if (state !== 'hold') return ''
+      state = 'pass'
+      const out = stripped > 0 ? buf.trimStart() : buf
+      buf = ''
+      return out
+    },
+    isPassed(): boolean {
+      return state === 'pass'
+    },
+    get stripped(): number {
+      return stripped
+    },
+  }
+}
+
+/** 非流式便捷函数：剥离正文开头重复回显的 `reasoning_content`（未命中原样返回）。 */
+export function stripReasoningEchoPrefix(reasoning: string, content: string): string {
+  if (content === '' || reasoning.trim().length < REASONING_ECHO_MIN_LEN) return content
+  const stripper = createReasoningEchoStripper()
+  stripper.reason(reasoning)
+  const out = stripper.push(content) + stripper.end()
+  return stripper.stripped > 0 ? out : content
+}
+
+function hasFilledDeltaValue(v: unknown): boolean {
+  if (v === null || v === undefined || v === '') return false
+  if (Array.isArray(v)) return v.length > 0
+  if (typeof v === 'object') return Object.keys(v as Record<string, unknown>).length > 0
+  return true
+}
+
+export function createFrameTranslator(): { translate: (rawData: string) => string; flush: () => string } {
   // `undefined` = 还没遇到首帧；`true`/`false` = 已决定整条流的策略。
   let normalize: boolean | undefined
   // 首帧**学到的**空值字面量（见 `learnEmptyRun`）：后续帧用它做定点替换，快 5 倍。
   let learned: string | undefined
+  // 正文头部重复回显 reasoning_content 剥离器（命中非回显正文首帧即切 pass，后续零 JSON.parse 开销）。
+  const echoStripper = createReasoningEchoStripper()
+  let lastId = ''
+  let lastCreated = 0
+  let lastModel = ''
 
   return {
     translate(rawData: string): string {
@@ -238,8 +345,85 @@ export function createFrameTranslator(): { translate: (rawData: string) => strin
         normalize = true
         learned = learnEmptyRun(rawData)
       }
-      const out = normalize ? dropEmptyFields(rawData, learned) : rawData
-      return `data: ${normalizeEmptyChoicesUsageFrame(out)}\n\n`
+      const out = normalizeEmptyChoicesUsageFrame(normalize ? dropEmptyFields(rawData, learned) : rawData)
+
+      // 极速短路：状态机已切 pass（绝大多数帧都在此直接返回，零 JSON.parse，守住 10ms CPU 预算）。
+      if (echoStripper.isPassed()) {
+        return `data: ${out}\n\n`
+      }
+
+      // 仅在仍处于 init/hold 期间解析该帧以采集 reasoning 并检测正文首部回显。
+      let parsed: unknown
+      try {
+        parsed = JSON.parse(out)
+      } catch {
+        return `data: ${out}\n\n`
+      }
+      if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        return `data: ${out}\n\n`
+      }
+      const frame = parsed as Record<string, unknown>
+      if (typeof frame['id'] === 'string' && frame['id'] !== '') lastId = frame['id']
+      if (typeof frame['created'] === 'number' && Number.isFinite(frame['created'])) lastCreated = frame['created']
+      if (typeof frame['model'] === 'string' && frame['model'] !== '') lastModel = frame['model']
+
+      const choices = frame['choices']
+      if (!Array.isArray(choices) || choices.length !== 1) {
+        return `data: ${out}\n\n`
+      }
+      const choice = choices[0]
+      if (choice === null || typeof choice !== 'object' || Array.isArray(choice)) {
+        return `data: ${out}\n\n`
+      }
+      const c = choice as Record<string, unknown>
+      const delta = c['delta']
+      const d = delta !== null && typeof delta === 'object' && !Array.isArray(delta)
+        ? (delta as Record<string, unknown>)
+        : undefined
+
+      const r =
+        d !== undefined && typeof d['reasoning_content'] === 'string' && d['reasoning_content'] !== ''
+          ? d['reasoning_content']
+          : d !== undefined && typeof d['reasoning'] === 'string' && d['reasoning'] !== ''
+            ? d['reasoning']
+            : ''
+      if (r !== '') echoStripper.reason(r)
+
+      const finish = c['finish_reason']
+      const hasFinish = finish !== null && finish !== undefined && finish !== ''
+      const hasTools = d !== undefined && hasFilledDeltaValue(d['tool_calls'])
+      const hadContent = d !== undefined && typeof d['content'] === 'string' && d['content'] !== ''
+
+      let said = hadContent ? echoStripper.push(d['content'] as string) : ''
+      if (hasFinish || hasTools) said += echoStripper.end()
+
+      if (!hadContent && said === '') return `data: ${out}\n\n`
+      if (hadContent && said === d!['content']) return `data: ${out}\n\n`
+
+      const targetDelta = d ?? ((c['delta'] = {}) as Record<string, unknown>)
+      targetDelta['content'] = said
+      if (said === '') {
+        const hasOtherDelta = Object.keys(targetDelta).some(
+          (k) => k !== 'role' && k !== 'content' && hasFilledDeltaValue(targetDelta[k]),
+        )
+        if (!hasOtherDelta && !hasFinish && !hasFilledDeltaValue(frame['usage']) && !hasFilledDeltaValue(c['logprobs'])) {
+          return ''
+        }
+      }
+      return `data: ${JSON.stringify(frame)}\n\n`
+    },
+
+    flush(): string {
+      const left = echoStripper.end()
+      if (left === '') return ''
+      const payload: Record<string, unknown> = {
+        ...(lastId !== '' ? { id: lastId } : {}),
+        object: 'chat.completion.chunk',
+        ...(lastCreated > 0 ? { created: lastCreated } : {}),
+        ...(lastModel !== '' ? { model: lastModel } : {}),
+        choices: [{ index: 0, delta: { content: left }, finish_reason: null }],
+      }
+      return `data: ${JSON.stringify(payload)}\n\n`
     },
   }
 }
@@ -896,7 +1080,7 @@ export function aggregateSse(
     }
   }
 
-  choice.message.content = content
+  choice.message.content = reasoning !== '' ? stripReasoningEchoPrefix(reasoning, content) : content
   if (reasoning !== '') choice.message.reasoning_content = reasoning
   if (toolCalls.length > 0) choice.message.tool_calls = toolCalls
   // ⚠️ 只在**真拿到值**时才挂字段（与 `normalizeFrame` 对 delta 的同一口径：

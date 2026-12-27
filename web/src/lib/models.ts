@@ -17,6 +17,21 @@ export interface GatewayModel {
   /** 上游明确列出的思考档位（如 `['low','high','max']`）。 */
   reasoning_efforts?: string[]
   reasoning_default_effort?: string
+  /** 国内版 DeepSeek 峰谷时段标识（UTC+8）。 */
+  pricing_period?: {
+    period: 'peak' | 'offpeak'
+    label: string
+    badge: string
+    schedule: string
+    next_change_at: number
+  }
+  /** 国际版免费模型独立 Token 额度窗口提示（如 kimi-k3.2-flash 5h ~25M）。 */
+  free_window?: {
+    window_hours: number
+    estimated_tokens: number
+    label: string
+    hint: string
+  }
 }
 
 interface BuiltinModel {

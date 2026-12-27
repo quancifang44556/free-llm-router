@@ -400,24 +400,41 @@ export async function refreshCredential(input: {
     })
   }
 
-  // 终态：refresh token 本身失效或被吊销（invalid_grant / revoked）→ 停止重试
-  const isRevoked = /invalid_grant|revoked|refresh_token_expired/i.test(`${msg} ${res.raw}`)
-  const isTerminal =
-    isRevoked ||
-    res.httpStatus === 401 ||
-    res.httpStatus === 403 ||
-    code === 401 ||
-    code === 403 ||
-    /expired|invalid/i.test(msg)
+  // 终态判据精细化（对齐 Magpie workbuddy 0.2.89，plugins#2156）：
+  // 12153 是 WorkBuddy 所有续期失败的通用包裹码，上游瞬时故障（如 idsvc context deadline exceeded）
+  // 也会返回 HTTP 401/500 + code=12153。**仅**明确含 `invalid_grant` / `revoked` / `refresh_token_expired`
+  // 才属于不可逆吊销终态；其余非吊销 12153/10000 或未说明吊销的 401/403 一律标为 `refresh_unsure`，
+  // 交由上层走 1/2/4/8/16 分钟指数退避，连续多次仍失败才标待重登，避免瞬时抖动一棍子把好号打死。
+  const rawCombined = `${msg} ${res.raw}`
+  const isRevoked =
+    /invalid_grant|refresh_token_expired/i.test(rawCombined) ||
+    ((code === 12153 || res.httpStatus === 401 || res.httpStatus === 403) && /revoked/i.test(rawCombined))
 
-  if (isTerminal) {
+  if (isRevoked) {
     throw new UpstreamError({
       kind: 'auth_error',
       httpStatus: res.httpStatus,
       code: typeof code === 'number' ? code : undefined,
-      message: isRevoked
-        ? `refresh_revoked: refreshToken 已被吊销（常见原因：多端并发刷新或异地重新登录），账号已标记为不可续期，请重新登录：${msg || res.raw.slice(0, 120)}`
-        : `refreshToken 已失效，需要重新登录：${msg || res.raw.slice(0, 120)}`,
+      message: `refresh_revoked: refreshToken 已被吊销（常见原因：多端并发刷新或异地重新登录），账号已标记为不可续期，请重新登录：${msg || res.raw.slice(0, 120)}`,
+      detail: res.raw.slice(0, 400),
+    })
+  }
+
+  // 非吊销的 12153 / 10000 或非 5xx/408/425/429 的 4xx 拒收：归为可退避重试的 `refresh_unsure`
+  const isUnsureCode = code === 12153 || code === 10000
+  const isUnsureStatus =
+    !res.ok &&
+    res.httpStatus >= 400 &&
+    res.httpStatus < 500 &&
+    res.httpStatus !== 408 &&
+    res.httpStatus !== 425 &&
+    res.httpStatus !== 429
+  if (isUnsureCode || isUnsureStatus || code === 401 || code === 403) {
+    throw new UpstreamError({
+      kind: 'auth_error',
+      httpStatus: res.httpStatus,
+      code: typeof code === 'number' ? code : undefined,
+      message: `refresh_unsure: 上游暂拒续期（非吊销，稍后退避重试）：${msg || res.raw.slice(0, 120)}`,
       detail: res.raw.slice(0, 400),
     })
   }
@@ -468,14 +485,155 @@ export function needsRefresh(expiresAt: number, now: number): boolean {
 
 /**
  * 判断续期错误是否属于明确的 refresh token 吊销/不可续期终态（`invalid_grant` / `revoked`）。
- * 命中后后台保活应持久化标记 `nonRenewable` 并停止每小时无效重试。
+ * 命中后后台保活应立即持久化标记 `nonRenewable` + `refreshRevoked` 并停止无效重试。
+ *
+ * ⚠️ 严格收窄：WorkBuddy 的 `code=12153` 只要文案不含 `invalid_grant` / `revoked`
+ *（如 `refresh_unsure: ... context deadline exceeded`），**绝不**返回 true，
+ * 而是交给 {@link isRefreshUnsureError} 走指数退避。
  */
 export function isRefreshRevokedError(error: unknown): boolean {
   const text =
     error instanceof Error
       ? `${error.message} ${String((error as { detail?: unknown }).detail ?? '')}`
       : String(error ?? '')
-  return /invalid_grant|refresh_revoked|refresh[_ ]token[_ ]revoked|token has been revoked|refresh_token_expired|refreshToken 已被吊销|refresh[_ ]?token\s*已失效|refreshToken\s*已失效/i.test(
+  if (/refresh_unsure:/i.test(text) && !/invalid_grant|revoked|refresh_token_expired/i.test(text)) {
+    return false
+  }
+  return /invalid_grant|refresh_revoked|refresh[_ ]token[_ ]revoked|token has been revoked|refresh_token_expired|refreshToken 已被吊销|refresh_token\s*已失效/i.test(
     text,
   )
+}
+
+/**
+ * 判断续期错误是否属于「非吊销瞬时拒收」（对齐 Magpie `signInUnsure`）。
+ *
+ * 覆盖：
+ * - WorkBuddy `refresh_unsure:`（含无吊销文案的 `12153` / `10000` / 4xx 拒收）；
+ * - 带 `code === 12153` 或 `code === 10000` 且非 `invalid_grant`/`revoked` 的 `UpstreamError`。
+ * 排除：网络中断、429、5xx（由普通重试处理）、缺少 refreshToken 的显式错误。
+ */
+export function isRefreshUnsureError(error: unknown): boolean {
+  if (isRefreshRevokedError(error)) return false
+  const text =
+    error instanceof Error
+      ? `${error.message} ${String((error as { detail?: unknown }).detail ?? '')}`
+      : String(error ?? '')
+  if (/没有\s*refreshToken/i.test(text)) return false
+  if (/refresh_unsure:/i.test(text)) return true
+  if (error instanceof UpstreamError) {
+    if (error.code === 12153 || error.code === 10000) return true
+    if (
+      error.kind === 'auth_error' &&
+      error.httpStatus >= 400 &&
+      error.httpStatus < 500 &&
+      error.httpStatus !== 408 &&
+      error.httpStatus !== 425 &&
+      error.httpStatus !== 429
+    ) {
+      return true
+    }
+  }
+  return false
+}
+
+/** 非吊销续期失败 / 刚续期后偶发 401 的指数退避阶梯：1 / 2 / 4 / 8 / 16 分钟（对齐 Magpie 0.2.89/0.2.90）。 */
+export const REFRESH_BACKOFF_STEPS_MS: readonly number[] = [
+  1 * 60_000,
+  2 * 60_000,
+  4 * 60_000,
+  8 * 60_000,
+  16 * 60_000,
+]
+
+/** 退避最大单步等待上限（30 分钟，兜底防超界）。 */
+export const REFRESH_BACKOFF_MAX_MS = 30 * 60_000
+
+/** 同一原因连续失败达此次数（历经 1+2+4+8+16=31 分钟后第 6 次）才标记待重登。 */
+export const REFRESH_UNSURE_SAME_LIMIT = 6
+
+/** 变化文案累计连续失败达此次数才标记待重登。 */
+export const REFRESH_UNSURE_TOTAL_LIMIT = 12
+
+/** 计算第 `streak` 次失败（1-based）后的退避等待毫秒数：1/2/4/8/16 分钟（上限 30 分钟）。 */
+export function computeRefreshBackoffWaitMs(streak: number): number {
+  const idx = Math.max(1, Math.floor(streak)) - 1
+  if (idx < REFRESH_BACKOFF_STEPS_MS.length) {
+    return REFRESH_BACKOFF_STEPS_MS[idx]!
+  }
+  return Math.min(60_000 * 2 ** idx, REFRESH_BACKOFF_MAX_MS)
+}
+
+/** 归一化失败文案指纹（去掉随机 request id / 十六进制串 / 数字，使同一类错误能正确累加）。 */
+export function normalizeRefreshErrorSignature(reason: string): string {
+  return reason
+    .toLowerCase()
+    .replace(/[0-9a-f-]*\d[0-9a-f-]*/g, '#')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 160)
+}
+
+export interface RefreshBackoffSnapshot {
+  streak: number
+  sameStreak: number
+  signature: string
+  backoffUntil: number
+  kind?: 'unsure_refresh' | 'post_refresh_401'
+}
+
+export interface RefreshBackoffStepResult extends RefreshBackoffSnapshot {
+  /** 本次是否命中已有退避窗而被去重（未推进计数、不重复触发）。 */
+  deduped: boolean
+  /** 本次计算的退避等待毫秒数（已标待重登时为 0）。 */
+  waitMs: number
+  /** 是否达到阈值，应当标记 `needsRelogin = true`（非 `refreshRevoked`，后续成功可自动摘帽）。 */
+  shouldMarkRelogin: boolean
+}
+
+/**
+ * 推进一次「非吊销 12153 / 刚续期后偶发 401」指数退避状态机（纯函数）。
+ *
+ * - 退避窗口内并发撞上的失败只记一次（`deduped: true`），避免 8 个并发请求瞬间把计数打满；
+ * - 第 1~5 次分别退避 1 / 2 / 4 / 8 / 16 分钟，`shouldMarkRelogin = false`；
+ * - 同文案第 6 次（或不同文案累计第 12 次）返回 `shouldMarkRelogin = true`。
+ */
+export function advanceRefreshBackoff(
+  prev: Partial<RefreshBackoffSnapshot> | undefined,
+  input: { now: number; kind: 'unsure_refresh' | 'post_refresh_401'; reason: string },
+): RefreshBackoffStepResult {
+  const prevUntil = typeof prev?.backoffUntil === 'number' && Number.isFinite(prev.backoffUntil) ? prev.backoffUntil : 0
+  const prevStreak = typeof prev?.streak === 'number' && Number.isFinite(prev.streak) && prev.streak > 0 ? Math.floor(prev.streak) : 0
+  const prevSame = typeof prev?.sameStreak === 'number' && Number.isFinite(prev.sameStreak) && prev.sameStreak > 0 ? Math.floor(prev.sameStreak) : 0
+  const prevSig = typeof prev?.signature === 'string' ? prev.signature : ''
+
+  if (prevUntil > input.now && prevStreak > 0) {
+    return {
+      streak: prevStreak,
+      sameStreak: prevSame,
+      signature: prevSig,
+      backoffUntil: prevUntil,
+      kind: prev?.kind ?? input.kind,
+      deduped: true,
+      waitMs: Math.max(0, prevUntil - input.now),
+      shouldMarkRelogin: false,
+    }
+  }
+
+  const sig = normalizeRefreshErrorSignature(`${input.kind}:${input.reason}`)
+  const streak = prevStreak + 1
+  const sameStreak = prevSig !== '' && prevSig === sig ? prevSame + 1 : 1
+  const shouldMarkRelogin =
+    sameStreak >= REFRESH_UNSURE_SAME_LIMIT || streak >= REFRESH_UNSURE_TOTAL_LIMIT
+  const waitMs = shouldMarkRelogin ? 0 : computeRefreshBackoffWaitMs(streak)
+
+  return {
+    streak,
+    sameStreak,
+    signature: sig,
+    backoffUntil: shouldMarkRelogin ? 0 : input.now + waitMs,
+    kind: input.kind,
+    deduped: false,
+    waitMs,
+    shouldMarkRelogin,
+  }
 }

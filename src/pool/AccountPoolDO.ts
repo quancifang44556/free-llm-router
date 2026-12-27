@@ -42,6 +42,8 @@ import {
   type CustomAggregateGroup,
 } from '../gateway/aggregate.js'
 import { appendBalanceSample, detectBurnRate } from './burn-rate.js'
+import { advanceRefreshBackoff } from '../upstream/auth.js'
+import { nextBeijingMidnightMs } from '../upstream/checkin.js'
 import {
   type AccountState,
   type RestrictionGateState,
@@ -1981,6 +1983,31 @@ export class AccountPoolDO extends DurableObject<Env> {
     state.sessionDeadFails = 0
     state.consecutiveFails = 0
     state.degradeUntil = 0
+    // 正常请求成功自动清理续期瞬时失败/刚续期 401 退避状态；
+    // 若此前仅因非吊销连续超限被标待重登（refreshRevoked !== true），一并自动摘帽恢复健康！
+    // 若已被上游明确吊销（refreshRevoked === true），在途请求回 200 不得摘帽（对齐 Magpie 0.2.90）。
+    state.authFailStreak = 0
+    delete state.refreshFailStreak
+    delete state.refreshFailSameStreak
+    delete state.refreshFailSignature
+    delete state.refreshBackoffUntil
+    delete state.refreshBackoffKind
+    if (state.refreshRevoked !== true) {
+      const prevReloginReason = state.reloginReason ?? ''
+      if (state.needsRelogin === true || state.reloginReason !== undefined || state.nonRenewable === true) {
+        delete state.needsRelogin
+        delete state.reloginReason
+        delete state.nonRenewable
+        delete state.lastAuthError
+        delete state.lastAuthErrorAt
+        if (!state.disabled && (state.reason === prevReloginReason || state.reason.includes('重新登录'))) {
+          state.reason = ''
+        }
+      } else {
+        delete state.lastAuthError
+        delete state.lastAuthErrorAt
+      }
+    }
 
     if (usage !== undefined) {
       state.tokenUsage.input += usage.input
@@ -2199,6 +2226,13 @@ export class AccountPoolDO extends DurableObject<Env> {
     delete state.refreshRevoked
     delete state.lastAuthError
     delete state.lastAuthErrorAt
+    delete state.refreshFailStreak
+    delete state.refreshFailSameStreak
+    delete state.refreshFailSignature
+    delete state.refreshBackoffUntil
+    delete state.refreshBackoffKind
+    delete state.checkinBlockedUntil
+    delete state.checkinBlockedReason
     state.authFailStreak = 0
     // ⚠️ **必须一起清空采样历史**：revive 的语义是「人工判定这个号是好的，解冻」。
     // 若不清，上一轮触发熔断前的高消耗采样仍在观察窗口内（默认 1 小时），
@@ -2299,7 +2333,112 @@ export class AccountPoolDO extends DurableObject<Env> {
     const state = this.readState(uid)
     if (state === undefined) return
     state.lastCheckinDay = cstDay(now)
+    delete state.checkinBlockedUntil
+    delete state.checkinBlockedReason
     writeAccount(this.ctx.storage.sql, state.uid, state.realm, JSON.stringify(state), now)
+  }
+
+  /**
+   * 记录「今日签到触发风控安全拦截（如 `blocked for security reasons`）」，
+   * 将该账号的自动定时签到锁定至下一个北京时间次日 `00:00`，避免每小时 cron 重复撞枪口。
+   * 手动触发签到仍允许显式重试；若后续签到成功，`noteCheckinDone` 会自动解锁。
+   */
+  async noteCheckinSecurityBlocked(uid: string, now: number, reason?: string): Promise<number> {
+    const state = this.readState(uid)
+    const until = nextBeijingMidnightMs(now)
+    if (state === undefined) return until
+    state.checkinBlockedUntil = until
+    if (typeof reason === 'string' && reason.trim() !== '') {
+      state.checkinBlockedReason = reason.trim().slice(0, 200)
+    }
+    writeAccount(this.ctx.storage.sql, state.uid, state.realm, JSON.stringify(state), now)
+    return until
+  }
+
+  /**
+   * 记录一次「非吊销 12153 续期失败」或「刚续期后偶发 401」（对齐 Magpie 0.2.89/0.2.90）。
+   *
+   * - 指数退避阶梯：1 / 2 / 4 / 8 / 16 分钟，退避窗内并发撞上只记一次；
+   * - 前 5 次仅记录退避窗与诊断文案，绝不立即标 `needsRelogin` / `nonRenewable` / `disabled`；
+   * - 仅同文案连续 6 次（或变化文案累计 12 次）才标 `needsRelogin = true`（不设 `refreshRevoked`），
+   *   后续一旦正常请求成功可由 `noteSuccess` / `noteAuthSuccess` 自动摘帽恢复。
+   */
+  async noteRefreshTransientFailure(
+    uid: string,
+    now: number,
+    input: { kind: 'unsure_refresh' | 'post_refresh_401'; reason: string },
+  ): Promise<{
+    streak: number
+    sameStreak: number
+    backoffUntil: number
+    waitMs: number
+    markedRelogin: boolean
+    deduped: boolean
+  }> {
+    const state = this.readState(uid)
+    if (state === undefined) {
+      return { streak: 0, sameStreak: 0, backoffUntil: 0, waitMs: 0, markedRelogin: false, deduped: false }
+    }
+    const step = advanceRefreshBackoff(
+      {
+        streak: state.refreshFailStreak ?? 0,
+        sameStreak: state.refreshFailSameStreak ?? 0,
+        signature: state.refreshFailSignature ?? '',
+        backoffUntil: state.refreshBackoffUntil ?? 0,
+        kind: state.refreshBackoffKind,
+      },
+      { now, kind: input.kind, reason: input.reason },
+    )
+    if (step.deduped) {
+      return {
+        streak: step.streak,
+        sameStreak: step.sameStreak,
+        backoffUntil: step.backoffUntil,
+        waitMs: step.waitMs,
+        markedRelogin: false,
+        deduped: true,
+      }
+    }
+
+    const cleanReason = input.reason.trim().slice(0, 500)
+    state.refreshFailStreak = step.streak
+    state.refreshFailSameStreak = step.sameStreak
+    state.refreshFailSignature = step.signature
+    state.refreshBackoffKind = input.kind
+    state.lastAuthError = cleanReason
+    state.lastAuthErrorAt = now
+    state.lastErr = now
+
+    if (step.shouldMarkRelogin) {
+      delete state.refreshBackoffUntil
+      const reloginMsg =
+        input.kind === 'post_refresh_401'
+          ? `刚续期后连续 ${step.streak} 次仍返回 401，暂标待重登（请求恢复后将自动摘帽）：${cleanReason}`
+          : `续期连续 ${step.streak} 次遭遇非吊销异常，暂标待重登（请求恢复后将自动摘帽）：${cleanReason}`
+      state.needsRelogin = true
+      state.reloginReason = reloginMsg.slice(0, 500)
+      if (!state.disabled) state.reason = state.reloginReason
+    } else {
+      state.refreshBackoffUntil = step.backoffUntil
+    }
+
+    writeAccount(this.ctx.storage.sql, state.uid, state.realm, JSON.stringify(state), now)
+    return {
+      streak: step.streak,
+      sameStreak: step.sameStreak,
+      backoffUntil: step.backoffUntil,
+      waitMs: step.waitMs,
+      markedRelogin: step.shouldMarkRelogin,
+      deduped: false,
+    }
+  }
+
+  /** 查询账号当前是否处于非吊销续期/刚续期 401 退避窗口内。 */
+  async isRefreshBackoffActive(uid: string, now: number): Promise<{ active: boolean; until: number; streak: number }> {
+    const state = this.readState(uid)
+    if (state === undefined) return { active: false, until: 0, streak: 0 }
+    const until = state.refreshBackoffUntil ?? 0
+    return { active: until > now, until, streak: state.refreshFailStreak ?? 0 }
   }
 
   /**
@@ -2368,6 +2507,13 @@ export class AccountPoolDO extends DurableObject<Env> {
       delete state.reloginReason
       delete state.nonRenewable
       delete state.refreshRevoked
+      delete state.refreshFailStreak
+      delete state.refreshFailSameStreak
+      delete state.refreshFailSignature
+      delete state.refreshBackoffUntil
+      delete state.refreshBackoffKind
+      delete state.checkinBlockedUntil
+      delete state.checkinBlockedReason
       state.authFailStreak = 0
     }
     writeAccount(this.ctx.storage.sql, state.uid, state.realm, JSON.stringify(state), now)
@@ -2415,6 +2561,8 @@ export class AccountPoolDO extends DurableObject<Env> {
       state.nonRenewable !== true &&
       state.refreshRevoked !== true &&
       state.lastAuthError === undefined &&
+      state.refreshFailStreak === undefined &&
+      state.refreshBackoffUntil === undefined &&
       state.authFailStreak === 0
     ) {
       return false
@@ -2426,6 +2574,11 @@ export class AccountPoolDO extends DurableObject<Env> {
     delete state.refreshRevoked
     delete state.lastAuthError
     delete state.lastAuthErrorAt
+    delete state.refreshFailStreak
+    delete state.refreshFailSameStreak
+    delete state.refreshFailSignature
+    delete state.refreshBackoffUntil
+    delete state.refreshBackoffKind
     state.authFailStreak = 0
     if (!state.disabled && (state.reason === prevReloginReason || state.reason.includes('重新登录'))) {
       state.reason = ''
@@ -2500,12 +2653,14 @@ export class AccountPoolDO extends DurableObject<Env> {
         state.isPaid = inferredPaid
         stateChanged = true
       }
-      // 凭据刷新成功或重新登录导入新凭据时，自动清除 needsRelogin / nonRenewable / refreshRevoked 与鉴权连败计数（绝不解除手动 disabled！）
+      // 凭据刷新成功或重新登录导入新凭据时，自动清除 needsRelogin / nonRenewable / refreshRevoked / 续期退避与鉴权连败计数（绝不解除手动 disabled！）
       if (
         state.needsRelogin === true ||
         state.reloginReason !== undefined ||
         state.nonRenewable === true ||
         state.refreshRevoked === true ||
+        state.refreshFailStreak !== undefined ||
+        state.refreshBackoffUntil !== undefined ||
         state.authFailStreak !== 0
       ) {
         const prevReloginReason = state.reloginReason ?? ''
@@ -2515,6 +2670,11 @@ export class AccountPoolDO extends DurableObject<Env> {
         delete state.refreshRevoked
         delete state.lastAuthError
         delete state.lastAuthErrorAt
+        delete state.refreshFailStreak
+        delete state.refreshFailSameStreak
+        delete state.refreshFailSignature
+        delete state.refreshBackoffUntil
+        delete state.refreshBackoffKind
         state.authFailStreak = 0
         if (!state.disabled && (state.reason === prevReloginReason || state.reason.includes('重新登录'))) {
           state.reason = ''
@@ -2584,13 +2744,28 @@ export class AccountPoolDO extends DurableObject<Env> {
   async noteAuthSuccess(uid: string): Promise<void> {
     const state = this.readState(uid)
     if (state === undefined) return
-    if (state.authFailStreak === 0 && state.needsRelogin !== true && state.reloginReason === undefined) return
+    const hasBackoff =
+      state.refreshFailStreak !== undefined ||
+      state.refreshBackoffUntil !== undefined ||
+      state.refreshFailSignature !== undefined
+    const canClearRelogin = state.refreshRevoked !== true && (state.needsRelogin === true || state.reloginReason !== undefined || state.nonRenewable === true)
+    if (state.authFailStreak === 0 && !hasBackoff && !canClearRelogin && state.lastAuthError === undefined) return
     const prevReloginReason = state.reloginReason ?? ''
     state.authFailStreak = 0
-    delete state.needsRelogin
-    delete state.reloginReason
-    if (!state.disabled && (state.reason === prevReloginReason || state.reason.includes('重新登录'))) {
-      state.reason = ''
+    delete state.refreshFailStreak
+    delete state.refreshFailSameStreak
+    delete state.refreshFailSignature
+    delete state.refreshBackoffUntil
+    delete state.refreshBackoffKind
+    if (state.refreshRevoked !== true) {
+      delete state.needsRelogin
+      delete state.reloginReason
+      delete state.nonRenewable
+      delete state.lastAuthError
+      delete state.lastAuthErrorAt
+      if (!state.disabled && (state.reason === prevReloginReason || state.reason.includes('重新登录'))) {
+        state.reason = ''
+      }
     }
     writeAccount(this.ctx.storage.sql, state.uid, state.realm, JSON.stringify(state), Date.now())
   }

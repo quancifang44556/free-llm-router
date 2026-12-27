@@ -250,6 +250,7 @@ export const CANONICAL_NAMES: Readonly<Record<string, string>> = {
   'kimi-k3': 'Kimi K3',
   'kimi-k3-1': 'Kimi K3.1',
   'kimi-k3-1-pro': 'Kimi K3.1 Pro',
+  'kimi-k3-2-flash': 'Kimi K3.2 Flash',
   'kimi-k2-8-preview': 'Kimi K2.8 Preview',
   'kimi-k2-7': 'Kimi K2.7',
   'kimi-k2-7-code': 'Kimi K2.7 Code',
