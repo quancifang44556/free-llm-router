@@ -15,6 +15,17 @@ export interface Provider {
   }
 }
 
+export interface AccountEgressSummary {
+  target: string
+  fallbackDirect: boolean
+  effectiveSource: 'account' | 'provider' | 'env' | 'direct'
+  effectiveNodeId: string
+  effectiveLabel: string
+  effectiveIp?: string
+  effectiveLocation?: string
+  unavailable?: boolean
+}
+
 export interface Account {
   uid: string
   realm: Realm
@@ -50,6 +61,7 @@ export interface Account {
   accessTokenLeftSeconds?: number
   isPaid?: boolean
   modelCooldowns: { model: string; until: number }[]
+  egress?: AccountEgressSummary
 }
 
 export interface PoolCounts {

@@ -27,6 +27,7 @@ import { useEffect, useMemo, useState, type ReactNode } from 'react'
 import { toast } from 'sonner'
 import { PageHeader } from '@/components/layout/PageHeader'
 import { AggregateOrderCard } from '@/components/AggregateOrderCard'
+import { EgressPoolCard } from '@/components/EgressPoolCard'
 import { SystemUpdateCard } from '@/components/SystemUpdateCard'
 import { useHashParam } from '@/lib/router'
 import { Badge } from '@/components/ui/badge'
@@ -139,6 +140,12 @@ export function ConfigPage() {
         group: 'routing',
         keywords: '统一模型映射 出口感知别名 unified-models alias 别名 映射 claude sonnet opus deepseek glm buddy workbuddy codearts modelscope 国内版 国际版',
         render: () => <UnifiedModelsCard />,
+      },
+      {
+        id: 'egress-proxy-pool',
+        group: 'routing',
+        keywords: '出口代理池 代理节点 出口 ip 独立出口 socks5 socks5h http https proxy egress 按账号 绑定 测速 fail-closed clash 住宅代理',
+        render: () => <EgressPoolCard />,
       },
       {
         id: 'automation-schedule',

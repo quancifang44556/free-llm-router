@@ -33,6 +33,8 @@
 
 import { DurableObject } from 'cloudflare:workers'
 import type { Env } from '../env.js'
+import { runWithEgressContext } from '../gateway/egress.js'
+import { DEFAULT_PROVIDER } from '../providers/index.js'
 import { migrate, readProgress, writeProgress } from '../store/db.js'
 import { executeAction, type ActionContext, type ActionResult } from './actions.js'
 import { pruneQueueByTaskSnapshot } from './plans.js'
@@ -263,7 +265,11 @@ export class TaskRunnerDO extends DurableObject<Env> {
           accessToken,
           now,
         }
-        result = await executeAction(step, actionContext, this.env)
+        const taskProvider = context.realm === 'global' ? 'workbuddy' : DEFAULT_PROVIDER
+        result = await runWithEgressContext(
+          { uid: context.uid, realm: context.realm, provider: taskProvider },
+          () => executeAction(step, actionContext, this.env),
+        )
       }
     } catch (error) {
       // ⚠️ 不吞异常：把原文写进 lastError，便于面板看到真实原因（AGENTS.md §7.2）。

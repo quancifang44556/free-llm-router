@@ -53,6 +53,7 @@ import {
   trimMessagesByLimit,
 } from './payload.js'
 import { BodyTooLargeError, readJsonCapped } from './body.js'
+import { egressFetch, isEgressProxyError, runWithEgressContext } from './egress.js'
 import { resolveSafetyFor, safetyConfigFor } from './safety.js'
 import { throttleUpstream } from './throttle.js'
 import { ERROR_CHECK_FRAMES, ERROR_HINT_PATTERN, aggregateSse, createFrameTranslator, detectErrorFrame, doneFrame, errorFrame, isEmptyAssistantTurn, mayHaveUsage, parseSseLine, sseHeaders, translateFrame } from './stream.js'
@@ -514,7 +515,10 @@ function scheduleDelayed500Refresh(params: {
         }
         const latest = (await pool.getCredential(uid)) as ProviderCredential | undefined
         if (latest === undefined || typeof latest.refreshToken !== 'string' || latest.refreshToken.trim() === '') return
-        const fresh = await provider.refresh(latest, AbortSignal.timeout(30_000))
+        const fresh = await runWithEgressContext(
+          { uid, realm: params.realm, provider: providerId },
+          () => provider.refresh!(latest, AbortSignal.timeout(30_000)),
+        )
         await pool.putCredential(uid, fresh, Date.now())
         console.log(`[http500-refresh] ${providerId} ${uid} 延迟 60s 后台 OAuth 刷新成功`)
       } catch (err) {
@@ -1987,28 +1991,32 @@ export async function handleChatCompletions(
           conversationId,
           turnRequestId,
         })
-        const response = await fetch(`${bases.chat}/v2/chat/completions`, {
-          method: 'POST',
-          // ⚠️ 与 provider 路径用**同一套**参考实现口径的头（见 referenceChatHeaders）。
-          // 两条 chat 路径的口径必须一致，否则国内版与国际版会表现不同。
-          headers: referenceChatHeaders({
-            uid: candidate.uid,
-            accessToken,
-            variant: DEFAULT_PROVIDER === 'workbuddy' ? 'workbuddy' : 'buddy',
-            // ⚠️ 会话/轮级 id 必须传进来：国际服强校验会话头族（缺了就 11-128），
-            // 且**同一会话必须复用同一个 id**（每请求现生成等于伪造上千个一次性会话）。
-            // 两者都在重试循环**第 0 轮**算一次（见函数开头的说明）。
-            conversationId,
-            turnRequestId,
-            // ⚠️ 与 `/v3/config` 同源（同一账号 ⇒ 同一台设备），见上面的说明。
-            machineId,
-            sessionId,
-            // ⚠️ 按账号的会话链（b3 三件套）开关（用户要求每个账号不同设置）。
-            sessionTrace: acctSafety.sessionTrace,
-          }),
-          body: buddyBody,
-          signal: controller.signal,
-        })
+        const response = await runWithEgressContext(
+          { uid: candidate.uid, realm, provider: DEFAULT_PROVIDER },
+          () =>
+            egressFetch(`${bases.chat}/v2/chat/completions`, {
+              method: 'POST',
+              // ⚠️ 与 provider 路径用**同一套**参考实现口径的头（见 referenceChatHeaders）。
+              // 两条 chat 路径的口径必须一致，否则国内版与国际版会表现不同。
+              headers: referenceChatHeaders({
+                uid: candidate.uid,
+                accessToken,
+                variant: DEFAULT_PROVIDER === 'workbuddy' ? 'workbuddy' : 'buddy',
+                // ⚠️ 会话/轮级 id 必须传进来：国际服强校验会话头族（缺了就 11-128），
+                // 且**同一会话必须复用同一个 id**（每请求现生成等于伪造上千个一次性会话）。
+                // 两者都在重试循环**第 0 轮**算一次（见函数开头的说明）。
+                conversationId,
+                turnRequestId,
+                // ⚠️ 与 `/v3/config` 同源（同一账号 ⇒ 同一台设备），见上面的说明。
+                machineId,
+                sessionId,
+                // ⚠️ 按账号的会话链（b3 三件套）开关（用户要求每个账号不同设置）。
+                sessionTrace: acctSafety.sessionTrace,
+              }),
+              body: buddyBody,
+              signal: controller.signal,
+            }),
+        )
         gotResponse = response.ok && response.body !== null
         return response
       } finally {
@@ -2086,7 +2094,10 @@ export async function handleChatCompletions(
                     enterpriseId: candidate.credential.enterpriseId ?? '',
                   },
                 }
-            const fresh = await boundBuddy.refresh(credInput, AbortSignal.timeout(30_000))
+            const fresh = await runWithEgressContext(
+              { uid: candidate.uid, realm, provider: DEFAULT_PROVIDER },
+              () => boundBuddy.refresh!(credInput, AbortSignal.timeout(30_000)),
+            )
             await pool.putCredential(candidate.uid, fresh, Date.now())
             candidate.credential.accessToken = fresh.accessToken
             candidate.credential.refreshToken = fresh.refreshToken
@@ -2456,21 +2467,25 @@ export async function handleChatCompletions(
               DEFAULT_PROVIDER === 'workbuddy' ? 'workbuddy' : 'buddy',
               { qps: acctSafety.rateLimitQps, jitterMs: acctSafety.rateJitterMs },
             )
-            const nextRes = await fetch(`${bases.chat}/v2/chat/completions`, {
-              method: 'POST',
-              headers: referenceChatHeaders({
-                uid: candidate.uid,
-                accessToken: candidate.credential.accessToken,
-                variant: DEFAULT_PROVIDER === 'workbuddy' ? 'workbuddy' : 'buddy',
-                conversationId,
-                turnRequestId: nextTurnId,
-                machineId,
-                sessionId,
-                sessionTrace: acctSafety.sessionTrace,
-              }),
-              body: nextPrepared,
-              signal: segSignal,
-            })
+            const nextRes = await runWithEgressContext(
+              { uid: candidate.uid, realm, provider: DEFAULT_PROVIDER },
+              () =>
+                egressFetch(`${bases.chat}/v2/chat/completions`, {
+                  method: 'POST',
+                  headers: referenceChatHeaders({
+                    uid: candidate.uid,
+                    accessToken: candidate.credential.accessToken,
+                    variant: DEFAULT_PROVIDER === 'workbuddy' ? 'workbuddy' : 'buddy',
+                    conversationId,
+                    turnRequestId: nextTurnId,
+                    machineId,
+                    sessionId,
+                    sessionTrace: acctSafety.sessionTrace,
+                  }),
+                  body: nextPrepared,
+                  signal: segSignal,
+                }),
+            )
             if (!nextRes.ok || nextRes.body === null) return null
             const peekedNext = await peekStreamForError(nextRes.body)
             if (peekedNext.error !== undefined) return null
@@ -3485,12 +3500,15 @@ export async function handleProviderChat(input: {
         providerId === 'workbuddy' && modelForAttempt !== model
           ? { ...sendBody, model: modelForAttempt }
           : sendBody
+      const egressCtx = { uid: picked.uid, realm, provider: providerId }
       try {
-        upstream = await provider.chat(activeCredential, {
-          model: modelForAttempt, body: attemptBody, signal: request.signal,
-          sessionTrace: acctSafety.sessionTrace,
-          conversation: { conversationId: providerConversationId, turnRequestId: providerTurnRequestId },
-        })
+        upstream = await runWithEgressContext(egressCtx, () =>
+          provider.chat(activeCredential, {
+            model: modelForAttempt, body: attemptBody, signal: request.signal,
+            sessionTrace: acctSafety.sessionTrace,
+            conversation: { conversationId: providerConversationId, turnRequestId: providerTurnRequestId },
+          }),
+        )
       } finally {
         if (snapshotCredentialExtras(activeCredential) !== beforeChatExtras) {
           await syncCredentialExtras(pool, picked.uid, activeCredential, Date.now())
@@ -3498,6 +3516,11 @@ export async function handleProviderChat(input: {
       }
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error)
+      if (isEgressProxyError(error)) {
+        // 出口代理故障 / Fail-Closed 阻断：绝不误判为上游鉴权失败或吊销账号，直接切换其他健康账号
+        lastError = { status: 502, message, kind: 'network' }
+        continue
+      }
       const pe = error as { name?: string; httpStatus?: number; code?: unknown; retryable?: unknown; kind?: unknown }
       const peStatus = typeof pe?.httpStatus === 'number' ? pe.httpStatus : 0
 
@@ -3524,7 +3547,10 @@ export async function handleProviderChat(input: {
         }
         try {
           refreshed = true
-          const fresh = await provider.refresh(activeCredential, AbortSignal.timeout(30_000))
+          const egressCtx = { uid: picked.uid, realm, provider: providerId }
+          const fresh = await runWithEgressContext(egressCtx, () =>
+            provider.refresh!(activeCredential, AbortSignal.timeout(30_000)),
+          )
           await pool.putCredential(picked.uid, fresh, Date.now())
           console.warn(`[refresh] ${providerId} 续期成功（catch 分支），已回写凭据`)
           await throttleUpstream(picked.uid, undefined, undefined, providerId,
@@ -3536,11 +3562,13 @@ export async function handleProviderChat(input: {
               ? { ...sendBody, model: modelForAttempt }
               : sendBody
           try {
-            retry = await provider.chat(fresh, {
-              model: modelForAttempt, body: attemptBody, signal: request.signal,
-              sessionTrace: acctSafety.sessionTrace,
-              conversation: { conversationId: providerConversationId, turnRequestId: providerTurnRequestId },
-            })
+            retry = await runWithEgressContext(egressCtx, () =>
+              provider.chat(fresh, {
+                model: modelForAttempt, body: attemptBody, signal: request.signal,
+                sessionTrace: acctSafety.sessionTrace,
+                conversation: { conversationId: providerConversationId, turnRequestId: providerTurnRequestId },
+              }),
+            )
           } catch (retryErr) {
             const retryStatus = typeof (retryErr as { httpStatus?: unknown })?.httpStatus === 'number'
               ? (retryErr as { httpStatus: number }).httpStatus
@@ -3940,7 +3968,10 @@ export async function handleProviderChat(input: {
         }
         try {
           refreshed = true
-          const fresh = await provider.refresh(credential, AbortSignal.timeout(30_000))
+          const egressCtx = { uid: picked.uid, realm, provider: providerId }
+          const fresh = await runWithEgressContext(egressCtx, () =>
+            provider.refresh!(credential, AbortSignal.timeout(30_000)),
+          )
           await pool.putCredential(picked.uid, fresh, Date.now())
           // ⚠️ 重放请求（用新凭据）。这里直接用 continue 会重新选号，
           // 但我们要的是**同一个号**换新令牌重试 —— 故显式再发一次。
@@ -3948,11 +3979,13 @@ export async function handleProviderChat(input: {
             providerId === 'workbuddy' && modelForAttempt !== model
               ? { ...sendBody, model: modelForAttempt }
               : sendBody
-          const retry = await provider.chat(fresh, {
-            model: modelForAttempt, body: attemptBody, signal: request.signal,
-            sessionTrace: acctSafety.sessionTrace,
-            conversation: { conversationId: providerConversationId, turnRequestId: providerTurnRequestId },
-          })
+          const retry = await runWithEgressContext(egressCtx, () =>
+            provider.chat(fresh, {
+              model: modelForAttempt, body: attemptBody, signal: request.signal,
+              sessionTrace: acctSafety.sessionTrace,
+              conversation: { conversationId: providerConversationId, turnRequestId: providerTurnRequestId },
+            }),
+          )
           if (!retry.ok && isWbFamily && retry.status === 401) {
             const retryText = await retry.text().catch(() => '')
             await pool
@@ -4371,12 +4404,16 @@ export async function handleProviderChat(input: {
               providerId,
               { qps: acctSafety.rateLimitQps, jitterMs: acctSafety.rateJitterMs },
             )
-            const nextRes = await provider.chat(credential, {
-              model,
-              body: nextSendBody,
-              signal: segSignal,
-              conversation: { conversationId: providerConversationId, turnRequestId: newTurnRequestId() },
-            })
+            const nextRes = await runWithEgressContext(
+              { uid: picked.uid, realm, provider: providerId },
+              () =>
+                provider.chat(credential, {
+                  model,
+                  body: nextSendBody,
+                  signal: segSignal,
+                  conversation: { conversationId: providerConversationId, turnRequestId: newTurnRequestId() },
+                }),
+            )
             if (!nextRes.ok || nextRes.body === null) return null
             const peekedNext = await peekStreamForError(nextRes.body)
             if (peekedNext.error !== undefined) return null
@@ -5450,8 +5487,9 @@ async function listModelsForProvider(
         continue
       }
       if (credential === undefined) continue
+      const listEgressCtx = { uid: account.uid, realm, provider: providerId }
       try {
-        const models = await bound.listModels(credential, signal)
+        const models = await runWithEgressContext(listEgressCtx, () => bound.listModels(credential, signal))
         setAggregateCatalogEntry(cacheKey, models)
         return models
       } catch (error) {
@@ -5459,11 +5497,18 @@ async function listModelsForProvider(
         const peStatus = typeof (error as { httpStatus?: unknown })?.httpStatus === 'number'
           ? (error as { httpStatus: number }).httpStatus
           : 0
-        if (isProviderAuthFailure(providerId, peStatus, msg) && bound.refresh !== undefined && credential.refreshToken !== '') {
+        if (
+          !isEgressProxyError(error) &&
+          isProviderAuthFailure(providerId, peStatus, msg) &&
+          bound.refresh !== undefined &&
+          credential.refreshToken !== ''
+        ) {
           try {
-            const fresh = await bound.refresh(credential, AbortSignal.timeout(30_000))
+            const fresh = await runWithEgressContext(listEgressCtx, () =>
+              bound.refresh!(credential, AbortSignal.timeout(30_000)),
+            )
             await pool.putCredential(account.uid, fresh, Date.now())
-            const models = await bound.listModels(fresh, signal)
+            const models = await runWithEgressContext(listEgressCtx, () => bound.listModels(fresh, signal))
             setAggregateCatalogEntry(cacheKey, models)
             return models
           } catch (refreshErr) {

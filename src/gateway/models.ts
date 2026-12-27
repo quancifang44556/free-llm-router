@@ -8,6 +8,7 @@ import { resolveUpstream, type Env } from '../env.js'
 import { isActive, type AccountState } from '../pool/state.js'
 import { DEFAULT_PROVIDER } from '../providers/index.js'
 import { catalogHeaders } from '../upstream/headers.js'
+import { egressFetch, runWithEgressContext } from './egress.js'
 
 /** 模型目录单条（OpenAI 兼容形状）。 */
 export interface OpenAiModel {
@@ -198,18 +199,27 @@ export async function listModels(
     ctx.extras?.enterprise_id ??
     ''
   ).trim()
+  const catalogRealm = bases.chat.includes('workbuddy.ai') ? 'global' : 'cn'
   const headers = catalogHeaders({
     uid: ctx.uid,
     accessToken: ctx.accessToken,
-    realm: bases.chat.includes('workbuddy.ai') ? 'global' : 'cn',
+    realm: catalogRealm,
     ...(eid !== '' ? { enterpriseId: eid } : {}),
   })
 
-  const res = await fetch(`${bases.chat}/v3/config`, {
-    method: 'GET',
-    headers,
-    signal: AbortSignal.timeout(20_000),
-  })
+  const res = await runWithEgressContext(
+    {
+      uid: ctx.uid,
+      realm: catalogRealm,
+      provider: catalogRealm === 'global' ? 'workbuddy' : DEFAULT_PROVIDER,
+    },
+    () =>
+      egressFetch(`${bases.chat}/v3/config`, {
+        method: 'GET',
+        headers,
+        signal: AbortSignal.timeout(20_000),
+      }),
+  )
 
   if (!res.ok) throw new Error(`模型目录拉取失败：http=${res.status}`)
   const payload = (await res.json()) as unknown

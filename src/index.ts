@@ -118,9 +118,9 @@ function shouldMarkNeedsReloginForRefresh(providerId: string, error: unknown): b
   return providerId === 'codearts' && isCodeArtsNeedsReloginError(error)
 }
 
-/** 判断签到调用失败是否属于可自动续期重签的鉴权错误（同时兼容 UpstreamError 与 ProviderError 及 200003/200009；排除安全风控拒签）。 */
+/** 判断签到调用失败是否属于可自动续期重签的鉴权错误（同时兼容 UpstreamError 与 ProviderError 及 200003/200009；排除安全风控拒签与出口代理故障）。 */
 function isCheckinAuthFailure(err: unknown): boolean {
-  if (isCheckinSecurityBlockedError(err)) return false
+  if (isCheckinSecurityBlockedError(err) || isEgressProxyError(err)) return false
   if (err instanceof ProviderError) {
     if (err.httpStatus === 401 || err.httpStatus === 403) return true
     return /auth_error|unauthor|200003|200009|登录态已失效|凭证已失效|\b401\b/i.test(err.message)
@@ -170,6 +170,22 @@ import {
   isAllowedMediaProxyUrl,
 } from './gateway/media-router.js'
 import { resetSafetyConfigCache, resolveSafetyFor } from './gateway/safety.js'
+import {
+  batchSetAccountEgressBindings,
+  createEgressNode,
+  deleteEgressNode,
+  getEgressStatus,
+  isEgressProxyError,
+  resolveAccountEgressSummary,
+  resolveAccountRealm,
+  runWithEgressContext,
+  setAccountEgressBinding,
+  setProviderEgressDefault,
+  testEgressNodes,
+  updateEgressNode,
+  type EgressNodeInput,
+  type ProviderEgressDefault,
+} from './gateway/egress.js'
 import {
   emptyApiKeyUsage,
   generateApiKey,
@@ -537,94 +553,103 @@ async function withRefreshRetry<T>(
     providerId === DEFAULT_PROVIDER || credential.uid.startsWith(`${providerId}:`)
       ? credential.uid
       : `${providerId}:${credential.uid}`
-  const beforeExtras = snapshotCredentialExtras(credential)
-  try {
-    try {
-      return { credential, value: await call(credential) }
-    } finally {
-      if (snapshotCredentialExtras(credential) !== beforeExtras) {
-        await syncCredentialExtras(pool, writeUid, credential, Date.now())
-      }
-    }
-  } catch (error) {
-    const message = error instanceof Error ? error.message : String(error)
-    // ⚠️ 判据要**宽**，因为各家的鉴权错误文案千差万别：
-    // - WorkBuddy: `auth_error` / `upstream 401`
-    // - Raccoon:   `code=200003` + `authorization_verify_error`
-    // - Cline:     `http=401` + `Unauthorized`
-    // - 通用:       `403` / `Forbidden` / `token` / `unauthorized`
-    //
-    // 实测踩到：只匹配 `auth_error|401|403|Unauthorized|token` 时，
-    // Raccoon 的 `code=200003` 不含这些词 → 续期从不触发 →
-    // 账号明明有**有效的** refresh token（手工验证能换到新令牌）却一直 401。
-    //
-    // 宁可偶尔多试一次续期（续期失败会走 catch 落回原错误），
-    // 也不要漏掉真正的鉴权失败。
-    const isAuth =
-      providerId === 'codearts'
-        ? isCodeArtsAuthFailure(0, message)
-        : providerId === 'lobsterai' && /lobsterai_account_restricted|\[40302\]|账号受限/i.test(message)
-          ? false
-          : /auth_error|unauthor|forbidden|invalid.?token|token.?expir|expired|200003|200009|登录态已失效|凭证已失效|APIG\.0602|\b401\b|\b403\b/i.test(
-              message,
-            )
-    if (!isAuth) throw error
-
-    const provider = providerId === DEFAULT_PROVIDER ? bindBuddy(env) : findProvider(providerId)
-    if (provider?.refresh === undefined) throw error
-
-    const isWbFamily = providerId === DEFAULT_PROVIDER || providerId === 'workbuddy'
-    if (isWbFamily) {
-      const backoff = await pool.isRefreshBackoffActive?.(writeUid, Date.now()).catch(() => undefined)
-      if (backoff?.active === true) {
-        throw error
-      }
-    }
-
-    let fresh: ProviderCredential
-    try {
-      fresh = await provider.refresh(credential, AbortSignal.timeout(30_000))
-    } catch (refreshErr) {
-      const reason = refreshErr instanceof Error ? refreshErr.message : String(refreshErr)
-      if (shouldMarkNeedsReloginForRefresh(providerId, refreshErr)) {
-        const storageUid =
-          credential.uid.startsWith(`${providerId}:`) ? credential.uid : `${providerId}:${credential.uid}`
-        const revoked = isRefreshRevokedError(refreshErr)
-        const opts = revoked ? { nonRenewable: true, refreshRevoked: true } : { nonRenewable: true }
-        const marked = await pool.markNeedsRelogin(storageUid, reason, Date.now(), opts).catch(() => false)
-        if (!marked && storageUid !== credential.uid) {
-          await pool.markNeedsRelogin(credential.uid, reason, Date.now(), opts).catch(() => false)
-        }
-      } else if (isWbFamily && isRefreshUnsureError(refreshErr)) {
-        await pool
-          .noteRefreshTransientFailure?.(writeUid, Date.now(), { kind: 'unsure_refresh', reason })
-          ?.catch(() => undefined)
-      }
-      throw refreshErr
-    }
-    await pool.putCredential(writeUid, fresh, Date.now())
-    console.warn(`[refresh] ${providerId} 续期成功，已回写凭据`)
-    const beforeFreshExtras = snapshotCredentialExtras(fresh)
-    try {
-      return { credential: fresh, value: await call(fresh) }
-    } catch (retryErr) {
-      const retryMsg = retryErr instanceof Error ? retryErr.message : String(retryErr)
-      const isRetryAuth =
-        /auth_error|unauthor|forbidden|invalid.?token|token.?expir|expired|登录态已失效|凭证已失效|\b401\b|\b403\b/i.test(
-          retryMsg,
-        )
-      if (isWbFamily && isRetryAuth) {
-        await pool
-          .noteRefreshTransientFailure?.(writeUid, Date.now(), { kind: 'post_refresh_401', reason: retryMsg })
-          ?.catch(() => undefined)
-      }
-      throw retryErr
-    } finally {
-      if (snapshotCredentialExtras(fresh) !== beforeFreshExtras) {
-        await syncCredentialExtras(pool, writeUid, fresh, Date.now())
-      }
-    }
+  const egressCtx = {
+    uid: writeUid,
+    realm: resolveAccountRealm(providerId, undefined, credential.extras),
+    provider: providerId,
   }
+  return runWithEgressContext(egressCtx, async () => {
+    const beforeExtras = snapshotCredentialExtras(credential)
+    try {
+      try {
+        return { credential, value: await call(credential) }
+      } finally {
+        if (snapshotCredentialExtras(credential) !== beforeExtras) {
+          await syncCredentialExtras(pool, writeUid, credential, Date.now())
+        }
+      }
+    } catch (error) {
+      if (isEgressProxyError(error)) throw error
+      const message = error instanceof Error ? error.message : String(error)
+      // ⚠️ 判据要**宽**，因为各家的鉴权错误文案千差万别：
+      // - WorkBuddy: `auth_error` / `upstream 401`
+      // - Raccoon:   `code=200003` + `authorization_verify_error`
+      // - Cline:     `http=401` + `Unauthorized`
+      // - 通用:       `403` / `Forbidden` / `token` / `unauthorized`
+      //
+      // 实测踩到：只匹配 `auth_error|401|403|Unauthorized|token` 时，
+      // Raccoon 的 `code=200003` 不含这些词 → 续期从不触发 →
+      // 账号明明有**有效的** refresh token（手工验证能换到新令牌）却一直 401。
+      //
+      // 宁可偶尔多试一次续期（续期失败会走 catch 落回原错误），
+      // 也不要漏掉真正的鉴权失败。
+      const isAuth =
+        providerId === 'codearts'
+          ? isCodeArtsAuthFailure(0, message)
+          : providerId === 'lobsterai' && /lobsterai_account_restricted|\[40302\]|账号受限/i.test(message)
+            ? false
+            : /auth_error|unauthor|forbidden|invalid.?token|token.?expir|expired|200003|200009|登录态已失效|凭证已失效|APIG\.0602|\b401\b|\b403\b/i.test(
+                message,
+              )
+      if (!isAuth) throw error
+
+      const provider = providerId === DEFAULT_PROVIDER ? bindBuddy(env) : findProvider(providerId)
+      if (provider?.refresh === undefined) throw error
+
+      const isWbFamily = providerId === DEFAULT_PROVIDER || providerId === 'workbuddy'
+      if (isWbFamily) {
+        const backoff = await pool.isRefreshBackoffActive?.(writeUid, Date.now()).catch(() => undefined)
+        if (backoff?.active === true) {
+          throw error
+        }
+      }
+
+      let fresh: ProviderCredential
+      try {
+        fresh = await provider.refresh(credential, AbortSignal.timeout(30_000))
+      } catch (refreshErr) {
+        const reason = refreshErr instanceof Error ? refreshErr.message : String(refreshErr)
+        if (shouldMarkNeedsReloginForRefresh(providerId, refreshErr)) {
+          const storageUid =
+            credential.uid.startsWith(`${providerId}:`) ? credential.uid : `${providerId}:${credential.uid}`
+          const revoked = isRefreshRevokedError(refreshErr)
+          const opts = revoked ? { nonRenewable: true, refreshRevoked: true } : { nonRenewable: true }
+          const marked = await pool.markNeedsRelogin(storageUid, reason, Date.now(), opts).catch(() => false)
+          if (!marked && storageUid !== credential.uid) {
+            await pool.markNeedsRelogin(credential.uid, reason, Date.now(), opts).catch(() => false)
+          }
+        } else if (isWbFamily && isRefreshUnsureError(refreshErr)) {
+          await pool
+            .noteRefreshTransientFailure?.(writeUid, Date.now(), { kind: 'unsure_refresh', reason })
+            ?.catch(() => undefined)
+        }
+        throw refreshErr
+      }
+      await pool.putCredential(writeUid, fresh, Date.now())
+      console.warn(`[refresh] ${providerId} 续期成功，已回写凭据`)
+      const beforeFreshExtras = snapshotCredentialExtras(fresh)
+      try {
+        return { credential: fresh, value: await call(fresh) }
+      } catch (retryErr) {
+        const retryMsg = retryErr instanceof Error ? retryErr.message : String(retryErr)
+        const isRetryAuth =
+          !isEgressProxyError(retryErr) &&
+          /auth_error|unauthor|forbidden|invalid.?token|token.?expir|expired|登录态已失效|凭证已失效|\b401\b|\b403\b/i.test(
+            retryMsg,
+          )
+        if (isWbFamily && isRetryAuth) {
+          await pool
+            .noteRefreshTransientFailure?.(writeUid, Date.now(), { kind: 'post_refresh_401', reason: retryMsg })
+            ?.catch(() => undefined)
+        }
+        throw retryErr
+      } finally {
+        if (snapshotCredentialExtras(fresh) !== beforeFreshExtras) {
+          await syncCredentialExtras(pool, writeUid, fresh, Date.now())
+        }
+      }
+    }
+  })
 }
 
 /**
@@ -711,7 +736,10 @@ async function persistProviderCredential(
       && provider.balance !== undefined
       && credential.extras['authMode'] !== 'api_key'
     ) {
-      const bal = await provider.balance(credential, AbortSignal.timeout(12_000))
+      const bal = await runWithEgressContext(
+        { uid: storageUid, realm, provider: providerId },
+        () => provider.balance!(credential, AbortSignal.timeout(12_000)),
+      )
       credits = bal.total
       await pool.updateBalance(storageUid, now, {
         credits: bal.total,
@@ -2220,6 +2248,7 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
     await pool.removeCredential(body.uid)
     await pool.removeAccount(body.uid)
     clearDeviceToken({ uid: body.uid })
+    await setAccountEgressBinding({ uid: body.uid, realm, target: 'inherit' }).catch(() => undefined)
     return json({ ok: true, removed: body.uid, realm })
   }
 
@@ -3614,7 +3643,10 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
         continue
       }
       try {
-        const status = await fetchCompensationStatus({ uid: account.uid, accessToken }, env)
+        const status = await runWithEgressContext(
+          { uid: account.uid, realm, provider: providerId },
+          () => fetchCompensationStatus({ uid: account.uid, accessToken }, env),
+        )
         results.push({
           uid: account.uid,
           nickname: account.nickname,
@@ -3670,10 +3702,13 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
         results.push({ uid: account.uid, ok: false, detail: '凭据缺少 accessToken' })
         continue
       }
+      const compEgressCtx = { uid: account.uid, realm, provider: providerId }
       try {
         // ⚠️ 领之前先查一次：已经领过的**不要**白打上游（一次性写操作尤其要克制），
         // 也避免把「已领取」误报成「领取失败」。
-        const status = await fetchCompensationStatus({ uid: account.uid, accessToken }, env)
+        const status = await runWithEgressContext(compEgressCtx, () =>
+          fetchCompensationStatus({ uid: account.uid, accessToken }, env),
+        )
         if (status === undefined) {
           results.push({ uid: account.uid, ok: false, detail: '查不到补偿状态（上游无此活动或形态已变）' })
           continue
@@ -3686,7 +3721,9 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
           results.push({ uid: account.uid, ok: false, detail: '补偿活动已结束' })
           continue
         }
-        const r = await claimCompensation({ uid: account.uid, accessToken }, env)
+        const r = await runWithEgressContext(compEgressCtx, () =>
+          claimCompensation({ uid: account.uid, accessToken }, env),
+        )
         results.push({
           uid: account.uid,
           nickname: account.nickname,
@@ -3751,14 +3788,19 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
         let alreadyDone = false
         const boundIntl = providerId === DEFAULT_PROVIDER ? bindBuddy(env) : provider
         if (credential !== undefined && provider.capabilities.checkin && boundIntl.checkin !== undefined) {
+          const intlEgressCtx = { uid: account.uid, realm: account.realm, provider: providerId }
           try {
             let r: Awaited<ReturnType<NonNullable<Provider['checkin']>>>
             try {
-              r = await boundIntl.checkin(credential, AbortSignal.timeout(30_000))
+              r = await runWithEgressContext(intlEgressCtx, () =>
+                boundIntl.checkin!(credential!, AbortSignal.timeout(30_000)),
+              )
             } catch (err) {
               if (isCheckinAuthFailure(err) && boundIntl.refresh !== undefined && credential.refreshToken !== '') {
                 try {
-                  credential = await boundIntl.refresh(credential, AbortSignal.timeout(20_000))
+                  credential = await runWithEgressContext(intlEgressCtx, () =>
+                    boundIntl.refresh!(credential!, AbortSignal.timeout(20_000)),
+                  )
                   await pool.putCredential(account.uid, credential, Date.now()).catch(() => {})
                 } catch (refreshErr) {
                   const msg = refreshErr instanceof Error ? refreshErr.message : String(refreshErr)
@@ -3774,7 +3816,9 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
                   }
                   throw refreshErr
                 }
-                r = await boundIntl.checkin(credential, AbortSignal.timeout(30_000))
+                r = await runWithEgressContext(intlEgressCtx, () =>
+                  boundIntl.checkin!(credential!, AbortSignal.timeout(30_000)),
+                )
               } else {
                 throw err
               }
@@ -3854,16 +3898,21 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
         continue
       }
       const bound = providerId === DEFAULT_PROVIDER ? bindBuddy(env) : provider
+      const checkinEgressCtx = { uid: account.uid, realm: account.realm, provider: providerId }
       const beforeExtras = snapshotCredentialExtras(credential)
       try {
         let r: Awaited<ReturnType<NonNullable<Provider['checkin']>>>
         try {
-          r = await bound.checkin!(credential, AbortSignal.timeout(30_000))
+          r = await runWithEgressContext(checkinEgressCtx, () =>
+            bound.checkin!(credential!, AbortSignal.timeout(30_000)),
+          )
         } catch (err) {
           // 与 cron 同口径：凭据刚好过期时 401/403（含 UpstreamError 与 Raccoon 业务码）自动续期后重签一次
           if (isCheckinAuthFailure(err) && bound.refresh !== undefined && credential.refreshToken !== '') {
             try {
-              credential = await bound.refresh(credential, AbortSignal.timeout(20_000))
+              credential = await runWithEgressContext(checkinEgressCtx, () =>
+                bound.refresh!(credential!, AbortSignal.timeout(20_000)),
+              )
               await pool.putCredential(account.uid, credential, Date.now()).catch(() => {})
             } catch (refreshErr) {
               if (shouldMarkNeedsReloginForRefresh(providerId, refreshErr)) {
@@ -3877,7 +3926,9 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
               }
               throw refreshErr
             }
-            r = await bound.checkin!(credential, AbortSignal.timeout(30_000))
+            r = await runWithEgressContext(checkinEgressCtx, () =>
+              bound.checkin!(credential!, AbortSignal.timeout(30_000)),
+            )
           } else {
             throw err
           }
@@ -3910,7 +3961,9 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
           // 领到新积分后立刻刷新余额快照，免用户再手动点刷新
           if (r.gained > 0 && bound.capabilities.balance && bound.balance !== undefined) {
             try {
-              const bal = await bound.balance(credential, AbortSignal.timeout(15_000))
+              const bal = await runWithEgressContext(checkinEgressCtx, () =>
+                bound.balance!(credential!, AbortSignal.timeout(15_000)),
+              )
               await pool.updateBalance(account.uid, at, {
                 credits: bal.total,
                 expiring: bal.expiring,
@@ -4350,6 +4403,222 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
       {
         ok: res.ok,
         restarting: Boolean(res.restarting),
+        status: res.state,
+        ...(res.error ? { error: { message: res.error, code: res.code } } : {}),
+      },
+      res.ok ? 200 : (res.status ?? 400),
+    )
+  }
+
+  // ── 通用出口代理节点池与按账号出口 IP 绑定管理（仅限主密钥鉴权） ──
+  if ((path === '/admin/egress/status' || path === '/admin/proxies') && request.method === 'GET') {
+    const status = getEgressStatus()
+    return json({
+      ok: true,
+      supported: status.supported,
+      readonlyReason: status.readonlyReason,
+      status,
+    })
+  }
+  if (path === '/admin/egress/nodes' && request.method === 'POST') {
+    let body: EgressNodeInput
+    try {
+      body = (await readJsonCapped(request, 16 * 1024)) as EgressNodeInput
+    } catch (err) {
+      if (err instanceof BodyTooLargeError) {
+        return json({ error: { message: '请求体过大（上限 16 KiB）' } }, 413)
+      }
+      return json({ error: { message: '请求体必须是合法 JSON' } }, 400)
+    }
+    const res = await createEgressNode(body)
+    return json(
+      {
+        ok: res.ok,
+        supported: res.state.supported,
+        ...(res.state.readonlyReason ? { readonlyReason: res.state.readonlyReason } : {}),
+        ...(res.data ?? {}),
+        status: res.state,
+        ...(res.error ? { error: { message: res.error, code: res.code } } : {}),
+      },
+      res.ok ? 200 : (res.status ?? 400),
+    )
+  }
+  if (path === '/admin/egress/nodes/test' && request.method === 'POST') {
+    let body: { id?: unknown; url?: unknown } = {}
+    try {
+      const text = await request.text()
+      if (text.trim()) body = JSON.parse(text) as { id?: unknown; url?: unknown }
+    } catch {
+      return json({ error: { message: '请求体必须是合法 JSON' } }, 400)
+    }
+    const res = await testEgressNodes({
+      ...(typeof body.id === 'string' && body.id.trim() !== '' ? { id: body.id.trim() } : {}),
+      ...(typeof body.url === 'string' && body.url.trim() !== '' ? { url: body.url.trim() } : {}),
+    })
+    return json(
+      {
+        ok: res.ok,
+        supported: res.state.supported,
+        ...(res.state.readonlyReason ? { readonlyReason: res.state.readonlyReason } : {}),
+        ...(res.data ?? {}),
+        status: res.state,
+        ...(res.error ? { error: { message: res.error, code: res.code } } : {}),
+      },
+      res.ok ? 200 : (res.status ?? 400),
+    )
+  }
+  if (path.startsWith('/admin/egress/nodes/') && (request.method === 'PUT' || request.method === 'DELETE')) {
+    const rawId = path.slice('/admin/egress/nodes/'.length)
+    let nodeId = ''
+    try {
+      nodeId = decodeURIComponent(rawId).trim()
+    } catch {
+      return json({ error: { message: '节点 ID 编码非法' } }, 400)
+    }
+    if (!nodeId || nodeId.includes('/')) {
+      return json({ error: { message: '节点 ID 非法' } }, 400)
+    }
+    if (request.method === 'PUT') {
+      let body: EgressNodeInput
+      try {
+        body = (await readJsonCapped(request, 16 * 1024)) as EgressNodeInput
+      } catch (err) {
+        if (err instanceof BodyTooLargeError) {
+          return json({ error: { message: '请求体过大（上限 16 KiB）' } }, 413)
+        }
+        return json({ error: { message: '请求体必须是合法 JSON' } }, 400)
+      }
+      const res = await updateEgressNode(nodeId, body)
+      return json(
+        {
+          ok: res.ok,
+          supported: res.state.supported,
+          ...(res.state.readonlyReason ? { readonlyReason: res.state.readonlyReason } : {}),
+          ...(res.data ?? {}),
+          status: res.state,
+          ...(res.error ? { error: { message: res.error, code: res.code } } : {}),
+        },
+        res.ok ? 200 : (res.status ?? 400),
+      )
+    }
+    let forceUnbind = url.searchParams.get('force') === '1' || url.searchParams.get('forceUnbind') === 'true'
+    if (!forceUnbind) {
+      try {
+        const text = await request.text()
+        if (text.trim()) {
+          const parsed = JSON.parse(text) as { forceUnbind?: unknown; force?: unknown }
+          if (parsed.forceUnbind === true || parsed.force === true) forceUnbind = true
+        }
+      } catch {
+        // ignore empty/non-json delete body
+      }
+    }
+    const res = await deleteEgressNode(nodeId, { forceUnbind })
+    return json(
+      {
+        ok: res.ok,
+        supported: res.state.supported,
+        ...(res.state.readonlyReason ? { readonlyReason: res.state.readonlyReason } : {}),
+        status: res.state,
+        ...(res.error ? { error: { message: res.error, code: res.code } } : {}),
+      },
+      res.ok ? 200 : (res.status ?? 400),
+    )
+  }
+  if (path === '/admin/egress/defaults' && request.method === 'PUT') {
+    let body: {
+      provider?: unknown
+      mode?: unknown
+      nodeId?: unknown
+      fallbackDirect?: unknown
+      reset?: unknown
+    }
+    try {
+      body = (await readJsonCapped(request, 8 * 1024)) as typeof body
+    } catch (err) {
+      if (err instanceof BodyTooLargeError) {
+        return json({ error: { message: '请求体过大（上限 8 KiB）' } }, 413)
+      }
+      return json({ error: { message: '请求体必须是合法 JSON' } }, 400)
+    }
+    if (typeof body.provider !== 'string' || body.provider.trim() === '') {
+      return json({ error: { message: 'provider 必填' } }, 400)
+    }
+    const patch: ProviderEgressDefault | null =
+      body.reset === true || body.mode === null || body.mode === 'inherit'
+        ? null
+        : {
+            mode: body.mode as ProviderEgressDefault['mode'],
+            ...(typeof body.nodeId === 'string' && body.nodeId.trim() !== '' ? { nodeId: body.nodeId.trim() } : {}),
+            ...(body.fallbackDirect === true ? { fallbackDirect: true } : {}),
+          }
+    const res = await setProviderEgressDefault(body.provider.trim(), patch)
+    return json(
+      {
+        ok: res.ok,
+        supported: res.state.supported,
+        ...(res.state.readonlyReason ? { readonlyReason: res.state.readonlyReason } : {}),
+        status: res.state,
+        ...(res.error ? { error: { message: res.error, code: res.code } } : {}),
+      },
+      res.ok ? 200 : (res.status ?? 400),
+    )
+  }
+  if (path === '/admin/accounts/egress' && request.method === 'POST') {
+    let body: {
+      uid?: unknown
+      realm?: unknown
+      accounts?: unknown
+      target?: unknown
+      fallbackDirect?: unknown
+    }
+    try {
+      body = (await readJsonCapped(request, 64 * 1024)) as typeof body
+    } catch (err) {
+      if (err instanceof BodyTooLargeError) {
+        return json({ error: { message: '请求体过大（上限 64 KiB）' } }, 413)
+      }
+      return json({ error: { message: '请求体必须是合法 JSON' } }, 400)
+    }
+    const target = typeof body.target === 'string' ? body.target : 'inherit'
+    const fallbackDirect = body.fallbackDirect === true
+    if (Array.isArray(body.accounts)) {
+      const list = body.accounts
+        .filter((x): x is { uid?: unknown; realm?: unknown } => Boolean(x) && typeof x === 'object')
+        .map((x) => ({
+          uid: typeof x.uid === 'string' ? x.uid : '',
+          realm: typeof x.realm === 'string' && x.realm ? x.realm : 'cn',
+        }))
+        .filter((x) => x.uid !== '')
+      const res = await batchSetAccountEgressBindings({ accounts: list, target, fallbackDirect })
+      return json(
+        {
+          ok: res.ok,
+          supported: res.state.supported,
+          ...(res.state.readonlyReason ? { readonlyReason: res.state.readonlyReason } : {}),
+          ...(res.data ?? {}),
+          status: res.state,
+          ...(res.error ? { error: { message: res.error, code: res.code } } : {}),
+        },
+        res.ok ? 200 : (res.status ?? 400),
+      )
+    }
+    if (typeof body.uid !== 'string' || body.uid.trim() === '') {
+      return json({ error: { message: 'uid 必填（或传 accounts 数组批量设置）' } }, 400)
+    }
+    const realm = typeof body.realm === 'string' && body.realm.trim() !== '' ? body.realm.trim() : 'cn'
+    const res = await setAccountEgressBinding({
+      uid: body.uid.trim(),
+      realm,
+      target,
+      fallbackDirect,
+    })
+    return json(
+      {
+        ok: res.ok,
+        supported: res.state.supported,
+        ...(res.state.readonlyReason ? { readonlyReason: res.state.readonlyReason } : {}),
+        ...(res.data ?? {}),
         status: res.state,
         ...(res.error ? { error: { message: res.error, code: res.code } } : {}),
       },
@@ -4973,7 +5242,10 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
         const beforeExtras = snapshotCredentialExtras(providerCred)
         let b: Awaited<ReturnType<typeof balanceFn>>
         try {
-          b = await balanceFn(providerCred, AbortSignal.timeout(30_000))
+          b = await runWithEgressContext(
+            { uid: a.uid, realm, provider: pid },
+            () => balanceFn(providerCred, AbortSignal.timeout(30_000)),
+          )
         } finally {
           if (snapshotCredentialExtras(providerCred) !== beforeExtras) {
             await syncCredentialExtras(pool, a.uid, providerCred, Date.now())
@@ -5012,13 +5284,18 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
     for (const a of accounts) {
       const credential = (await pool.getCredential(a.uid)) as LoginCredential | undefined
       if (credential === undefined) { out.push({ uid: a.uid, error: '无凭据' }); continue }
+      const scanEgressCtx = { uid: a.uid, realm, provider: a.provider ?? DEFAULT_PROVIDER }
       try {
-        const tasks = await listTasks({ uid: a.uid, accessToken: credential.accessToken, realm }, env)
+        const tasks = await runWithEgressContext(scanEgressCtx, () =>
+          listTasks({ uid: a.uid, accessToken: credential.accessToken, realm }, env),
+        )
         const pending = tasks.filter((t) => !t.claimed)
         const claimed = tasks.filter((t) => t.claimed)
         const sumCredit = (list: typeof tasks): number => list.reduce((acc, t) => acc + t.credit, 0)
         const checkin = realm === 'cn'
-          ? await checkinActivity({ uid: a.uid, accessToken: credential.accessToken }, env).catch(() => undefined)
+          ? await runWithEgressContext(scanEgressCtx, () =>
+              checkinActivity({ uid: a.uid, accessToken: credential.accessToken }, env),
+            ).catch(() => undefined)
           : undefined
         out.push({
           uid: a.uid,
@@ -5102,10 +5379,9 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
         continue
       }
       try {
-        const snapshot = await fetchCampaignSnapshot(
-          { uid: a.uid, accessToken: credential.accessToken, realm: a.realm },
-          env,
-          spec,
+        const snapshot = await runWithEgressContext(
+          { uid: a.uid, realm: a.realm, provider: a.provider ?? DEFAULT_PROVIDER },
+          () => fetchCampaignSnapshot({ uid: a.uid, accessToken: credential.accessToken, realm: a.realm }, env, spec),
         )
         results.push({
           uid: a.uid,
@@ -5217,15 +5493,19 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
         continue
       }
       try {
-        const summary = await claimAccountCampaignTasks(
-          { uid: a.uid, accessToken: credential.accessToken, realm: a.realm },
-          env,
-          {
-            ...spec,
-            dryRun,
-            ...(taskCodes === undefined ? {} : { taskCodes }),
-            ...(gapMs === undefined ? {} : { gapMs }),
-          },
+        const summary = await runWithEgressContext(
+          { uid: a.uid, realm: a.realm, provider: a.provider ?? DEFAULT_PROVIDER },
+          () =>
+            claimAccountCampaignTasks(
+              { uid: a.uid, accessToken: credential.accessToken, realm: a.realm },
+              env,
+              {
+                ...spec,
+                dryRun,
+                ...(taskCodes === undefined ? {} : { taskCodes }),
+                ...(gapMs === undefined ? {} : { gapMs }),
+              },
+            ),
         )
         results.push({
           ...summary,
@@ -5836,6 +6116,14 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
           reason: info?.reason ?? '',
           hits: info?.hits ?? 0,
         })),
+        ...(() => {
+          const egress = resolveAccountEgressSummary({
+            uid: a.uid,
+            realm,
+            provider: a.provider ?? DEFAULT_PROVIDER,
+          })
+          return egress ? { egress } : {}
+        })(),
       })),
     })
   }
@@ -7237,6 +7525,7 @@ export async function refreshExpiringCredentials(
 
   interface RefreshTask {
     pool: DurableObjectStub<AccountPoolDO>
+    realm: string
     account: AccountState
     providerId: string
     provider: NonNullable<ReturnType<typeof findProvider>>
@@ -7315,6 +7604,7 @@ export async function refreshExpiringCredentials(
 
       const task: RefreshTask = {
         pool,
+        realm,
         account,
         providerId,
         provider,
@@ -7378,12 +7668,15 @@ export async function refreshExpiringCredentials(
       }
     }
 
-    const { pool, account, providerId, provider, credential, reason } = task
+    const { pool, realm, account, providerId, provider, credential, reason } = task
     summary.executedUids.push(account.uid)
     if (task.tier === 'keepalive') touchedKeepaliveSites.add(providerId)
 
     try {
-      const fresh = await provider.refresh!(credential, AbortSignal.timeout(30_000))
+      const fresh = await runWithEgressContext(
+        { uid: account.uid, realm, provider: providerId },
+        () => provider.refresh!(credential, AbortSignal.timeout(30_000)),
+      )
       await pool.putCredential(account.uid, fresh, Date.now())
       summary.refreshed += 1
       console.log(
@@ -7553,6 +7846,8 @@ export async function executeAccountBalanceRefresh(
   const { pool, account, providerId, provider } = candidate
   let { credential } = candidate
   const tag = options.logTag ?? 'cron'
+  const balEgressCtx = { uid: account.uid, realm: account.realm, provider: providerId }
+  return runWithEgressContext(balEgressCtx, async () => {
   if (provider.balance === undefined) {
     return { ok: false, error: '该供应商无余额端点' }
   }
@@ -7577,7 +7872,7 @@ export async function executeAccountBalanceRefresh(
         }
       }
     } catch (error) {
-      if (options.signal?.aborted) throw error
+      if (options.signal?.aborted || isEgressProxyError(error)) throw error
       const message = error instanceof Error ? error.message : String(error)
       const isAuth =
         providerId === 'codearts'
@@ -7630,7 +7925,9 @@ export async function executeAccountBalanceRefresh(
     }
     console.warn(`[${tag}] ${providerId} ${account.uid} 余额刷新失败（保持原值）：`, message)
 
-    if (providerId === 'codearts' && isCodeArtsNeedsReloginError(error)) {
+    if (isEgressProxyError(error)) {
+      // 出口代理不可用 / Fail-Closed：绝不误判为账号凭据失效或停用账号
+    } else if (providerId === 'codearts' && isCodeArtsNeedsReloginError(error)) {
       await pool.markNeedsRelogin(account.uid, message, now, { nonRenewable: true }).catch(() => false)
     } else if (isRefreshRevokedError(error)) {
       // refresh token 明确被吊销（invalid_grant / revoked）：直接标记需重登 + 不可续期，
@@ -7683,6 +7980,7 @@ export async function executeAccountBalanceRefresh(
     })
     return { ok: false, error: message }
   }
+  })
 }
 
 async function scheduled(event: ScheduledController, env: Env): Promise<void> {
@@ -7929,15 +8227,20 @@ export async function runScheduledProviderCheckins(
     }
     if (credential === undefined) continue
 
+    const cronCheckinEgressCtx = { uid: account.uid, realm: account.realm, provider: providerId }
     try {
       const beforeCheckinExtras = snapshotCredentialExtras(credential)
       let result: Awaited<ReturnType<NonNullable<Provider['checkin']>>>
       try {
-        result = await provider.checkin(credential, AbortSignal.timeout(30_000))
+        result = await runWithEgressContext(cronCheckinEgressCtx, () =>
+          provider.checkin!(credential!, AbortSignal.timeout(30_000)),
+        )
       } catch (err) {
         if (isCheckinAuthFailure(err) && provider.refresh !== undefined && credential.refreshToken !== '') {
           try {
-            credential = await provider.refresh(credential, AbortSignal.timeout(20_000))
+            credential = await runWithEgressContext(cronCheckinEgressCtx, () =>
+              provider.refresh!(credential!, AbortSignal.timeout(20_000)),
+            )
             await pool.putCredential(account.uid, credential, Date.now()).catch(() => {})
           } catch (refreshErr) {
             const msg = refreshErr instanceof Error ? refreshErr.message : String(refreshErr)
@@ -7953,7 +8256,9 @@ export async function runScheduledProviderCheckins(
             }
             throw refreshErr
           }
-          result = await provider.checkin(credential, AbortSignal.timeout(30_000))
+          result = await runWithEgressContext(cronCheckinEgressCtx, () =>
+            provider.checkin!(credential!, AbortSignal.timeout(30_000)),
+          )
         } else {
           throw err
         }
@@ -7970,7 +8275,9 @@ export async function runScheduledProviderCheckins(
         // 若本次同时领到其他奖励（如商汤一次性 +3000 登录奖励），仍回写余额快照
         if (result.gained > 0 && provider.capabilities.balance && provider.balance !== undefined) {
           try {
-            const bal = await provider.balance(credential, AbortSignal.timeout(15_000))
+            const bal = await runWithEgressContext(cronCheckinEgressCtx, () =>
+              provider.balance!(credential!, AbortSignal.timeout(15_000)),
+            )
             await pool.updateBalance(account.uid, Date.now(), {
               credits: bal.total,
               expiring: bal.expiring,
@@ -8002,7 +8309,9 @@ export async function runScheduledProviderCheckins(
         if (provider.capabilities.balance && provider.balance !== undefined) {
           const beforeExtras = snapshotCredentialExtras(credential)
           try {
-            const bal = await provider.balance(credential, AbortSignal.timeout(15_000))
+            const bal = await runWithEgressContext(cronCheckinEgressCtx, () =>
+              provider.balance!(credential!, AbortSignal.timeout(15_000)),
+            )
             await pool.updateBalance(account.uid, at, {
               credits: bal.total,
               expiring: bal.expiring,

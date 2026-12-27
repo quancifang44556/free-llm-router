@@ -79,6 +79,7 @@ import {
 } from '../upstream/audio.js'
 import { settleSubkeyUsage } from './authz.js'
 import { BodyTooLargeError, MAX_REQUEST_BYTES, readBytesCapped, readJsonCapped } from './body.js'
+import { runWithEgressContext } from './egress.js'
 import { json, jsonError } from './http.js'
 import { recordLog } from './server.js'
 
@@ -805,8 +806,9 @@ export async function executeMediaWithFailover<T>(
       }
       options.onAttempt?.(activeAccount)
 
+      const egressCtx = { uid: candidate.uid, realm: target.realm, provider: target.providerId }
       try {
-        const value = await fn(activeAccount)
+        const value = await runWithEgressContext(egressCtx, () => fn(activeAccount))
         const creditCost = options.extractCredit?.(value)
         if (typeof pool.noteSuccess === 'function') {
           const t = pool
@@ -822,7 +824,9 @@ export async function executeMediaWithFailover<T>(
         // 遇到 401 鉴权失败：先走 provider.refresh 刷新并回写池凭据，在当前账号重试一次
         if (isAuthFailure(firstError)) {
           try {
-            const refreshed = await doRefresh(target.providerId, cred, env)
+            const refreshed = await runWithEgressContext(egressCtx, () =>
+              doRefresh(target.providerId, cred, env),
+            )
             if (
               refreshed !== undefined &&
               refreshed.accessToken !== '' &&
@@ -833,7 +837,7 @@ export async function executeMediaWithFailover<T>(
               }
               activeAccount = { ...activeAccount, credential: refreshed }
               options.onAttempt?.(activeAccount)
-              const retryValue = await fn(activeAccount)
+              const retryValue = await runWithEgressContext(egressCtx, () => fn(activeAccount))
               const creditCost = options.extractCredit?.(retryValue)
               if (typeof pool.noteSuccess === 'function') {
                 const t = pool
@@ -1075,14 +1079,15 @@ async function callSingleOwnerWithRefresh<T>(
     pool,
   }
 
+  const egressCtx = { uid: owner.uid, realm: owner.realm, provider: owner.providerId }
   try {
-    const value = await fn(account)
+    const value = await runWithEgressContext(egressCtx, () => fn(account))
     return { value, account }
   } catch (error) {
     if (isAuthFailure(error)) {
       let refreshed: ProviderCredential | undefined
       try {
-        refreshed = await refreshImpl(owner.providerId, cred, env)
+        refreshed = await runWithEgressContext(egressCtx, () => refreshImpl(owner.providerId, cred, env))
       } catch (refreshErr) {
         if (isRefreshRevokedError(refreshErr) && typeof pool.markNeedsRelogin === 'function') {
           const reason = refreshErr instanceof Error ? refreshErr.message : String(refreshErr)
@@ -1099,7 +1104,7 @@ async function callSingleOwnerWithRefresh<T>(
           await pool.putCredential(owner.uid, refreshed, Date.now())
         }
         account = { ...account, credential: refreshed }
-        const retryVal = await fn(account)
+        const retryVal = await runWithEgressContext(egressCtx, () => fn(account))
         return { value: retryVal, account }
       }
     }
@@ -1141,8 +1146,9 @@ async function probeAndAdoptTask<T>(
         pool,
       }
 
+      const probeEgressCtx = { uid: acc.uid, realm: target.realm, provider: target.providerId }
       try {
-        const value = await fn(selected)
+        const value = await runWithEgressContext(probeEgressCtx, () => fn(selected))
         ledger.adopt({
           kind,
           taskId,
@@ -1156,7 +1162,9 @@ async function probeAndAdoptTask<T>(
         let err: unknown = firstErr
         if (isAuthFailure(firstErr)) {
           try {
-            const refreshed = await refreshImpl(target.providerId, cred, env)
+            const refreshed = await runWithEgressContext(probeEgressCtx, () =>
+              refreshImpl(target.providerId, cred, env),
+            )
             if (
               refreshed !== undefined &&
               refreshed.accessToken !== '' &&
@@ -1166,7 +1174,7 @@ async function probeAndAdoptTask<T>(
                 await pool.putCredential(acc.uid, refreshed, Date.now())
               }
               selected = { ...selected, credential: refreshed }
-              const retryVal = await fn(selected)
+              const retryVal = await runWithEgressContext(probeEgressCtx, () => fn(selected))
               ledger.adopt({
                 kind,
                 taskId,

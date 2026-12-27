@@ -6,6 +6,7 @@ import {
   ChevronDown,
   ChevronRight,
   Download,
+  Globe,
   GripVertical,
   HelpCircle,
   Layers,
@@ -29,6 +30,7 @@ import {
 } from 'lucide-react'
 import { Fragment, useEffect, useMemo, useRef, useState, type KeyboardEvent, type PointerEvent } from 'react'
 import { PageHeader } from '@/components/layout/PageHeader'
+import { AccountEgressDialog } from '@/components/AccountEgressDialog'
 import { PIN_META, PinBadge } from '@/components/PinBadge'
 import { StatCardCompact as StatCard } from '@/components/StatCard'
 import { Badge } from '@/components/ui/badge'
@@ -818,6 +820,9 @@ export function AccountsTable({
   const [confirm, setConfirm] = useState<Account | null>(null)
   /** 正在编辑防封设置的账号（null = 弹窗关闭）。 */
   const [safetyFor, setSafetyFor] = useState<Account | null>(null)
+  /** 正在编辑出口 IP 设置的单账号或批量账号列表。 */
+  const [egressFor, setEgressFor] = useState<Account | null>(null)
+  const [batchEgressOpen, setBatchEgressOpen] = useState(false)
   const [selected, setSelected] = useState<Set<string>>(new Set())
   const [collapsed, setCollapsed] = useState<Set<string>>(new Set())
   /** 点击积分表头 `?` 展开/收起余额口径说明（照顾移动端无法 hover title 的场景）。 */
@@ -968,6 +973,16 @@ export function AccountsTable({
             >
               {batchBalance.isPending ? <Loader2 className="animate-spin" strokeWidth={1.75} /> : <RefreshCw strokeWidth={1.75} />}
               批量刷余额
+            </Button>
+            <Button
+              variant="outline"
+              size="sm"
+              className="h-7 px-2.5 text-xs"
+              disabled={batchToggle.isPending || batchBalance.isPending}
+              onClick={() => setBatchEgressOpen(true)}
+            >
+              <Globe strokeWidth={1.75} />
+              批量设出口
             </Button>
             <Button
               variant="outline"
@@ -1131,6 +1146,28 @@ export function AccountsTable({
                   <div className="flex items-center gap-1.5 font-medium">
                     <span className="truncate">{a.nickname || '未命名'}</span>
                     {mode && <PinBadge mode={mode} />}
+                    {a.egress && (a.egress.effectiveSource !== 'direct' || a.egress.target !== 'inherit' || a.egress.unavailable) && (
+                      <button
+                        type="button"
+                        onClick={() => setEgressFor(a)}
+                        title={
+                          `出口：${a.egress.effectiveLabel}` +
+                          (a.egress.effectiveIp ? ` (${a.egress.effectiveIp})` : '') +
+                          (a.egress.effectiveLocation ? ` · ${a.egress.effectiveLocation}` : '') +
+                          (a.egress.fallbackDirect ? ' · 故障回退直连' : ' · Fail-Closed') +
+                          '（点击修改）'
+                        }
+                        className={cn(
+                          'inline-flex max-w-[130px] shrink-0 cursor-pointer items-center gap-1 rounded-full border px-1.5 py-px font-sans text-[10.5px] font-medium transition-colors',
+                          a.egress.unavailable
+                            ? 'border-danger/35 bg-danger/10 text-danger'
+                            : 'border-[#0071E3]/25 bg-[#0071E3]/[0.07] text-[#0071E3] hover:bg-[#0071E3]/15 dark:border-[#0A84FF]/30 dark:bg-[#0A84FF]/15 dark:text-[#409CFF]',
+                        )}
+                      >
+                        <Globe className="size-2.5 shrink-0" strokeWidth={2} />
+                        <span className="truncate">{a.egress.effectiveLabel}</span>
+                      </button>
+                    )}
                   </div>
                   <div className="flex items-center gap-2">
                     <div
@@ -1315,6 +1352,9 @@ export function AccountsTable({
                       <MenuItem onSelect={() => setSafetyFor(a)}>
                         <Shield /> 防封设置（本账号）
                       </MenuItem>
+                      <MenuItem onSelect={() => setEgressFor(a)}>
+                        <Globe /> 出口 IP（本账号）
+                      </MenuItem>
                       <MenuItem onSelect={() => toggle.mutate(a)}>
                         <Power /> {a.disabled ? '启用（同时清除冷却）' : '停用'}
                       </MenuItem>
@@ -1440,6 +1480,17 @@ export function AccountsTable({
       </Dialog>
 
       <AccountSafetyDialog account={safetyFor} onClose={() => setSafetyFor(null)} />
+      <AccountEgressDialog
+        account={batchEgressOpen ? null : egressFor}
+        batchAccounts={batchEgressOpen ? selectedAccounts : undefined}
+        onClose={() => {
+          setEgressFor(null)
+          if (batchEgressOpen) {
+            setBatchEgressOpen(false)
+            setSelected(new Set())
+          }
+        }}
+      />
     </>
   )
 }

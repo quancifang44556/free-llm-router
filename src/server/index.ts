@@ -29,8 +29,8 @@ import {
 import { isDataPlaneAuthPath } from '../gateway/authz.js'
 import { createNodeRuntime } from './env.js'
 import { installNodeDeviceTokenRuntime, type NodeDeviceTokenRuntime } from './device-token-node.js'
+import { installNodeEgressRuntime, type NodeEgressRuntime } from './egress-node.js'
 import { installNodeSelfUpdateRuntime, type NodeSelfUpdateRuntime } from './self-update-node.js'
-import { installUpstreamProxies, redactProxyUrl, type InstalledUpstreamProxies } from './cn-proxy.js'
 import worker, { checkWarmBalanceEligibility, executeAccountBalanceRefresh } from '../index.js'
 
 export interface ServerOptions {
@@ -326,8 +326,26 @@ export function startServer(options: ServerOptions = {}) {
   const runtime = createNodeRuntime(options.databasePath)
   const { env, db, taskRunnerNamespace } = runtime
 
-  // 0. 启动前准备：装配国内版 Buddy 设备令牌运行时（文件热读 / Windows 本机自动探测 / Wine）
+  // 0. 启动前准备：装配国内版 Buddy 设备令牌运行时 + 统一单点出口代理池运行时（整合面板节点池与 .env 兼容规则）
   let deviceTokenRuntime: NodeDeviceTokenRuntime | undefined = installNodeDeviceTokenRuntime(env)
+  const cnProxyRaw = process.env.CN_UPSTREAM_PROXY?.trim() ?? ''
+  const globalPoolRaw = process.env.GLOBAL_EGRESS_PROXIES?.trim() ?? ''
+  const globalPinnedRaw = process.env.GLOBAL_EGRESS_PINNED?.trim() ?? ''
+  let egressRuntime: NodeEgressRuntime | undefined
+  try {
+    egressRuntime = installNodeEgressRuntime({
+      env,
+      db,
+      ...(cnProxyRaw !== '' ? { cnProxyUrl: cnProxyRaw } : {}),
+      ...(globalPoolRaw !== '' ? { globalPoolRaw } : {}),
+      ...(globalPinnedRaw !== '' ? { globalPinnedRaw } : {}),
+    })
+  } catch (error) {
+    console.error(
+      `⚠️ [Egress Proxy] 代理池初始化异常，已回退直连：`,
+      error instanceof Error ? error.message : String(error),
+    )
+  }
   let activeDataRequests = 0
   let shutdownFn: ((exitCode?: number) => void) | undefined
   let selfUpdateRuntime: NodeSelfUpdateRuntime | undefined = installNodeSelfUpdateRuntime({
@@ -666,41 +684,13 @@ export function startServer(options: ServerOptions = {}) {
     }
   })
 
-  // 5. 启动监听（可选国内/国际分流出口代理：CN 走广州，Global 按 UID 固定分流多海外 VPS）
-  const cnProxyRaw = process.env.CN_UPSTREAM_PROXY?.trim() ?? ''
-  const globalPoolRaw = process.env.GLOBAL_EGRESS_PROXIES?.trim() ?? ''
-  const globalPinnedRaw = process.env.GLOBAL_EGRESS_PINNED?.trim() ?? ''
-  let installedProxies: InstalledUpstreamProxies | undefined
-  if (cnProxyRaw !== '' || globalPoolRaw !== '' || globalPinnedRaw !== '') {
-    try {
-      installedProxies = installUpstreamProxies({
-        ...(cnProxyRaw !== '' ? { cnProxyUrl: cnProxyRaw } : {}),
-        ...(globalPoolRaw !== '' ? { globalPoolRaw } : {}),
-        ...(globalPinnedRaw !== '' ? { globalPinnedRaw } : {}),
-      })
-    } catch (error) {
-      console.error(
-        `⚠️ [Egress Proxy] 代理配置无效，已回退直连：`,
-        error instanceof Error ? error.message : String(error),
-      )
-    }
-  }
-  const globalSummary =
-    installedProxies && installedProxies.globalPool.length > 0
-      ? installedProxies.globalPool
-          .map((n) => `${n.label}(${n.url === 'direct' ? 'direct' : redactProxyUrl(n.url)})`)
-          .join(', ') +
-        (installedProxies.pinnedCount > 0 ? ` · 显式绑定 ${installedProxies.pinnedCount} 号` : '')
-      : installedProxies && installedProxies.pinnedCount > 0
-        ? `显式绑定 ${installedProxies.pinnedCount} 号`
-        : ''
-
+  // 5. 启动监听
   server.listen(port, host, () => {
     if (localMode) {
       // 本地版启动器 start-local.mjs 已输出完整面板地址与口令框体，此处仅输出单行就绪确认，避免「VPS」字样双横幅冲突
       const displayHost = host === '0.0.0.0' || host === '::' ? '127.0.0.1' : host
       console.log(
-        `  ✅ 服务已就绪（监听 http://${displayHost}:${port} · 自动任务${autoCron ? '已启用' : '已禁用'} · 设备令牌: ${deviceTokenRuntime?.label ?? '未配置'} · 在线更新: ${selfUpdateRuntime?.label ?? '关闭'}）\n`,
+        `  ✅ 服务已就绪（监听 http://${displayHost}:${port} · 自动任务${autoCron ? '已启用' : '已禁用'} · 设备令牌: ${deviceTokenRuntime?.label ?? '未配置'} · 出口代理: ${egressRuntime?.label ?? '直连'} · 在线更新: ${selfUpdateRuntime?.label ?? '关闭'}）\n`,
       )
       return
     }
@@ -716,7 +706,8 @@ export function startServer(options: ServerOptions = {}) {
   ▸ 鉴权密钥: ${env.API_KEY ? '已配置 (Bearer ****)' : '未设置 (所有请求都会返回 401)'}
   ▸ 自动任务: ${autoCron ? '已启用 (每小时巡检与自动签到)' : '已禁用'}
   ▸ 设备令牌: ${deviceTokenRuntime?.label ?? '未配置'}
-  ▸ 在线更新: ${selfUpdateRuntime?.label ?? '关闭'}${installedProxies?.cnProxyLabel ? `\n  ▸ 国内出口: ${installedProxies.cnProxyLabel} (仅分流国内 Buddy 域)` : ''}${globalSummary ? `\n  ▸ 国际出口: ${globalSummary}` : ''}
+  ▸ 出口代理: ${egressRuntime?.label ?? '直连'}
+  ▸ 在线更新: ${selfUpdateRuntime?.label ?? '关闭'}
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 `)
   })
@@ -736,9 +727,9 @@ export function startServer(options: ServerOptions = {}) {
       deviceTokenRuntime.dispose()
       deviceTokenRuntime = undefined
     }
-    if (installedProxies) {
-      installedProxies.uninstall()
-      installedProxies = undefined
+    if (egressRuntime) {
+      egressRuntime.dispose()
+      egressRuntime = undefined
     }
     if (cronInterval) clearInterval(cronInterval)
     clearInterval(pruneInterval)
@@ -795,6 +786,10 @@ export function startServer(options: ServerOptions = {}) {
     if (deviceTokenRuntime) {
       deviceTokenRuntime.dispose()
       deviceTokenRuntime = undefined
+    }
+    if (egressRuntime) {
+      egressRuntime.dispose()
+      egressRuntime = undefined
     }
     if (cronInterval) clearInterval(cronInterval)
     clearInterval(pruneInterval)
