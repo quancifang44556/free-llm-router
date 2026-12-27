@@ -31,6 +31,7 @@ import {
   runMediaVideoSubmit,
   type MediaExecutionHooks,
 } from './media-router.js'
+import { BodyTooLargeError, readJsonCapped } from './body.js'
 import { recordLog } from './server.js'
 
 /** MCP 协议版本（客户端发什么我们回什么，不认识就回最新的）。 */
@@ -651,8 +652,21 @@ export async function handleMcp(
 
   let payload: unknown
   try {
-    payload = await request.json()
-  } catch {
+    payload = await readJsonCapped(request)
+  } catch (err) {
+    if (err instanceof BodyTooLargeError) {
+      return new Response(
+        JSON.stringify({
+          jsonrpc: '2.0',
+          id: null,
+          error: { code: RPC.invalidRequest, message: '请求体超过允许上限' },
+        }),
+        {
+          status: 413,
+          headers: { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' },
+        },
+      )
+    }
     return fail(null, RPC.parseError, '请求体不是合法 JSON')
   }
 

@@ -203,7 +203,7 @@ import {
   resolveRequestApiKey,
 } from './gateway/authz.js'
 import { authBlocked, noteAuthFailure, noteAuthSuccess } from './gateway/inbound-limit.js'
-import { BodyTooLargeError, MAX_IMPORT_BYTES, MAX_REQUEST_BYTES, readJsonCapped } from './gateway/body.js'
+import { BodyTooLargeError, MAX_IMPORT_BYTES, MAX_REQUEST_BYTES, readJsonCapped, readTextCapped } from './gateway/body.js'
 import { checkinActivity, fetchBalance, isCheckinSecurityBlockedError } from './upstream/checkin.js'
 import { claimCompensation, fetchCompensationStatus } from './upstream/compensation.js'
 import {
@@ -972,9 +972,19 @@ async function handleCodeArtsCallback(
   path: string,
 ): Promise<Response> {
   // ── state：路径优先，其次 query ──
-  let state = path.startsWith(`${CODEARTS_LOGIN_CALLBACK_PATH}/`)
-    ? decodeURIComponent(path.slice(CODEARTS_LOGIN_CALLBACK_PATH.length + 1))
-    : ''
+  let state = ''
+  if (path.startsWith(`${CODEARTS_LOGIN_CALLBACK_PATH}/`)) {
+    try {
+      state = decodeURIComponent(path.slice(CODEARTS_LOGIN_CALLBACK_PATH.length + 1))
+    } catch {
+      return loginCallbackPage({
+        status: 400,
+        ok: false,
+        title: '回调参数编码非法',
+        detail: '回调路径中的 state 百分号编码无法解码。请在面板重新发起登录。',
+      })
+    }
+  }
   const params = url.searchParams
   if (state === '') state = params.get('state') ?? ''
   let secret = params.get('secret') ?? ''
@@ -1033,7 +1043,7 @@ async function handleCodeArtsCallback(
   // ⚠️ 只记**参数名与长度**，不记 `secret` 的值 —— 它是换取凭据的能力凭证，
   // 写进日志等于泄漏（日志会进面板、也可能被导出）。
   console.log(
-    `[codearts-callback] 收到回跳：path=${path.slice(0, 60)} `
+    `[codearts-callback] 收到回跳：route=${CODEARTS_LOGIN_CALLBACK_PATH} `
     + `params=[${[...params.keys()].join(',')}] `
     + `secretLen=${secret.length} stateLen=${state.length}`,
   )
@@ -1233,9 +1243,19 @@ async function handleTraeCallback(
   path: string,
 ): Promise<Response> {
   // ── state：路径优先，其次 query ──
-  let state = path.startsWith(`${TRAE_LOGIN_CALLBACK_PATH}/`)
-    ? decodeURIComponent(path.slice(TRAE_LOGIN_CALLBACK_PATH.length + 1))
-    : ''
+  let state = ''
+  if (path.startsWith(`${TRAE_LOGIN_CALLBACK_PATH}/`)) {
+    try {
+      state = decodeURIComponent(path.slice(TRAE_LOGIN_CALLBACK_PATH.length + 1))
+    } catch {
+      return loginCallbackPage({
+        status: 400,
+        ok: false,
+        title: '回调参数编码非法',
+        detail: '回调路径中的 state 百分号编码无法解码。请在面板重新发起登录。',
+      })
+    }
+  }
   const params = url.searchParams
   if (state === '') state = params.get('state') ?? ''
 
@@ -1259,7 +1279,7 @@ async function handleTraeCallback(
   // ⚠️ 只记**参数名与长度**，不记 `refreshToken` / `userJwt` 的值 ——
   // 它们是能换取凭据的秘密，写进日志等于泄漏（日志会进面板、也可能被导出）。
   console.log(
-    `[trae-callback] 收到回跳：path=${path.slice(0, 60)} `
+    `[trae-callback] 收到回跳：route=${TRAE_LOGIN_CALLBACK_PATH} `
     + `params=[${[...search.keys()].join(',')}] stateLen=${state.length}`,
   )
 
@@ -4274,7 +4294,7 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
     } catch {
       return json({ error: { message: 'uid 编码非法' } }, 400)
     }
-    if (!targetUid || targetUid.length > 128) {
+    if (!targetUid || !isValidUid(targetUid)) {
       return json({ error: { message: 'uid 非法' } }, 400)
     }
     if (request.method === 'PUT') {
@@ -5015,7 +5035,10 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
       return json({ ok: false, error: 'invalid date, expected YYYY-MM-DD' }, 400)
     }
     const dayEndMs = sinceMs + 86_400_000
-    const untilMs = Math.min(dayEndMs, Date.now())
+    // 历史日截止到当日最后一毫秒（dayEndMs - 1），避免次日 00:00:00.000 的整点快照被前后两天双计；
+    // 未来日期时 Math.min 会得到 now < sinceMs，响应里再夹到 >= sinceMs 避免 until < since。
+    const isToday = date === todayUtc8
+    const untilMs = Math.min(isToday ? dayEndMs : dayEndMs - 1, Date.now())
     const trendStartDay = new Date(sinceMs - 6 * 86_400_000 + 8 * 60 * 60 * 1000).toISOString().slice(0, 10)
     const pool = env.ACCOUNT_POOL.get(env.ACCOUNT_POOL.idFromName(realm))
     const res = await pool.getDailyCredits(sinceMs, Math.max(sinceMs, untilMs), trendStartDay)
@@ -5025,7 +5048,7 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
       date,
       timezone: 'UTC+8',
       since: sinceMs,
-      until: untilMs,
+      until: Math.max(sinceMs, untilMs),
       ...res,
     })
   }
@@ -6409,21 +6432,41 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
   }
 
   if (path === '/v1/search' && request.method === 'POST') {
+    const denied = checkMediaSubkeyModel(subkeyRecord, ['wb-search', 'workbuddy/wb-search', 'buddy/wb-search'])
+    if (denied !== undefined) return denied
     return await handleSearch(request, env, ctx)
   }
 
   if (path === '/v1/fetch' && request.method === 'POST') {
+    const denied = checkMediaSubkeyModel(subkeyRecord, ['wb-fetch', 'workbuddy/wb-fetch', 'buddy/wb-fetch'])
+    if (denied !== undefined) return denied
     return await handleFetch(request, env, ctx)
   }
 
   // ── 网页工具网关（与 /v1/search、/v1/fetch 同后端，只是换成 tools 命名） ──
   if (path === '/v1/tools/search' && request.method === 'POST') {
+    const denied = checkMediaSubkeyModel(subkeyRecord, ['wb-search', 'workbuddy/wb-search', 'buddy/wb-search'])
+    if (denied !== undefined) return denied
     return await handleSearch(request, env, ctx)
   }
   if (path === '/v1/tools/fetch' && request.method === 'POST') {
+    const denied = checkMediaSubkeyModel(subkeyRecord, ['wb-fetch', 'workbuddy/wb-fetch', 'buddy/wb-fetch'])
+    if (denied !== undefined) return denied
     return await handleFetch(request, env, ctx)
   }
   if ((path === '/v1/tools/search_fetch' || path === '/v1/tools/search-fetch') && request.method === 'POST') {
+    const combinedDenied = checkMediaSubkeyModel(subkeyRecord, [
+      'wb-search-fetch',
+      'workbuddy/wb-search-fetch',
+      'buddy/wb-search-fetch',
+    ])
+    if (combinedDenied !== undefined) {
+      // 未放行组合模型时，同时具备 wb-search 与 wb-fetch 两个独立权限也允许调用
+      const searchDenied = checkMediaSubkeyModel(subkeyRecord, ['wb-search', 'workbuddy/wb-search', 'buddy/wb-search'])
+      const fetchDenied = checkMediaSubkeyModel(subkeyRecord, ['wb-fetch', 'workbuddy/wb-fetch', 'buddy/wb-fetch'])
+      if (searchDenied !== undefined) return searchDenied
+      if (fetchDenied !== undefined) return fetchDenied
+    }
     return await handleSearchFetch(request, env, ctx)
   }
 
@@ -6851,6 +6894,10 @@ function isVideoModelId(model: string): boolean {
 
 function mcpToolModelCandidates(toolName: string, argModel: string): string[] | undefined {
   switch (toolName) {
+    case 'web_search':
+      return ['wb-search', 'workbuddy/wb-search', 'buddy/wb-search']
+    case 'web_fetch':
+      return ['wb-fetch', 'workbuddy/wb-fetch', 'buddy/wb-fetch']
     case 'generate_image':
     case 'edit_image':
       return imageModelCandidates(argModel)
@@ -6981,7 +7028,7 @@ async function runWithModelFallback(input: {
   } catch {}
   if (fallbackCfg === undefined) return (await call(request)).response
 
-  const rawBodyText = await request.clone().text().catch(() => '')
+  const rawBodyText = await readTextCapped(request.clone() as unknown as Response, MAX_REQUEST_BYTES).catch(() => '')
   let parsedBody: Record<string, unknown> | undefined
   try {
     const obj = JSON.parse(rawBodyText) as unknown

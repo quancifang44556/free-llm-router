@@ -27,6 +27,7 @@
  */
 import type { Env } from '../env.js'
 import { callUpstream, classify, isChallengePage, UpstreamError } from './client.js'
+import { readTextCapped } from '../gateway/body.js'
 import { clientIdentityHeaders, DESKTOP_VERSION, desktopHeaders, desktopUserAgent } from './headers.js'
 
 /** 国际版 web 域（**固定**，不跟随 `UPSTREAM_WEB_BASE`）。 */
@@ -1138,8 +1139,11 @@ function isPrivateIPv6(groups: readonly number[]): boolean {
   if ((g0 & 0xfe00) === 0xfc00) return true // fc00::/7 unique local
   if ((g0 & 0xff00) === 0xff00) return true // multicast
   if (g0 === 0x0064 && g1 === 0xff9b && g2 === 0 && g3 === 0 && g4 === 0 && g5 === 0) return true // 64:ff9b::/96 NAT64
+  if (g0 === 0x0064 && g1 === 0xff9b && g2 === 0x0001) return true // 64:ff9b:1::/48 local-use NAT64
   if (g0 === 0x2002) return true // 2002::/16 6to4
   if (g0 === 0x2001 && g1 === 0x0db8) return true // documentation
+  if (g0 === 0x2001 && g1 === 0x0000) return true // 2001::/32 Teredo
+  if (g0 === 0x0100 && g1 === 0 && g2 === 0 && g3 === 0) return true // 100::/64 discard-only
   return false
 }
 
@@ -1272,7 +1276,7 @@ export async function directFetch(url: string): Promise<FetchResult> {
   const contentType = res.headers.get('content-type') ?? ''
   // 非 HTML：仅在 2xx 成功时把纯文本 / JSON / markdown 原样返回；非 2xx 错误页必须抛错！
   if (!/text\/html|application\/xhtml/i.test(contentType)) {
-    const text = await res.text()
+    const text = await readTextCapped(res, 200_000)
     if (!res.ok) {
       throw new UpstreamError({
         kind: 'unknown',
@@ -1281,10 +1285,10 @@ export async function directFetch(url: string): Promise<FetchResult> {
         detail: `url=${url}`,
       })
     }
-    return { url: finalUrl, title: '', content: text.slice(0, 200_000) }
+    return { url: finalUrl, title: '', content: text }
   }
 
-  const html = (await res.text()).slice(0, 2_000_000)
+  const html = await readTextCapped(res, 2_000_000)
   /**
    * ⚠️ **先判盾、再看状态码**（2026-11-07 实测）。
    *

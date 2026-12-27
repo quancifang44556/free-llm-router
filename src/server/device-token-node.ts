@@ -117,8 +117,19 @@ function buildFetchScript(outJsonPath?: string, argOffset = 1): string {
   ].join('\n')
 }
 
+/** 目录模式下按号 uid 的白名单（与 `isValidUid` 同口径），防止 `../` 等路径穿越。 */
+const SAFE_UID_PATTERN = /^[A-Za-z0-9_:-]{1,128}$/
+
+/** 候选路径必须严格位于根目录内部（拒绝 `..` 越界与绝对路径）。 */
+function isInsideRoot(rootPath: string, candidatePath: string): boolean {
+  const rootResolved = path.resolve(rootPath)
+  const candidateResolved = path.resolve(candidatePath)
+  const rel = path.relative(rootResolved, candidateResolved)
+  return rel !== '' && !rel.startsWith('..') && !path.isAbsolute(rel)
+}
+
 /** 创建带 5 秒缓存的 `DEVICE_TOKEN_FILE` 文件/按号目录热读器。 */
-function createFileReader(filePath: string) {
+export function createFileReader(filePath: string) {
   const cache = new Map<string, { at: number; result: DeviceTokenFileReadResult }>()
   const readOne = (uid?: string): DeviceTokenFileReadResult => {
     const forceReload = uid === '__flr_force_reload__'
@@ -136,19 +147,38 @@ function createFileReader(filePath: string) {
     try {
       const st = fs.statSync(filePath)
       if (st.isDirectory()) {
-        const candidates = uid?.trim()
-          ? [path.join(filePath, `${uid.trim()}.txt`), path.join(filePath, uid.trim())]
+        const trimmedUid = uid?.trim() ?? ''
+        if (trimmedUid !== '' && !SAFE_UID_PATTERN.test(trimmedUid)) {
+          result = { configured: true, sourcePath: filePath, error: '按号 uid 非法，拒绝读取令牌文件' }
+          cache.set(key, { at: now, result })
+          return result
+        }
+        const candidates = trimmedUid !== ''
+          ? [path.join(filePath, `${trimmedUid}.txt`), path.join(filePath, trimmedUid)]
           : [path.join(filePath, 'default.txt')]
-        const found = candidates.find((p) => fs.existsSync(p))
+        const found = candidates.find((p) => {
+          if (!isInsideRoot(filePath, p)) return false
+          try {
+            fs.lstatSync(p)
+            return true
+          } catch {
+            return false
+          }
+        })
         if (!found) {
-          result = { configured: true, sourcePath: filePath, error: uid ? `缺少按号令牌文件` : '' }
+          result = { configured: true, sourcePath: filePath, error: trimmedUid !== '' ? `缺少按号令牌文件` : '' }
           cache.set(key, { at: now, result })
           return result
         }
         resolvedPath = found
       }
-      const fst = fs.statSync(resolvedPath)
-      if (fst.size > FILE_MAX_BYTES) {
+      // ⚠️ 用 lstat 而非 stat：符号链接可被指向目录外任意文件，必须显式拒绝。
+      const fst = fs.lstatSync(resolvedPath)
+      if (fst.isSymbolicLink()) {
+        result = { configured: true, sourcePath: resolvedPath, error: '令牌文件不允许是符号链接' }
+      } else if (!fst.isFile()) {
+        result = { configured: true, sourcePath: resolvedPath, error: '令牌路径不是普通文件' }
+      } else if (fst.size > FILE_MAX_BYTES) {
         result = { configured: true, sourcePath: resolvedPath, error: `令牌文件过大（${fst.size} B > ${FILE_MAX_BYTES} B）` }
       } else {
         const raw = fs.readFileSync(resolvedPath, 'utf8').replace(/^\uFEFF/, '').trim()
@@ -253,6 +283,7 @@ export function installNodeDeviceTokenRuntime(env: Env): NodeDeviceTokenRuntime 
 
     inflight = (async () => {
       autoStatus.lastAttemptAt = Date.now()
+      let tempDir = ''
       let tempScript = ''
       let tempOut = ''
       try {
@@ -265,12 +296,21 @@ export function installNodeDeviceTokenRuntime(env: Env): NodeDeviceTokenRuntime 
           const childEnv: NodeJS.ProcessEnv = { ...process.env }
 
           if (useWine) {
-            // Wine 管道易阻塞，改为临时脚本 + 临时输出文件
-            const tmpDir = os.tmpdir()
-            const tag = `${process.pid}-${Date.now()}`
-            tempScript = path.join(tmpDir, `flr-dt-${tag}.cjs`)
-            tempOut = path.join(tmpDir, `flr-dt-${tag}.json`)
-            fs.writeFileSync(tempScript, buildFetchScript(toWinePath(tempOut), 2), 'utf8')
+            // Wine 管道易阻塞，改为临时脚本 + 临时输出文件。
+            // ⚠️ 必须用 mkdtemp 创建 0700 随机临时目录（不再按 pid/时间戳拼可预测路径），
+            // 避免同机其它用户/进程预置同名文件或软链接劫持读写。
+            tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'flr-dt-'))
+            try {
+              fs.chmodSync(tempDir, 0o700)
+            } catch {
+              // Windows 等平台可能不支持 POSIX 权限位，忽略
+            }
+            tempScript = path.join(tempDir, 'fetch.cjs')
+            tempOut = path.join(tempDir, 'out.json')
+            fs.writeFileSync(tempScript, buildFetchScript(toWinePath(tempOut), 2), {
+              encoding: 'utf8',
+              mode: 0o600,
+            })
             const wineCandidates = ['/usr/bin/wine64', '/usr/lib/wine/wine64', '/usr/bin/wine']
             cmd = wineCandidates.find((p) => fs.existsSync(p)) ?? 'wine64'
             childEnv.WINEDEBUG = '-all'
@@ -332,11 +372,19 @@ export function installNodeDeviceTokenRuntime(env: Env): NodeDeviceTokenRuntime 
           child.on('close', (code) => {
             clearTimeout(killTimer)
             activeChild = undefined
-            if (useWine && tempOut && fs.existsSync(tempOut)) {
-              const fileOut = fs.readFileSync(tempOut, 'utf8')
-              if (fileOut.trim()) {
-                resolve(fileOut.trim())
-                return
+            if (useWine && tempOut) {
+              // 读取 Wine 结果文件前同样校验：必须是普通文件（拒绝符号链接）且大小受限。
+              try {
+                const outStat = fs.lstatSync(tempOut)
+                if (outStat.isFile() && !outStat.isSymbolicLink() && outStat.size <= 64 * 1024) {
+                  const fileOut = fs.readFileSync(tempOut, 'utf8')
+                  if (fileOut.trim()) {
+                    resolve(fileOut.trim())
+                    return
+                  }
+                }
+              } catch {
+                // 结果文件不存在或不可读：继续走 stdout / 退出码分支
               }
             }
             if (code !== 0 && !stdout.trim()) {
@@ -369,16 +417,9 @@ export function installNodeDeviceTokenRuntime(env: Env): NodeDeviceTokenRuntime 
         return false
       } finally {
         inflight = undefined
-        if (tempScript) {
+        if (tempDir) {
           try {
-            fs.rmSync(tempScript, { force: true })
-          } catch {
-            // ignore
-          }
-        }
-        if (tempOut) {
-          try {
-            fs.rmSync(tempOut, { force: true })
+            fs.rmSync(tempDir, { recursive: true, force: true })
           } catch {
             // ignore
           }
