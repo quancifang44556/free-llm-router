@@ -43,6 +43,34 @@ import {
 } from '../gateway/aggregate.js'
 import { appendBalanceSample, detectBurnRate } from './burn-rate.js'
 import {
+  DEFAULT_CEILING_PCT,
+  DEFAULT_PACE_WINDOW_HOURS,
+  isRoutingStrategy,
+  rankAccountsByCeiling,
+  rankAccountsByPace,
+  sanitizeCeilingPct,
+  sanitizePaceWindowHours,
+  type RoutingStrategy,
+} from './schedule.js'
+import {
+  defaultIntentRoutingConfig,
+  sanitizeIntentRoutingConfig,
+  type IntentRoutingStoredConfig,
+} from '../gateway/intent-routing.js'
+import {
+  defaultWindowWarmupConfig,
+  defaultWindowWarmupState,
+  sanitizeWindowWarmupConfig,
+  sanitizeWindowWarmupState,
+  type WindowWarmupConfig,
+  type WindowWarmupState,
+} from '../gateway/window-warmup.js'
+import {
+  defaultOtelConfig,
+  sanitizeOtelConfig,
+  type OtelStoredConfig,
+} from '../gateway/otel.js'
+import {
   type AccountState,
   type RestrictionGateState,
   type SafetyOverride,
@@ -531,7 +559,11 @@ function unavailableReason(
 
 /** 账号池的对外 RPC 面（Worker 通过 stub 调用）。 */
 export interface RoutingConfig {
-  strategy: 'expiry' | 'roundrobin' | 'random'
+  strategy: RoutingStrategy
+  /** `ceiling` 策略的单号消耗占比上限百分比（1–99，默认 80）。 */
+  ceilingPct?: number
+  /** `pace` 策略无明确过期时刻时的默认兜底估算窗口（小时，1–720，默认 24）。 */
+  paceWindowHours?: number
   maxRetries: number
   softCooldownSeconds: number
   autoTaskCron: boolean
@@ -1057,9 +1089,11 @@ export class AccountPoolDO extends DurableObject<Env> {
 
     // ⚠️ 必须 await 读取（缓存未命中就读 storage）：此前只读内存缓存，
     // DO 重启 / Node 进程重启后缓存为空就静默回落到轮询，面板上选的策略形同虚设。
-    const strategy = (await this.routingConfig()).strategy
+    const routingCfg = await this.routingConfig()
+    const strategy = routingCfg.strategy
+    const forceExpiryPrefix = request.expiringOnly === true || request.expiringStrict === true
 
-    if (strategy === 'random') {
+    if (!forceExpiryPrefix && strategy === 'random') {
       const weights = pool.map((s) => 1 + Math.max(0, s.credits) / 100)
       const total = weights.reduce((a, b) => a + b, 0)
       let roll = Math.random() * total
@@ -1072,6 +1106,29 @@ export class AccountPoolDO extends DurableObject<Env> {
             return { uid: pickedFallback.uid, state: pickedFallback }
           }
         }
+      }
+    } else if (!forceExpiryPrefix && strategy === 'pace') {
+      const sorted = rankAccountsByPace(
+        pool,
+        now,
+        (uid) => this.notePickedAt(uid),
+        routingCfg.paceWindowHours,
+      )
+      const chosen = sorted[0]
+      if (chosen !== undefined) {
+        this.notePicked(chosen.uid, now)
+        return { uid: chosen.uid, state: chosen }
+      }
+    } else if (!forceExpiryPrefix && strategy === 'ceiling') {
+      const sorted = rankAccountsByCeiling(
+        pool,
+        (uid) => this.notePickedAt(uid),
+        routingCfg.ceilingPct,
+      )
+      const chosen = sorted[0]
+      if (chosen !== undefined) {
+        this.notePicked(chosen.uid, now)
+        return { uid: chosen.uid, state: chosen }
       }
     } else {
       // ⚠️ 真实 Round-Robin 轮换与负载均衡：
@@ -1088,8 +1145,7 @@ export class AccountPoolDO extends DurableObject<Env> {
       //
       // ⚠️ `expiringOnly`（`expiring/` 前缀）**强制走临期优先排序**（即使全局策略是 roundrobin），
       // 但仍**不排除**无临期额度的账号 —— 见上面「软降级」那段说明。
-      const useExpiryRanking =
-        strategy === 'expiry' || request.expiringOnly === true || request.expiringStrict === true
+      const useExpiryRanking = strategy === 'expiry' || forceExpiryPrefix
       const hasExpiring = (s: AccountState): boolean =>
         s.creditsExpiring > 0 && s.creditsEarliestExpiry > now
       const expiryOf = (s: AccountState): number =>
@@ -1126,6 +1182,9 @@ export class AccountPoolDO extends DurableObject<Env> {
   private cachedExclusiveModels?: string[] | null
   private cachedCorsConfig?: PersistedCorsConfig | null
   private cachedUnifiedModelsConfig?: UnifiedModelsConfig
+  private cachedIntentRoutingConfig?: IntentRoutingStoredConfig
+  private cachedWindowWarmupConfig?: WindowWarmupConfig
+  private cachedOtelConfig?: OtelStoredConfig
 
   /** 读取当前分片已同步的动态 Pro 专属模型列表（未同步过返回 `undefined`，触发冷启动兜底表）。 */
   async getExclusiveModels(): Promise<string[] | undefined> {
@@ -1287,7 +1346,9 @@ export class AccountPoolDO extends DurableObject<Env> {
   async getRoutingConfig(): Promise<RoutingConfig> {
     const raw = await this.ctx.storage.get<Partial<RoutingConfig>>('systemRoutingConfig')
     const config: RoutingConfig = {
-      strategy: raw?.strategy === 'roundrobin' || raw?.strategy === 'random' ? raw.strategy : 'expiry',
+      strategy: isRoutingStrategy(raw?.strategy) ? raw.strategy : 'expiry',
+      ceilingPct: sanitizeCeilingPct(raw?.ceilingPct, DEFAULT_CEILING_PCT),
+      paceWindowHours: sanitizePaceWindowHours(raw?.paceWindowHours, DEFAULT_PACE_WINDOW_HOURS),
       maxRetries: typeof raw?.maxRetries === 'number' && raw.maxRetries >= 0 && raw.maxRetries <= 10 ? raw.maxRetries : 3,
       softCooldownSeconds: typeof raw?.softCooldownSeconds === 'number' && raw.softCooldownSeconds >= 10 && raw.softCooldownSeconds <= 3600 ? raw.softCooldownSeconds : 60,
       autoTaskCron: raw?.autoTaskCron !== false,
@@ -1319,7 +1380,9 @@ export class AccountPoolDO extends DurableObject<Env> {
           ? input.autoContinuation
           : cur.autoContinuation
     const next: RoutingConfig = {
-      strategy: input.strategy === 'roundrobin' || input.strategy === 'random' || input.strategy === 'expiry' ? input.strategy : cur.strategy,
+      strategy: isRoutingStrategy(input.strategy) ? input.strategy : cur.strategy,
+      ceilingPct: input.ceilingPct !== undefined ? sanitizeCeilingPct(input.ceilingPct, cur.ceilingPct ?? DEFAULT_CEILING_PCT) : (cur.ceilingPct ?? DEFAULT_CEILING_PCT),
+      paceWindowHours: input.paceWindowHours !== undefined ? sanitizePaceWindowHours(input.paceWindowHours, cur.paceWindowHours ?? DEFAULT_PACE_WINDOW_HOURS) : (cur.paceWindowHours ?? DEFAULT_PACE_WINDOW_HOURS),
       maxRetries: typeof input.maxRetries === 'number' && input.maxRetries >= 0 && input.maxRetries <= 10 ? input.maxRetries : cur.maxRetries,
       softCooldownSeconds: typeof input.softCooldownSeconds === 'number' && input.softCooldownSeconds >= 10 && input.softCooldownSeconds <= 3600 ? input.softCooldownSeconds : cur.softCooldownSeconds,
       autoTaskCron: typeof input.autoTaskCron === 'boolean' ? input.autoTaskCron : cur.autoTaskCron,
@@ -1348,6 +1411,77 @@ export class AccountPoolDO extends DurableObject<Env> {
     }
     await this.ctx.storage.put('systemRoutingConfig', next)
     this.cachedRoutingConfig = next
+    return next
+  }
+
+  /** 读取持久化的意图路由配置（独立存储键 `systemIntentRouting`，默认关闭）。 */
+  async getIntentRoutingConfig(): Promise<IntentRoutingStoredConfig> {
+    if (this.cachedIntentRoutingConfig !== undefined) return this.cachedIntentRoutingConfig
+    const raw = await this.ctx.storage.get<unknown>('systemIntentRouting')
+    const config = raw === undefined ? defaultIntentRoutingConfig() : sanitizeIntentRoutingConfig(raw)
+    this.cachedIntentRoutingConfig = config
+    return config
+  }
+
+  /** 写入持久化的意图路由配置（已加密字段由调用方处理后传入）。 */
+  async setIntentRoutingConfig(input: IntentRoutingStoredConfig | null): Promise<IntentRoutingStoredConfig> {
+    const next = input === null ? defaultIntentRoutingConfig() : sanitizeIntentRoutingConfig(input)
+    await this.ctx.storage.put('systemIntentRouting', next)
+    this.cachedIntentRoutingConfig = next
+    return next
+  }
+
+  /** 读取每日配额窗口预热配置（独立存储键 `systemWindowWarmup`，默认关闭）。 */
+  async getWindowWarmupConfig(): Promise<WindowWarmupConfig> {
+    if (this.cachedWindowWarmupConfig !== undefined) return this.cachedWindowWarmupConfig
+    const raw = await this.ctx.storage.get<unknown>('systemWindowWarmup')
+    const config = raw === undefined ? defaultWindowWarmupConfig() : sanitizeWindowWarmupConfig(raw)
+    this.cachedWindowWarmupConfig = config
+    return config
+  }
+
+  /** 写入每日配额窗口预热配置。 */
+  async setWindowWarmupConfig(input: unknown): Promise<WindowWarmupConfig> {
+    if (input === null) {
+      const empty = defaultWindowWarmupConfig()
+      await this.ctx.storage.put('systemWindowWarmup', empty)
+      this.cachedWindowWarmupConfig = empty
+      return empty
+    }
+    const cur = await this.getWindowWarmupConfig()
+    const next = sanitizeWindowWarmupConfig(input, cur)
+    await this.ctx.storage.put('systemWindowWarmup', next)
+    this.cachedWindowWarmupConfig = next
+    return next
+  }
+
+  /** 读取每日配额窗口预热运行与去重状态（`systemWindowWarmupState`）。 */
+  async getWindowWarmupState(): Promise<WindowWarmupState> {
+    const raw = await this.ctx.storage.get<unknown>('systemWindowWarmupState')
+    return raw === undefined ? defaultWindowWarmupState() : sanitizeWindowWarmupState(raw)
+  }
+
+  /** 写入每日配额窗口预热运行与去重状态。 */
+  async setWindowWarmupState(input: WindowWarmupState): Promise<WindowWarmupState> {
+    const next = sanitizeWindowWarmupState(input)
+    await this.ctx.storage.put('systemWindowWarmupState', next)
+    return next
+  }
+
+  /** 读取可选 OTLP/HTTP JSON 导出配置（独立存储键 `systemOtelConfig`，默认关闭）。 */
+  async getOtelConfig(): Promise<OtelStoredConfig> {
+    if (this.cachedOtelConfig !== undefined) return this.cachedOtelConfig
+    const raw = await this.ctx.storage.get<unknown>('systemOtelConfig')
+    const config = raw === undefined ? defaultOtelConfig() : sanitizeOtelConfig(raw)
+    this.cachedOtelConfig = config
+    return config
+  }
+
+  /** 写入可选 OTLP/HTTP JSON 导出配置（加密 Token 由调用方加密后写入）。 */
+  async setOtelConfig(input: OtelStoredConfig | null): Promise<OtelStoredConfig> {
+    const next = input === null ? defaultOtelConfig() : sanitizeOtelConfig(input)
+    await this.ctx.storage.put('systemOtelConfig', next)
+    this.cachedOtelConfig = next
     return next
   }
 

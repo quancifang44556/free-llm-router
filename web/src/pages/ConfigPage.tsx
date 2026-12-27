@@ -27,6 +27,7 @@ import { useEffect, useMemo, useState, type ReactNode } from 'react'
 import { toast } from 'sonner'
 import { PageHeader } from '@/components/layout/PageHeader'
 import { AggregateOrderCard } from '@/components/AggregateOrderCard'
+import { IntentRoutingCard, OtelCard, WindowWarmupCard } from '@/components/SmartRoutingCards'
 import { SystemUpdateCard } from '@/components/SystemUpdateCard'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
@@ -141,8 +142,14 @@ export function ConfigPage() {
       {
         id: 'routing-strategy',
         group: 'routing',
-        keywords: '路由与调度 选号策略 临期优先 轮询 随机 expiry roundrobin random 失败换号 maxRetries 限流冷却 softCooldownSeconds 流式截断自动续写 悬停救援 autoContinuation',
+        keywords: '路由与调度 选号策略 临期优先 轮询 随机 速率平滑 上限保留 expiry roundrobin random pace ceiling ceilingPct paceWindowHours 失败换号 maxRetries 限流冷却 softCooldownSeconds 流式截断自动续写 悬停救援 autoContinuation',
         render: () => <RoutingCard />,
+      },
+      {
+        id: 'intent-routing',
+        group: 'routing',
+        keywords: '意图路由 intent/auto 启发式 分类 小模型 simple coding reasoning default 智能分流 决策追踪',
+        render: () => <IntentRoutingCard />,
       },
       {
         id: 'aggregate-order',
@@ -161,6 +168,12 @@ export function ConfigPage() {
         group: 'automation',
         keywords: '定时自动化 自动签到 每日任务 autoTaskCron 国内福利随机错峰排程 错峰 窗口 cnTaskJitter 08:00 10:00 猫猫旅行 签到 自动续期登录凭据 autoRefreshCredential',
         render: () => <AutomationScheduleCard />,
+      },
+      {
+        id: 'window-warmup',
+        group: 'automation',
+        keywords: '每日配额窗口预热 window-warmup 5小时 滚动窗口 08:00 探针 立即预热 幂等去重',
+        render: () => <WindowWarmupCard />,
       },
       {
         id: 'safety-antiban',
@@ -185,6 +198,12 @@ export function ConfigPage() {
         group: 'status',
         keywords: '系统更新 自动更新 手动更新 升级 回滚 版本 release 检查更新 自更新',
         render: () => <SystemUpdateCard />,
+      },
+      {
+        id: 'otel-export',
+        group: 'status',
+        keywords: 'OTLP OpenTelemetry 追踪 可观测性 traces 导出 测通 采样率 元数据',
+        render: () => <OtelCard />,
       },
       {
         id: 'runtime-status',
@@ -620,6 +639,8 @@ const STRATEGIES: { value: Strategy; title: string; desc: string }[] = [
   },
   { value: 'roundrobin', title: '轮询', desc: '最久没用的账号先用，负载均匀' },
   { value: 'random', title: '随机', desc: '每次随机挑一个可用账号' },
+  { value: 'pace', title: '速率平滑', desc: '按距过期剩余小时数的额度速率均匀消化' },
+  { value: 'ceiling', title: '上限保留', desc: '单号消耗达上限占比时自动排后保留余量' },
 ]
 
 function formatFallbackMap(map?: Record<string, string[]>): string {
@@ -669,6 +690,8 @@ function RoutingCard() {
     !!form &&
     !!q.data &&
     (form.strategy !== q.data.strategy ||
+      (form.ceilingPct ?? 80) !== (q.data.ceilingPct ?? 80) ||
+      (form.paceWindowHours ?? 24) !== (q.data.paceWindowHours ?? 24) ||
       form.maxRetries !== q.data.maxRetries ||
       form.softCooldownSeconds !== q.data.softCooldownSeconds ||
       Boolean(form.autoContinuation) !== Boolean(q.data.autoContinuation) ||
@@ -678,6 +701,10 @@ function RoutingCard() {
   const set = <K extends keyof RoutingConfig>(k: K, v: RoutingConfig[K]) => setForm((f) => (f ? { ...f, [k]: v } : f))
   const retriesOk = !!form && Number.isInteger(form.maxRetries) && form.maxRetries >= 0 && form.maxRetries <= 10
   const softOk = !!form && Number.isInteger(form.softCooldownSeconds) && form.softCooldownSeconds >= 10 && form.softCooldownSeconds <= 3600
+  const ceilingVal = form?.ceilingPct ?? 80
+  const ceilingOk = Number.isInteger(ceilingVal) && ceilingVal >= 1 && ceilingVal <= 99
+  const paceVal = form?.paceWindowHours ?? 24
+  const paceOk = Number.isInteger(paceVal) && paceVal >= 1 && paceVal <= 720
 
   return (
     <Card className="min-w-0 overflow-hidden">
@@ -704,10 +731,12 @@ function RoutingCard() {
               )}
               <Button
                 size="sm"
-                disabled={!dirty || !retriesOk || !softOk || save.isPending}
+                disabled={!dirty || !retriesOk || !softOk || !ceilingOk || !paceOk || save.isPending}
                 onClick={() =>
                   save.mutate({
                     strategy: form.strategy,
+                    ceilingPct: ceilingVal,
+                    paceWindowHours: paceVal,
                     maxRetries: form.maxRetries,
                     softCooldownSeconds: form.softCooldownSeconds,
                     autoContinuation: form.autoContinuation === true,
@@ -750,6 +779,32 @@ function RoutingCard() {
               ))}
             </div>
             <div className="text-muted-foreground mt-1.5 text-[11.5px]">面板里「指定账号」与永久积分锁优先于策略生效。</div>
+            {form.strategy === 'ceiling' && (
+              <div className="mt-3">
+                <NumField
+                  label="单号消耗上限占比（%）"
+                  hint="账号消耗比例达到该阈值时自动降级排后保留余量，全池均触顶时按余量最多兜底（1–99）"
+                  value={ceilingVal}
+                  min={1}
+                  max={99}
+                  ok={ceilingOk}
+                  onChange={(v) => set('ceilingPct', v)}
+                />
+              </div>
+            )}
+            {form.strategy === 'pace' && (
+              <div className="mt-3">
+                <NumField
+                  label="速率兜底估算窗口（小时）"
+                  hint="账号无明确过期时刻时用于估算待消化速率的默认窗口时长（1–720）"
+                  value={paceVal}
+                  min={1}
+                  max={720}
+                  ok={paceOk}
+                  onChange={(v) => set('paceWindowHours', v)}
+                />
+              </div>
+            )}
           </div>
 
           <div className="grid gap-4 sm:grid-cols-2">

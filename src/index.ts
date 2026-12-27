@@ -148,6 +148,29 @@ import {
   buildUnifiedModelEntries,
   isSubkeyModelAllowedWithUnified,
 } from './gateway/unified-models.js'
+import {
+  applyIntentRoutingPatch,
+  clearIntentDecisions,
+  configuredIntentTargets,
+  listIntentDecisions,
+  matchesIntentVirtualModel,
+  readIntentRoutingConfig,
+  resetIntentRoutingConfigCache,
+  setIntentRoutingConfigCache,
+  toPublicIntentRoutingConfig,
+} from './gateway/intent-routing.js'
+import {
+  executeWindowWarmup,
+  shouldRunScheduledWarmup,
+} from './gateway/window-warmup.js'
+import {
+  applyOtelConfigPatch,
+  resetOtelConfigCache,
+  setOtelConfigCache,
+  testOtelExport,
+  toPublicOtelConfig,
+} from './gateway/otel.js'
+import { CredentialCryptoError } from './store/crypto.js'
 import { resolveNextFallbackModel, splitModelPrefix } from './gateway/model-fallback.js'
 import { handleMcp } from './gateway/mcp.js'
 import { WEB_TOOL_MODELS } from './gateway/web-tools.js'
@@ -419,6 +442,8 @@ export function resetCorsConfigCache(): void {
   setAutoContinuationOverride(undefined)
   resetAutoContinuationCache()
   resetUnifiedModelsConfigCache()
+  resetIntentRoutingConfigCache()
+  resetOtelConfigCache()
 }
 
 async function readPersistedCorsConfig(env: Env, now = Date.now()): Promise<PersistedCorsConfig | undefined> {
@@ -4464,6 +4489,158 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
     return json({ ok: true, config: saved })
   }
 
+  // ── 意图路由配置与决策日志（双分片同步；分类小模型 API Key 经 AES-GCM 加密落库，永不回显明文） ──
+  if (path === '/admin/config/intent-routing' && request.method === 'GET') {
+    const cnPool = env.ACCOUNT_POOL.get(env.ACCOUNT_POOL.idFromName('cn'))
+    const stored = await cnPool.getIntentRoutingConfig()
+    setIntentRoutingConfigCache(env, stored)
+    return json({ ok: true, config: toPublicIntentRoutingConfig(stored) })
+  }
+  if (path === '/admin/config/intent-routing' && request.method === 'POST') {
+    let body: unknown
+    try {
+      body = await readJsonCapped(request)
+    } catch (error) {
+      if (error instanceof BodyTooLargeError) return jsonError(413, error.message, 'payload_too_large')
+      return jsonError(400, '请求体必须是合法 JSON', 'invalid_request_error')
+    }
+    if (body !== null && (typeof body !== 'object' || Array.isArray(body))) {
+      return jsonError(400, '意图路由配置必须是 JSON 对象或 null', 'invalid_request_error')
+    }
+    const cnPool = env.ACCOUNT_POOL.get(env.ACCOUNT_POOL.idFromName('cn'))
+    const current = await cnPool.getIntentRoutingConfig()
+    let next
+    try {
+      const payload = body !== null && (body as { reset?: unknown }).reset === true ? null : body
+      next = await applyIntentRoutingPatch(env, payload, current)
+    } catch (error) {
+      if (error instanceof CredentialCryptoError) {
+        return jsonError(500, error.message, 'credential_key_required')
+      }
+      return jsonError(400, error instanceof Error ? error.message : String(error), 'invalid_request_error')
+    }
+    const saved = await cnPool.setIntentRoutingConfig(next)
+    const globalPool = env.ACCOUNT_POOL.get(env.ACCOUNT_POOL.idFromName('global'))
+    await globalPool.setIntentRoutingConfig(saved)
+    setIntentRoutingConfigCache(env, saved)
+    return json({ ok: true, config: toPublicIntentRoutingConfig(saved) })
+  }
+  if (path === '/admin/config/intent-routing/decisions' && request.method === 'GET') {
+    const rawLimit = Number(url.searchParams.get('limit') ?? '50')
+    const limit = Number.isFinite(rawLimit) && rawLimit > 0 ? rawLimit : 50
+    return json({ ok: true, decisions: listIntentDecisions(limit) })
+  }
+  if (path === '/admin/config/intent-routing/decisions/clear' && request.method === 'POST') {
+    const cleared = clearIntentDecisions()
+    return json({ ok: true, cleared })
+  }
+
+  // ── 每日配额窗口预热配置与手动立即触发（双分片同步） ──
+  if (path === '/admin/config/window-warmup' && request.method === 'GET') {
+    const cnPool = env.ACCOUNT_POOL.get(env.ACCOUNT_POOL.idFromName('cn'))
+    const [config, state] = await Promise.all([
+      cnPool.getWindowWarmupConfig(),
+      cnPool.getWindowWarmupState(),
+    ])
+    return json({ ok: true, config, state })
+  }
+  if (path === '/admin/config/window-warmup' && request.method === 'POST') {
+    let body: unknown
+    try {
+      body = await readJsonCapped(request)
+    } catch (error) {
+      if (error instanceof BodyTooLargeError) return jsonError(413, error.message, 'payload_too_large')
+      return jsonError(400, '请求体必须是合法 JSON', 'invalid_request_error')
+    }
+    if (body !== null && (typeof body !== 'object' || Array.isArray(body))) {
+      return jsonError(400, '窗口预热配置必须是 JSON 对象或 null', 'invalid_request_error')
+    }
+    const payload = body !== null && (body as { reset?: unknown }).reset === true ? null : body
+    const cnPool = env.ACCOUNT_POOL.get(env.ACCOUNT_POOL.idFromName('cn'))
+    const saved = await cnPool.setWindowWarmupConfig(payload)
+    const globalPool = env.ACCOUNT_POOL.get(env.ACCOUNT_POOL.idFromName('global'))
+    await globalPool.setWindowWarmupConfig(saved)
+    const state = await cnPool.getWindowWarmupState()
+    return json({ ok: true, config: saved, state })
+  }
+  if (path === '/admin/window-warmup/run' && request.method === 'POST') {
+    const body = (await request.json().catch(() => ({}))) as {
+      force?: boolean
+      providers?: string[]
+      model?: string
+    }
+    const cnPool = env.ACCOUNT_POOL.get(env.ACCOUNT_POOL.idFromName('cn'))
+    const [config, state] = await Promise.all([
+      cnPool.getWindowWarmupConfig(),
+      cnPool.getWindowWarmupState(),
+    ])
+    const ran = await executeWindowWarmup({
+      env,
+      config,
+      state,
+      now: Date.now(),
+      trigger: 'manual',
+      force: body.force !== false,
+      ...(Array.isArray(body.providers) ? { overrideProviders: body.providers } : {}),
+      ...(typeof body.model === 'string' && body.model.trim() !== '' ? { overrideModel: body.model } : {}),
+      invokeChat: handleChatCompletions,
+      ...(ctx !== undefined ? { ctx } : {}),
+    })
+    const savedState = await cnPool.setWindowWarmupState(ran.state)
+    const globalPool = env.ACCOUNT_POOL.get(env.ACCOUNT_POOL.idFromName('global'))
+    await globalPool.setWindowWarmupState(savedState)
+    return json({ ok: true, summary: ran.summary, state: savedState })
+  }
+
+  // ── 可选 OTLP/HTTP JSON 追踪导出配置与一键测通（双分片同步；Header Token 经 AES-GCM 加密落库） ──
+  if (path === '/admin/config/otel' && request.method === 'GET') {
+    const cnPool = env.ACCOUNT_POOL.get(env.ACCOUNT_POOL.idFromName('cn'))
+    const stored = await cnPool.getOtelConfig()
+    setOtelConfigCache(env, stored)
+    return json({ ok: true, config: toPublicOtelConfig(stored) })
+  }
+  if (path === '/admin/config/otel' && request.method === 'POST') {
+    let body: unknown
+    try {
+      body = await readJsonCapped(request)
+    } catch (error) {
+      if (error instanceof BodyTooLargeError) return jsonError(413, error.message, 'payload_too_large')
+      return jsonError(400, '请求体必须是合法 JSON', 'invalid_request_error')
+    }
+    if (body !== null && (typeof body !== 'object' || Array.isArray(body))) {
+      return jsonError(400, 'OTLP 配置必须是 JSON 对象或 null', 'invalid_request_error')
+    }
+    const cnPool = env.ACCOUNT_POOL.get(env.ACCOUNT_POOL.idFromName('cn'))
+    const current = await cnPool.getOtelConfig()
+    let next
+    try {
+      const payload = body !== null && (body as { reset?: unknown }).reset === true ? null : body
+      next = await applyOtelConfigPatch(env, payload, current)
+    } catch (error) {
+      if (error instanceof CredentialCryptoError) {
+        return jsonError(500, error.message, 'credential_key_required')
+      }
+      return jsonError(400, error instanceof Error ? error.message : String(error), 'invalid_request_error')
+    }
+    const saved = await cnPool.setOtelConfig(next)
+    const globalPool = env.ACCOUNT_POOL.get(env.ACCOUNT_POOL.idFromName('global'))
+    await globalPool.setOtelConfig(saved)
+    setOtelConfigCache(env, saved)
+    return json({ ok: true, config: toPublicOtelConfig(saved) })
+  }
+  if (path === '/admin/config/otel/test' && request.method === 'POST') {
+    const body = (await request.json().catch(() => ({}))) as {
+      endpoint?: string
+      serviceName?: string
+      headerName?: string
+      headerPrefix?: string
+      token?: string
+      timeoutMs?: number
+    }
+    const result = await testOtelExport(env, body)
+    return json({ ok: result.ok, result }, result.ok ? 200 : 502)
+  }
+
   // ── 系统内置已知模型目录 ──
   if (path === '/admin/models/builtin' && request.method === 'GET') {
     const models = getBuiltinModels()
@@ -6015,6 +6192,26 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
       }
     }
 
+    // ── 意图路由虚拟模型条目（仅当启用且至少配置了一个目标模型时暴露） ──
+    const intentCfg = await readIntentRoutingConfig(env)
+    const intentTargets = configuredIntentTargets(intentCfg)
+    if (intentCfg.enabled && intentTargets.length > 0) {
+      const hasSameId = data.some((m) => String(m.id ?? '').toLowerCase() === intentCfg.virtualModel.toLowerCase())
+      if (!hasSameId) {
+        data.push(
+          annotateModelEntry(
+            {
+              id: intentCfg.virtualModel,
+              object: 'model',
+              owned_by: 'intent',
+              name: '智能意图路由（自动分流）',
+            },
+            'intent',
+          ),
+        )
+      }
+    }
+
     if (data.length === 0 && errors.length === 0) {
       return jsonError(
         503,
@@ -6072,7 +6269,14 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
     const allowlist = subkeyRecord?.limits.models ?? []
     const visible = allowlist.length === 0
       ? data
-      : data.filter((m) => isSubkeyModelAllowedWithUnified(String(m.id ?? ''), allowlist, unifiedCfg))
+      : data.filter((m) => {
+          const mid = String(m.id ?? '')
+          if (isSubkeyModelAllowedWithUnified(mid, allowlist, unifiedCfg)) return true
+          if (matchesIntentVirtualModel(mid, intentCfg)) {
+            return intentTargets.some((t) => modelAllowed(t, allowlist))
+          }
+          return false
+        })
 
     return json({
       object: 'list',
@@ -6832,6 +7036,13 @@ async function subkeyModelDenied(
   }
   const unifiedCfg = await readUnifiedModelsConfig(env)
   if (isSubkeyModelAllowedWithUnified(model, rules, unifiedCfg)) return undefined
+  const intentCfg = await readIntentRoutingConfig(env)
+  if (matchesIntentVirtualModel(model, intentCfg)) {
+    const targets = configuredIntentTargets(intentCfg)
+    if (modelAllowed(intentCfg.virtualModel, rules) || targets.some((t) => modelAllowed(t, rules))) {
+      return undefined
+    }
+  }
   if (options?.anthropic === true) {
     return anthropicErrorJson(`该 API Key 不被允许使用模型「${model}」`, 403, 'permission_error')
   }
@@ -7452,6 +7663,34 @@ async function scheduled(event: ScheduledController, env: Env): Promise<void> {
     : cnDailyDue
       ? { plan: 'daily' }
       : undefined
+
+  // ── 每日配额窗口预热（可选，默认关闭；UTC+8 按时点 + 按日幂等去重） ──
+  // 放在 `plan === undefined` 返回之前，确保 08:00 等非签到时点也能准点预热。
+  try {
+    const cnPool = env.ACCOUNT_POOL.get(env.ACCOUNT_POOL.idFromName('cn'))
+    const warmupCfg = await cnPool.getWindowWarmupConfig()
+    if (warmupCfg.enabled) {
+      const warmupState = await cnPool.getWindowWarmupState()
+      if (shouldRunScheduledWarmup(warmupCfg, warmupState, now)) {
+        const ran = await executeWindowWarmup({
+          env,
+          config: warmupCfg,
+          state: warmupState,
+          now,
+          trigger: 'cron',
+          force: false,
+          invokeChat: handleChatCompletions,
+        })
+        await cnPool.setWindowWarmupState(ran.state)
+        await env.ACCOUNT_POOL.get(env.ACCOUNT_POOL.idFromName('global')).setWindowWarmupState(ran.state)
+        console.log(
+          `[cron:warmup] UTC+8 ${hour}:00 窗口预热完成：total=${ran.summary.total} ok=${ran.summary.succeeded} failed=${ran.summary.failed} skipped=${ran.summary.skipped}`,
+        )
+      }
+    }
+  } catch (error) {
+    console.error('[cron:warmup] 每日配额窗口预热失败：', error instanceof Error ? error.message : String(error))
+  }
 
   // 非任务时点：**续期已经做过了**，这里再返回。
   // ⚠️ 注意：续期在 return **之前** —— 这正是「非任务时点也保持登录态」的关键。

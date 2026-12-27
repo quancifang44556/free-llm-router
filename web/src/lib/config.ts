@@ -6,7 +6,7 @@ import type { Realm } from './types'
 
 const REALMS: Realm[] = ['cn', 'global']
 
-export type Strategy = 'expiry' | 'roundrobin' | 'random'
+export type Strategy = 'expiry' | 'roundrobin' | 'random' | 'pace' | 'ceiling'
 
 export interface CustomAggregateGroup {
   key: string
@@ -16,6 +16,8 @@ export interface CustomAggregateGroup {
 
 export interface RoutingConfig {
   strategy: Strategy
+  ceilingPct?: number
+  paceWindowHours?: number
   maxRetries: number
   softCooldownSeconds: number
   autoTaskCron: boolean
@@ -515,5 +517,256 @@ export function useSaveAccountSafety() {
       }
     },
     onError: (e) => toast.error('保存失败', { description: e.message }),
+  })
+}
+
+// ── 意图路由（Intent Routing） ──
+
+export type IntentCategory = 'simple' | 'coding' | 'reasoning' | 'default'
+
+export interface IntentRoutingConfig {
+  enabled: boolean
+  virtualModel: string
+  routes: Record<IntentCategory, string>
+  classifier: {
+    enabled: boolean
+    endpoint: string
+    model: string
+    timeoutMs: number
+    hasApiKey: boolean
+  }
+}
+
+export interface IntentRoutingSaveInput {
+  enabled: boolean
+  virtualModel: string
+  routes: Record<IntentCategory, string>
+  classifier: {
+    enabled: boolean
+    endpoint: string
+    model: string
+    timeoutMs: number
+    apiKey?: string
+    clearApiKey?: boolean
+  }
+}
+
+export interface IntentDecisionRecord {
+  id: string
+  at: number
+  virtualModel: string
+  intent: IntentCategory
+  targetModel: string
+  classifier: 'heuristic' | 'llm' | 'fallback'
+  latencyMs: number
+  reason: string
+  promptChars: number
+}
+
+export function useIntentRoutingConfig() {
+  return useQuery({
+    queryKey: ['intent-routing'],
+    queryFn: () =>
+      api<{ ok?: boolean; config: IntentRoutingConfig }>('/admin/config/intent-routing').then((r) => r.config),
+    staleTime: 60_000,
+  })
+}
+
+export function useSaveIntentRouting() {
+  const qc = useQueryClient()
+  return useMutation<IntentRoutingConfig, Error, IntentRoutingSaveInput>({
+    mutationFn: (v) =>
+      api<{ ok?: boolean; config: IntentRoutingConfig }>('/admin/config/intent-routing', { json: v }).then((r) => r.config),
+    onSuccess: (cfg) => {
+      qc.setQueryData(['intent-routing'], cfg)
+      qc.invalidateQueries({ queryKey: ['models'] })
+      toast.success('意图路由配置已保存', {
+        description: cfg.enabled ? `虚拟模型 ${cfg.virtualModel} 已在双分片生效。` : '意图路由当前处于关闭状态。',
+      })
+    },
+    onError: (e) => toast.error('保存意图路由失败', { description: e.message }),
+  })
+}
+
+export function useIntentDecisions(enabled = true) {
+  return useQuery({
+    queryKey: ['intent-decisions'],
+    enabled,
+    queryFn: () =>
+      api<{ ok?: boolean; decisions: IntentDecisionRecord[] }>('/admin/config/intent-routing/decisions?limit=20').then(
+        (r) => r.decisions ?? [],
+      ),
+    staleTime: 10_000,
+  })
+}
+
+export function useClearIntentDecisions() {
+  const qc = useQueryClient()
+  return useMutation<{ cleared: number }, Error, void>({
+    mutationFn: () => api<{ cleared: number }>('/admin/config/intent-routing/decisions/clear', { json: {} }),
+    onSuccess: (r) => {
+      qc.setQueryData(['intent-decisions'], [])
+      toast.success('已清空意图决策记录', { description: `共清理 ${r.cleared} 条内存追踪记录。` })
+    },
+    onError: (e) => toast.error('清空失败', { description: e.message }),
+  })
+}
+
+// ── 每日配额窗口预热（Window Warmup） ──
+
+export interface WindowWarmupConfig {
+  enabled: boolean
+  scheduleTime: string
+  providers: string[]
+  model: string
+  maxAccounts: number
+}
+
+export interface WindowWarmupAccountResult {
+  uid: string
+  uidPrefix: string
+  provider: string
+  realm: string
+  model: string
+  ok: boolean
+  status: number
+  latencyMs: number
+  error?: string
+}
+
+export interface WindowWarmupRunSummary {
+  at: number
+  day: string
+  trigger: 'cron' | 'manual'
+  total: number
+  succeeded: number
+  failed: number
+  skipped: number
+  results: WindowWarmupAccountResult[]
+}
+
+export interface WindowWarmupState {
+  lastRunDay: string
+  lastRunAt: number
+  lastTrigger?: 'cron' | 'manual'
+  lastSummary?: WindowWarmupRunSummary
+}
+
+export interface WindowWarmupPayload {
+  config: WindowWarmupConfig
+  state: WindowWarmupState
+}
+
+export function useWindowWarmup() {
+  return useQuery({
+    queryKey: ['window-warmup'],
+    queryFn: () => api<WindowWarmupPayload>('/admin/config/window-warmup'),
+    staleTime: 60_000,
+  })
+}
+
+export function useSaveWindowWarmup() {
+  const qc = useQueryClient()
+  return useMutation<WindowWarmupPayload, Error, Partial<WindowWarmupConfig>>({
+    mutationFn: (v) => api<WindowWarmupPayload>('/admin/config/window-warmup', { json: v }),
+    onSuccess: (data) => {
+      qc.setQueryData(['window-warmup'], data)
+      toast.success('每日窗口预热配置已保存', {
+        description: data.config.enabled ? `将在北京时间 ${data.config.scheduleTime} 自动预热。` : '定时窗口预热当前处于关闭状态。',
+      })
+    },
+    onError: (e) => toast.error('保存窗口预热配置失败', { description: e.message }),
+  })
+}
+
+export function useRunWindowWarmup() {
+  const qc = useQueryClient()
+  return useMutation<
+    { summary: WindowWarmupRunSummary; state: WindowWarmupState },
+    Error,
+    { force?: boolean; providers?: string[]; model?: string } | void
+  >({
+    mutationFn: (v) => api('/admin/window-warmup/run', { json: v ?? { force: true }, timeoutMs: 120_000 }),
+    onSuccess: (res) => {
+      qc.invalidateQueries({ queryKey: ['window-warmup'] })
+      const s = res.summary
+      if (s.total === 0) {
+        toast.info('未命中需要预热的健康账号')
+      } else if (s.failed === 0) {
+        toast.success(`预热完成：成功 ${s.succeeded} / ${s.total} 个账号`)
+      } else {
+        toast.warning(`预热完成：成功 ${s.succeeded}，失败 ${s.failed}`)
+      }
+    },
+    onError: (e) => toast.error('手动预热失败', { description: e.message }),
+  })
+}
+
+// ── OTLP/HTTP JSON 追踪导出 ──
+
+export interface OtelConfig {
+  enabled: boolean
+  endpoint: string
+  serviceName: string
+  headerName: string
+  headerPrefix: string
+  hasToken: boolean
+  sampleRate: number
+  timeoutMs: number
+}
+
+export interface OtelSaveInput {
+  enabled: boolean
+  endpoint: string
+  serviceName: string
+  headerName: string
+  headerPrefix: string
+  sampleRate: number
+  timeoutMs: number
+  token?: string
+  clearToken?: boolean
+}
+
+export interface OtelTestResult {
+  ok: boolean
+  status: number
+  latencyMs: number
+  endpoint: string
+  error?: string
+}
+
+export function useOtelConfig() {
+  return useQuery({
+    queryKey: ['otel-config'],
+    queryFn: () => api<{ ok?: boolean; config: OtelConfig }>('/admin/config/otel').then((r) => r.config),
+    staleTime: 60_000,
+  })
+}
+
+export function useSaveOtelConfig() {
+  const qc = useQueryClient()
+  return useMutation<OtelConfig, Error, OtelSaveInput>({
+    mutationFn: (v) => api<{ ok?: boolean; config: OtelConfig }>('/admin/config/otel', { json: v }).then((r) => r.config),
+    onSuccess: (cfg) => {
+      qc.setQueryData(['otel-config'], cfg)
+      toast.success('OTLP 追踪配置已保存', {
+        description: cfg.enabled ? '元数据追踪已开启，认证令牌已加密落库。' : 'OTLP 导出当前处于关闭状态。',
+      })
+    },
+    onError: (e) => toast.error('保存 OTLP 配置失败', { description: e.message }),
+  })
+}
+
+export function useTestOtel() {
+  return useMutation<{ ok: boolean; result: OtelTestResult }, Error, Partial<OtelSaveInput>>({
+    mutationFn: (v) => api<{ ok: boolean; result: OtelTestResult }>('/admin/config/otel/test', { json: v, timeoutMs: 20_000 }),
+    onSuccess: (res) => {
+      if (res.ok) {
+        toast.success(`OTLP 连通正常（HTTP ${res.result.status} · ${res.result.latencyMs}ms）`)
+      } else {
+        toast.error('OTLP 测通失败', { description: res.result.error ?? `HTTP ${res.result.status}` })
+      }
+    },
+    onError: (e) => toast.error('OTLP 测通失败', { description: e.message }),
   })
 }
