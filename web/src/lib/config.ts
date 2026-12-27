@@ -517,3 +517,74 @@ export function useSaveAccountSafety() {
     onError: (e) => toast.error('保存失败', { description: e.message }),
   })
 }
+
+// ── 可选 OTLP/HTTP JSON 追踪导出 ──
+
+export interface OtelConfig {
+  enabled: boolean
+  endpoint: string
+  serviceName: string
+  headerName: string
+  headerPrefix: string
+  hasToken: boolean
+  sampleRate: number
+  timeoutMs: number
+}
+
+export interface OtelSaveInput {
+  enabled: boolean
+  endpoint: string
+  serviceName: string
+  headerName: string
+  headerPrefix: string
+  sampleRate: number
+  timeoutMs: number
+  token?: string
+  clearToken?: boolean
+}
+
+export interface OtelTestResult {
+  ok: boolean
+  status: number
+  latencyMs: number
+  endpoint: string
+  error?: string
+}
+
+export function useOtelConfig() {
+  return useQuery({
+    queryKey: ['otel-config'],
+    queryFn: () => api<{ ok?: boolean; config: OtelConfig }>('/admin/config/otel').then((r) => r.config),
+    staleTime: 60_000,
+  })
+}
+
+export function useSaveOtelConfig() {
+  const qc = useQueryClient()
+  return useMutation<OtelConfig, Error, OtelSaveInput>({
+    mutationFn: (v) =>
+      api<{ ok?: boolean; config: OtelConfig }>('/admin/config/otel', { json: v }).then((r) => r.config),
+    onSuccess: (cfg) => {
+      qc.setQueryData(['otel-config'], cfg)
+      toast.success('OTLP 追踪配置已保存', {
+        description: cfg.enabled ? '元数据异步追踪已开启并同步至双分片。' : 'OTLP 追踪导出当前处于关闭状态。',
+      })
+    },
+    onError: (e) => toast.error('保存 OTLP 配置失败', { description: e.message }),
+  })
+}
+
+export function useTestOtel() {
+  return useMutation<{ ok: boolean; result: OtelTestResult }, Error, Partial<OtelSaveInput>>({
+    mutationFn: (v) =>
+      api<{ ok: boolean; result: OtelTestResult }>('/admin/config/otel/test', { json: v, timeoutMs: 20_000 }),
+    onSuccess: (res) => {
+      if (res.ok) {
+        toast.success(`OTLP 连通正常（HTTP ${res.result.status} · ${res.result.latencyMs}ms）`)
+      } else {
+        toast.error('OTLP 测通失败', { description: res.result.error ?? `HTTP ${res.result.status}` })
+      }
+    },
+    onError: (e) => toast.error('OTLP 测通失败', { description: e.message }),
+  })
+}

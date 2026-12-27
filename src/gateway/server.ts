@@ -114,6 +114,7 @@ import {
   type UnifiedModelRule,
   type UnifiedModelsConfig,
 } from './unified-models.js'
+import { emitOtelTrace, resetOtelConfigCache } from './otel.js'
 
 /** 统一模型映射配置（`systemUnifiedModels`）的进程内短 TTL 缓存，按 `poolNs` 隔离多套运行时。 */
 const UNIFIED_MODELS_TTL_MS = 10_000
@@ -233,6 +234,12 @@ export function recordLog(
     tokens?: { input: number; output: number; total: number }
     stream?: boolean
     error?: string
+    /** 可选 OTLP 异步元数据导出上下文（仅传递计数与受限错误码，严禁传递任何对话原文）。 */
+    otel?: {
+      env: Env
+      toolCount?: number
+      errorType?: string
+    }
   },
   ctx?: ExecutionContext,
 ): void {
@@ -254,6 +261,32 @@ export function recordLog(
   })
   if (ctx !== undefined) ctx.waitUntil(task)
   else void task
+
+  if (entry.otel !== undefined) {
+    emitOtelTrace(
+      entry.otel.env,
+      {
+        model: entry.model,
+        provider: entry.provider,
+        uid: entry.uid,
+        inputTokens: entry.tokens?.input ?? 0,
+        outputTokens: entry.tokens?.output ?? 0,
+        latencyMs: entry.durationMs,
+        status: entry.status,
+        toolCount: entry.otel.toolCount ?? 0,
+        stream: entry.stream === true,
+        ...(entry.otel.errorType ? { errorType: entry.otel.errorType } : {}),
+      },
+      ctx,
+    )
+  }
+}
+
+/** 统计请求体携带的 tools 数量（纯元数据，绝不读取任何对话文本）。 */
+function requestToolCount(rawBody: unknown): number {
+  if (rawBody === null || typeof rawBody !== 'object' || Array.isArray(rawBody)) return 0
+  const tools = (rawBody as Record<string, unknown>).tools
+  return Array.isArray(tools) ? tools.length : 0
 }
 
 /** 单次请求最多换号次数（Go 侧 `MaxRotate` 默认 3）。 */
@@ -268,6 +301,7 @@ export function resetMaxRotateCache(): void {
   maxRotateCache = undefined
   autoContinuationCache = undefined
   unifiedModelsConfigCache = undefined
+  resetOtelConfigCache()
 }
 
 /**
@@ -1309,6 +1343,7 @@ export async function handleChatCompletions(
       : rawModel
   const effectiveModel = strippedModel
   const effectiveLower = effectiveModel.toLowerCase()
+  const toolCount = requestToolCount(rawBody)
 
   // ── 出口感知统一模型映射（`unified-models.ts`，对标 `v2.2.2`）──
   // 仅在顶层请求（`failoverDepth === 0`）解析自定义统一别名，按在线可用供应商顺序路由至真实 `provider/model`，
@@ -2410,6 +2445,7 @@ export async function handleChatCompletions(
           durationMs: Date.now() - startedAt,
           error: `零输出越墙，已冷却该目标并改道（finish_reason=length，0 输出，${screenedBuddy.probe.frames} 帧）`,
           stream: wantsStream,
+          otel: { env, toolCount, errorType: 'zero_output' },
         },
         ctx,
       )
@@ -2559,6 +2595,7 @@ export async function handleChatCompletions(
               durationMs: Date.now() - startedAt,
               tokens: { input: usage?.input ?? 0, output: usage?.output ?? 0, total: (usage?.input ?? 0) + (usage?.output ?? 0) },
               stream: wantsStream,
+              otel: { env, toolCount },
             },
             ctx,
           )
@@ -2599,6 +2636,7 @@ export async function handleChatCompletions(
               durationMs: Date.now() - startedAt,
               error: message.slice(0, 200),
               stream: wantsStream,
+              otel: { env, toolCount, errorType: punishmentForStreamError(message) },
             },
             ctx,
           )
@@ -3127,6 +3165,7 @@ export async function handleProviderChat(input: {
   expiringStrict?: boolean
 }): Promise<GatewayResult> {  const { providerId, model, wantsStream, rawBody, request, env, realm, ctx, sessionKey, expiringOnly, expiringStrict } = input
   const failoverDepth = input.failoverDepth ?? 0
+  const toolCount = requestToolCount(rawBody)
 
   const provider = findProvider(providerId)
   if (provider === undefined) {
@@ -3617,6 +3656,7 @@ export async function handleProviderChat(input: {
                       durationMs: Date.now() - startedAt2,
                       error: m.slice(0, 200),
                       stream: wantsStream,
+                      otel: { env, toolCount, errorType: 'breaker' },
                     },
                     ctx,
                   )
@@ -3649,6 +3689,7 @@ export async function handleProviderChat(input: {
                       durationMs: Date.now() - startedAt2,
                       tokens: { input: usage?.input ?? 0, output: usage?.output ?? 0, total: (usage?.input ?? 0) + (usage?.output ?? 0) },
                       stream: wantsStream,
+                      otel: { env, toolCount },
                     },
                     ctx,
                   )
@@ -4017,6 +4058,7 @@ export async function handleProviderChat(input: {
                       durationMs: Date.now() - startedAt2,
                       error: message.slice(0, 200),
                       stream: wantsStream,
+                      otel: { env, toolCount, errorType: punishmentForStreamError(message) },
                     },
                     ctx,
                   )
@@ -4049,6 +4091,7 @@ export async function handleProviderChat(input: {
                       durationMs: Date.now() - startedAt2,
                       tokens: { input: usage?.input ?? 0, output: usage?.output ?? 0, total: (usage?.input ?? 0) + (usage?.output ?? 0) },
                       stream: wantsStream,
+                      otel: { env, toolCount },
                     },
                     ctx,
                   )
@@ -4335,6 +4378,7 @@ export async function handleProviderChat(input: {
           durationMs: Date.now() - startedAt,
           error: `零输出越墙，已冷却该目标并改道（finish_reason=length，0 输出，${screened.probe.frames} 帧）`,
           stream: wantsStream,
+          otel: { env, toolCount, errorType: 'zero_output' },
         },
         ctx,
       )
@@ -4438,6 +4482,7 @@ export async function handleProviderChat(input: {
               durationMs: Date.now() - startedAt,
               error: message.slice(0, 200),
               stream: wantsStream,
+              otel: { env, toolCount, errorType: punishmentForStreamError(message) },
             },
             ctx,
           )
@@ -4478,6 +4523,7 @@ export async function handleProviderChat(input: {
               durationMs: Date.now() - startedAt,
               tokens: { input: usage?.input ?? 0, output: usage?.output ?? 0, total: (usage?.input ?? 0) + (usage?.output ?? 0) },
               stream: wantsStream,
+              otel: { env, toolCount },
             },
             ctx,
           )

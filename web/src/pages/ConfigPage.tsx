@@ -27,6 +27,7 @@ import { useEffect, useMemo, useState, type ReactNode } from 'react'
 import { toast } from 'sonner'
 import { PageHeader } from '@/components/layout/PageHeader'
 import { AggregateOrderCard } from '@/components/AggregateOrderCard'
+import { OtelTracingCard } from '@/components/OtelTracingCard'
 import { SystemUpdateCard } from '@/components/SystemUpdateCard'
 import { useHashParam } from '@/lib/router'
 import { Badge } from '@/components/ui/badge'
@@ -175,6 +176,12 @@ export function ConfigPage() {
         group: 'status',
         keywords: '运行状态 维护 waf 出口 ip 拦截 解除 冷却 清空 解冻 凭据 加密 备份 迁移 CREDENTIAL_KEY',
         render: () => <StatusCard />,
+      },
+      {
+        id: 'otel-tracing',
+        group: 'status',
+        keywords: 'otlp otel opentelemetry 追踪 导出 可观测性 trace spans 指标 测通 采样 脱敏 哈希',
+        render: () => <OtelTracingCard />,
       },
     ],
     [],

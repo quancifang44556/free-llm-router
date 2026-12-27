@@ -150,6 +150,14 @@ import {
   buildUnifiedModelEntries,
   isSubkeyModelAllowedWithUnified,
 } from './gateway/unified-models.js'
+import {
+  applyOtelConfigPatch,
+  resetOtelConfigCache,
+  setOtelConfigCache,
+  testOtelExport,
+  toPublicOtelConfig,
+} from './gateway/otel.js'
+import { CredentialCryptoError } from './store/crypto.js'
 import { resolveNextFallbackModel, splitModelPrefix } from './gateway/model-fallback.js'
 import { handleMcp } from './gateway/mcp.js'
 import { WEB_TOOL_MODELS } from './gateway/web-tools.js'
@@ -426,6 +434,7 @@ export function resetCorsConfigCache(): void {
   setAutoContinuationOverride(undefined)
   resetAutoContinuationCache()
   resetUnifiedModelsConfigCache()
+  resetOtelConfigCache()
 }
 
 async function readPersistedCorsConfig(env: Env, now = Date.now()): Promise<PersistedCorsConfig | undefined> {
@@ -4591,6 +4600,74 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
     await globalPool.setUnifiedModelsConfig(saved)
     setUnifiedModelsConfigCache(env, saved)
     return json({ ok: true, config: saved })
+  }
+
+  // ── 可选 OTLP/HTTP JSON 追踪导出配置与一键测通（双分片同步；Header Token 经 AES-GCM 加密落库且绝不回显） ──
+  if (path === '/admin/config/otel' && request.method === 'GET') {
+    const cnPool = env.ACCOUNT_POOL.get(env.ACCOUNT_POOL.idFromName('cn'))
+    const stored = await cnPool.getOtelConfig()
+    setOtelConfigCache(env, stored)
+    return json({ ok: true, config: toPublicOtelConfig(stored) })
+  }
+  if (path === '/admin/config/otel' && request.method === 'POST') {
+    let body: unknown
+    try {
+      body = await readJsonCapped(request)
+    } catch (error) {
+      if (error instanceof BodyTooLargeError) {
+        return jsonError(413, error.message, 'payload_too_large')
+      }
+      return jsonError(400, '请求体必须是合法 JSON', 'invalid_request_error')
+    }
+    if (body !== null && (typeof body !== 'object' || Array.isArray(body))) {
+      return jsonError(400, 'OTLP 配置必须是 JSON 对象或 null', 'invalid_request_error')
+    }
+    const cnPool = env.ACCOUNT_POOL.get(env.ACCOUNT_POOL.idFromName('cn'))
+    const current = await cnPool.getOtelConfig()
+    let next
+    try {
+      const payload = body !== null && (body as { reset?: unknown }).reset === true ? null : body
+      next = await applyOtelConfigPatch(env, payload, current)
+    } catch (error) {
+      if (error instanceof CredentialCryptoError) {
+        return jsonError(500, error.message, 'credential_key_required')
+      }
+      return jsonError(400, error instanceof Error ? error.message : String(error), 'invalid_request_error')
+    }
+    const saved = await cnPool.setOtelConfig(next)
+    const globalPool = env.ACCOUNT_POOL.get(env.ACCOUNT_POOL.idFromName('global'))
+    await globalPool.setOtelConfig(saved)
+    setOtelConfigCache(env, saved)
+    return json({ ok: true, config: toPublicOtelConfig(saved) })
+  }
+  if (path === '/admin/config/otel/test' && request.method === 'POST') {
+    let rawBody: unknown = {}
+    const contentLength = request.headers.get('content-length')
+    if (contentLength !== '0') {
+      try {
+        rawBody = await readJsonCapped(request)
+      } catch (error) {
+        if (error instanceof BodyTooLargeError) {
+          return jsonError(413, error.message, 'payload_too_large')
+        }
+        // 允许空 body 直接复用已存配置测通
+        rawBody = {}
+      }
+    }
+    const body =
+      rawBody !== null && typeof rawBody === 'object' && !Array.isArray(rawBody)
+        ? (rawBody as {
+            endpoint?: string
+            serviceName?: string
+            headerName?: string
+            headerPrefix?: string
+            token?: string
+            clearToken?: boolean
+            timeoutMs?: number
+          })
+        : {}
+    const result = await testOtelExport(env, body)
+    return json({ ok: result.ok, result }, result.ok ? 200 : 502)
   }
 
   // ── 系统内置已知模型目录 ──

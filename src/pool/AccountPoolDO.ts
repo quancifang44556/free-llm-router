@@ -34,6 +34,11 @@ import {
   sanitizeUnifiedModelsConfig,
   type UnifiedModelsConfig,
 } from '../gateway/unified-models.js'
+import {
+  defaultOtelConfig,
+  sanitizeOtelConfig,
+  type OtelStoredConfig,
+} from '../gateway/otel.js'
 import { sanitizeModelFallbackMap } from '../gateway/model-fallback.js'
 import {
   sanitizeAggregateCustomGroups,
@@ -1128,6 +1133,7 @@ export class AccountPoolDO extends DurableObject<Env> {
   private cachedExclusiveModels?: string[] | null
   private cachedCorsConfig?: PersistedCorsConfig | null
   private cachedUnifiedModelsConfig?: UnifiedModelsConfig
+  private cachedOtelConfig?: OtelStoredConfig
 
   /** 读取当前分片已同步的动态 Pro 专属模型列表（未同步过返回 `undefined`，触发冷启动兜底表）。 */
   async getExclusiveModels(): Promise<string[] | undefined> {
@@ -1390,6 +1396,23 @@ export class AccountPoolDO extends DurableObject<Env> {
     const next = sanitizeUnifiedModelsConfig(mergedInput)
     await this.ctx.storage.put('systemUnifiedModels', next)
     this.cachedUnifiedModelsConfig = next
+    return next
+  }
+
+  /** 读取可选 OTLP/HTTP JSON 追踪导出配置（独立存储键 `systemOtelConfig`，默认关闭）。 */
+  async getOtelConfig(): Promise<OtelStoredConfig> {
+    if (this.cachedOtelConfig !== undefined) return this.cachedOtelConfig
+    const raw = await this.ctx.storage.get<unknown>('systemOtelConfig')
+    const config = raw === undefined ? defaultOtelConfig() : sanitizeOtelConfig(raw)
+    this.cachedOtelConfig = config
+    return config
+  }
+
+  /** 写入可选 OTLP/HTTP JSON 追踪导出配置（加密 Token 由调用方加密后写入）。 */
+  async setOtelConfig(input: OtelStoredConfig | null): Promise<OtelStoredConfig> {
+    const next = input === null ? defaultOtelConfig() : sanitizeOtelConfig(input)
+    await this.ctx.storage.put('systemOtelConfig', next)
+    this.cachedOtelConfig = next
     return next
   }
 
