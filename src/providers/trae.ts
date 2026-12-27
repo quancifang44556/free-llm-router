@@ -1257,8 +1257,23 @@ const cachedModelMeta = new Map<string, TraeModelRouteMeta>()
  */
 export function resolveTraeEnterpriseConsoleHost(credential: ProviderCredential): string {
   const rawHost = (credential.extras.api_host ?? '').trim().replace(/\/+$/, '')
-  if (rawHost !== '' && /^https?:\/\//i.test(rawHost) && rawHost !== TRAE_AGENT_HOST) {
-    return rawHost
+  if (rawHost !== '') {
+    try {
+      const u = new URL(rawHost)
+      const host = u.hostname.toLowerCase().replace(/\.+$/, '')
+      const allowedHost =
+        host === 'trae.cn' || host.endsWith('.trae.cn') ||
+        host === 'trae.ai' || host.endsWith('.trae.ai') ||
+        host === 'marscode.cn' || host.endsWith('.marscode.cn') ||
+        host === 'marscode.com' || host.endsWith('.marscode.com') ||
+        host === 'bytedance.com' || host.endsWith('.bytedance.com')
+      // SSRF 防护：仅允许 HTTPS、无内嵌凭据、主机名必须属于 Trae / 字节官方域
+      if (u.protocol === 'https:' && u.username === '' && u.password === '' && allowedHost && rawHost !== TRAE_AGENT_HOST) {
+        return rawHost
+      }
+    } catch {
+      // 非法 URL 走下方默认企业控制台/空串回落
+    }
   }
   if ((credential.extras.enterprise_id ?? '').trim() !== '') {
     return TRAE_ENTERPRISE_CONSOLE_HOST

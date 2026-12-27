@@ -98,8 +98,20 @@ function unwrapObject(input: Record<string, unknown>): Record<string, unknown> {
 }
 
 export function trimComateHost(host?: string): string {
-  const raw = (host ?? COMATE_DEFAULT_HOST).trim().replace(/\/+$/, '').replace(/\/api$/, '')
-  return raw === '' ? COMATE_DEFAULT_HOST : raw
+  const raw = (host ?? COMATE_DEFAULT_HOST).trim()
+  if (raw === '') return COMATE_DEFAULT_HOST
+  const candidate = raw.replace(/\/+$/, '').replace(/\/api$/, '')
+  let u: URL
+  try {
+    u = new URL(candidate)
+  } catch {
+    return COMATE_DEFAULT_HOST
+  }
+  // SSRF 防护：仅允许 HTTPS、无内嵌凭据、主机名必须为 comate.baidu.com 或 *.baidu.com
+  if (u.protocol !== 'https:' || u.username !== '' || u.password !== '') return COMATE_DEFAULT_HOST
+  const hostname = u.hostname.toLowerCase().replace(/\.+$/, '')
+  if (hostname !== 'comate.baidu.com' && !hostname.endsWith('.baidu.com')) return COMATE_DEFAULT_HOST
+  return candidate === '' ? COMATE_DEFAULT_HOST : candidate
 }
 
 function redactSecret(text: string, ...secrets: string[]): string {
@@ -319,8 +331,12 @@ export async function pollComateLogin(
     signal: AbortSignal.any([signal, AbortSignal.timeout(15_000)]),
     redirect: 'error',
   })
-  if (tokenRes.status === 400 || tokenRes.status === 401 || tokenRes.status === 404) return undefined
+  if (tokenRes.status === 400 || tokenRes.status === 401 || tokenRes.status === 404) {
+    await tokenRes.body?.cancel().catch(() => {})
+    return undefined
+  }
   if (!tokenRes.ok) {
+    await tokenRes.body?.cancel().catch(() => {})
     throw new ProviderError({
       provider: COMATE_PROVIDER_ID,
       httpStatus: tokenRes.status,
@@ -341,6 +357,7 @@ export async function pollComateLogin(
     redirect: 'error',
   })
   if (!keyRes.ok) {
+    await keyRes.body?.cancel().catch(() => {})
     throw new ProviderError({
       provider: COMATE_PROVIDER_ID,
       httpStatus: keyRes.status,
@@ -1053,6 +1070,7 @@ async function* parseComateSse(body: ReadableStream<Uint8Array>): AsyncGenerator
     const tail = parseLine(buf)
     if (tail !== undefined) yield tail
   } finally {
+    await reader.cancel().catch(() => {})
     reader.releaseLock()
   }
 }
@@ -1325,7 +1343,8 @@ export async function chat(credential: ProviderCredential, request: ChatRequest)
   const tools = request.body['tool_choice'] === 'none' ? [] : normalizeTools(request.body['tools'])
   const cachedMeta = comateModelMetaCache.get(credential.uid)?.map.get(request.model)
   const thinking = resolveThinking(request.body, cachedMeta)
-  const signal = AbortSignal.any([request.signal, AbortSignal.timeout(CHAT_TIMEOUT_MS)])
+  const streamAbort = new AbortController()
+  const signal = AbortSignal.any([request.signal, streamAbort.signal, AbortSignal.timeout(CHAT_TIMEOUT_MS)])
 
   const iter = executeComateTurn({
     host,
@@ -1422,6 +1441,14 @@ export async function chat(credential: ProviderCredential, request: ChatRequest)
         controller.close()
       }
     },
+    async cancel() {
+      streamAbort.abort()
+      try {
+        await iter.return(undefined)
+      } catch {
+        // 忽略底层取消异常
+      }
+    },
   })
 
   return new Response(stream, {
@@ -1469,6 +1496,7 @@ export async function balance(credential: ProviderCredential, signal: AbortSigna
     signal: AbortSignal.any([signal, AbortSignal.timeout(META_TIMEOUT_MS)]),
   })
   if (res.status === 401 || res.status === 403 || (res.status >= 300 && res.status < 400)) {
+    await res.body?.cancel().catch(() => {})
     throw new ProviderError({
       provider: COMATE_PROVIDER_ID,
       httpStatus: 401,

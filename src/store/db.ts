@@ -589,12 +589,11 @@ export function queryDailyCredits(
   byAccount: DailyCreditAccountRow[]
   trend: DailyCreditDayPoint[]
 } {
+  if (!Number.isFinite(sinceMs) || !Number.isFinite(untilMs) || sinceMs > untilMs) {
+    return { byModel: [], byAccount: [], trend: [] }
+  }
   const sinceDay = utc8DayString(sinceMs)
   const untilDay = utc8DayString(Math.max(sinceMs, untilMs - 1))
-  const dayFilter =
-    sinceDay === untilDay
-      ? `day = '${sinceDay.replace(/'/g, '')}'`
-      : `day >= '${sinceDay.replace(/'/g, '')}' AND day <= '${untilDay.replace(/'/g, '')}'`
 
   const modelRows = sql
     .exec<{
@@ -610,10 +609,12 @@ export function queryDailyCredits(
               SUM(input_tokens) AS input_tokens,
               SUM(output_tokens) AS output_tokens
        FROM credit_usage_daily
-       WHERE realm = ? AND ${dayFilter}
+       WHERE realm = ? AND day >= ? AND day <= ?
        GROUP BY model
        ORDER BY credits DESC, requests DESC, model ASC`,
       realm,
+      sinceDay,
+      untilDay,
     )
     .toArray()
 
@@ -631,10 +632,12 @@ export function queryDailyCredits(
               SUM(input_tokens) AS input_tokens,
               SUM(output_tokens) AS output_tokens
        FROM credit_usage_daily
-       WHERE realm = ? AND ${dayFilter}
+       WHERE realm = ? AND day >= ? AND day <= ?
        GROUP BY uid
        ORDER BY credits DESC, requests DESC, uid ASC`,
       realm,
+      sinceDay,
+      untilDay,
     )
     .toArray()
 
@@ -1250,6 +1253,11 @@ export interface ModelCostRateStat {
   creditsPer100M: number
 }
 
+/** `queryModelCostRates` 进程内缓存 TTL：防止高频 N×M 嵌套查询阻塞 DO 串行队列。 */
+const MODEL_COST_RATE_CACHE_TTL_MS = 5 * 60 * 1000
+/** 按 SqlStorage 实例隔离缓存，保证测试内存库之间互不串扰。 */
+const modelCostRateCache = new WeakMap<SqlStorage, Map<string, { at: number; value: ModelCostRateStat[] }>>()
+
 /**
  * 从近 `days` 天的 `credit_snapshots` 与 `request_logs` 交叉统计单模型真实扣分速率：
  * 仅采纳 `prev.credits - curr.credits > 0` 且窗口内只调用过单一模型（总 Token ≥ 1000）的样本，
@@ -1261,8 +1269,12 @@ export function queryModelCostRates(
   now: number,
   days = 30,
 ): ModelCostRateStat[] {
+  const safeDays = Number.isFinite(days) && days > 0 ? Math.min(Math.trunc(days), 90) : 30
+  const cacheKey = `${realm}:${safeDays}`
+  const cache = modelCostRateCache.get(sql)
+  const hit = cache?.get(cacheKey)
+  if (hit !== undefined && Date.now() - hit.at < MODEL_COST_RATE_CACHE_TTL_MS) return hit.value
   try {
-    const safeDays = Number.isFinite(days) && days > 0 ? Math.min(Math.trunc(days), 90) : 30
     const since = Math.trunc(now - safeDays * 24 * 3600 * 1000)
     const uids = sql
       .exec<{ uid: string; provider: string }>(
@@ -1347,6 +1359,12 @@ export function queryModelCostRates(
         creditsPer100M,
       })
     }
+    let map = modelCostRateCache.get(sql)
+    if (map === undefined) {
+      map = new Map()
+      modelCostRateCache.set(sql, map)
+    }
+    map.set(cacheKey, { at: Date.now(), value: out })
     return out
   } catch {
     return []

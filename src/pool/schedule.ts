@@ -128,8 +128,14 @@ export interface CeilingMetrics {
  */
 export function computeAccountUsedPct(state: AccountState): CeilingMetrics {
   const current = typeof state.credits === 'number' && Number.isFinite(state.credits) ? Math.max(0, state.credits) : 0
-  let peak = current
-  let hasSample = false
+  const ceilingPeak =
+    typeof state.ceilingPeakCredits === 'number' &&
+    Number.isFinite(state.ceilingPeakCredits) &&
+    state.ceilingPeakCredits > 0
+      ? state.ceilingPeakCredits
+      : 0
+  let peak = Math.max(current, ceilingPeak)
+  let hasSample = ceilingPeak > 0
   if (Array.isArray(state.samples)) {
     for (const s of state.samples) {
       if (typeof s?.credits === 'number' && Number.isFinite(s.credits) && s.credits >= 0) {

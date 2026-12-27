@@ -2444,6 +2444,7 @@ export async function handleChatCompletions(
         message: describeZeroOutputHit(DEFAULT_PROVIDER, model, screenedBuddy.probe),
         kind: 'upstream_error',
       }
+      await screenedBuddy.stream.cancel().catch(() => {})
       continue // 改道下一个候选重发（什么都没产出，没有内容可丢）
     }
 
@@ -2495,7 +2496,10 @@ export async function handleChatCompletions(
               body: nextPrepared,
               signal: segSignal,
             })
-            if (!nextRes.ok || nextRes.body === null) return null
+            if (!nextRes.ok || nextRes.body === null) {
+              await nextRes.body?.cancel().catch(() => {})
+              return null
+            }
             const peekedNext = await peekStreamForError(nextRes.body)
             if (peekedNext.error !== undefined) return null
             return peekedNext.stream
@@ -2595,7 +2599,6 @@ export async function handleChatCompletions(
               durationMs: Date.now() - startedAt,
               tokens: { input: usage?.input ?? 0, output: usage?.output ?? 0, total: (usage?.input ?? 0) + (usage?.output ?? 0) },
               stream: wantsStream,
-              ...(credit !== undefined ? { credit } : {}),
               ...(credit !== undefined ? { credit } : {}),
             },
             ctx,
@@ -2827,11 +2830,18 @@ export function streamResponse(
               if (mayHaveUsage(frame.data)) {
                 try {
                   const parsed = JSON.parse(frame.data) as {
-                    usage?: { prompt_tokens?: number; completion_tokens?: number; credit?: number; credits?: number }
+                    usage?: {
+                      prompt_tokens?: number
+                      completion_tokens?: number
+                      credit?: number
+                      credits?: number
+                    } | null
                   }
                   const u = parsed.usage
-                  if (u !== undefined && typeof u.prompt_tokens === 'number') {
-                    usage = { input: u.prompt_tokens, output: u.completion_tokens ?? 0 }
+                  if (u !== undefined && u !== null) {
+                    if (typeof u.prompt_tokens === 'number') {
+                      usage = { input: u.prompt_tokens, output: u.completion_tokens ?? 0 }
+                    }
                     const rawC = u.credit ?? u.credits
                     if (typeof rawC === 'number' && Number.isFinite(rawC)) {
                       usageCredit = rawC
@@ -2891,7 +2901,9 @@ export function streamResponse(
           `[stream] end reason=${sawDone ? 'done' : 'upstream-eof'} frames=${frameSeq}` +
             ` bytes=${sawChunk ? 'has-content' : 'empty'} ms=${Date.now() - streamStartedAt}`,
         )
-        hooks.onFinish?.(usage, usageCredit)
+        if (!errorDetected && (sawChunk || sawDone)) {
+          hooks.onFinish?.(usage, usageCredit)
+        }
       } catch (error) {
         const msg = `流传输中断：${error instanceof Error ? error.message : String(error)}`
         // ⚠️ 关键诊断：**这里是「客户端断开」与「上游中断」的分界**。
@@ -2906,7 +2918,6 @@ export function streamResponse(
         // 否则 3 次就把好账号熔断 30 分钟（对齐 nonStreamingResponse:1340）
         if (!clientGone) {
           hooks.onError(msg)
-          hooks.onFinish?.(undefined)
           try {
             // 错误帧是终态，不再补 [DONE]（与流内 error 的处理保持同一语义）。
             write(errorFrame(msg))
@@ -3637,6 +3648,9 @@ export async function handleProviderChat(input: {
             lastError = { status: 401, message: `${providerId} 刚续期后偶发 401（已进入指数退避）`, kind: 'auth_error' }
             continue
           }
+          if (!retry.ok) {
+            await retry.body?.cancel().catch(() => {})
+          }
           if (retry.ok && retry.body !== null) {
             const peekedRetry = await peekStreamForError(retry.body)
             if (peekedRetry.error !== undefined) {
@@ -4032,6 +4046,9 @@ export async function handleProviderChat(input: {
             lastError = { status: 401, message: `${providerId} 刚续期后偶发 401（已进入指数退避）`, kind: 'auth_error' }
             continue
           }
+          if (!retry.ok) {
+            await retry.body?.cancel().catch(() => {})
+          }
           if (retry.ok && retry.body !== null) {
             const peekedRetry = await peekStreamForError(retry.body)
             if (peekedRetry.error !== undefined) {
@@ -4414,6 +4431,7 @@ export async function handleProviderChat(input: {
         status: 502,
         message: describeZeroOutputHit(providerId, model, screened.probe),
       }
+      await screened.stream.cancel().catch(() => {})
       continue // 改道下一个候选重发（什么都没产出，没有内容可丢）
     }
 
@@ -4447,7 +4465,10 @@ export async function handleProviderChat(input: {
               signal: segSignal,
               conversation: { conversationId: providerConversationId, turnRequestId: newTurnRequestId() },
             })
-            if (!nextRes.ok || nextRes.body === null) return null
+            if (!nextRes.ok || nextRes.body === null) {
+              await nextRes.body?.cancel().catch(() => {})
+              return null
+            }
             const peekedNext = await peekStreamForError(nextRes.body)
             if (peekedNext.error !== undefined) return null
             return peekedNext.stream
@@ -4550,7 +4571,6 @@ export async function handleProviderChat(input: {
               durationMs: Date.now() - startedAt,
               tokens: { input: usage?.input ?? 0, output: usage?.output ?? 0, total: (usage?.input ?? 0) + (usage?.output ?? 0) },
               stream: wantsStream,
-              ...(credit !== undefined ? { credit } : {}),
               ...(credit !== undefined ? { credit } : {}),
             },
             ctx,

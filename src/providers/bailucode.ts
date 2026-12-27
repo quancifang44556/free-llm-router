@@ -87,16 +87,21 @@ function unwrapObject(input: Record<string, unknown>): Record<string, unknown> {
 export function normalizeBailuBaseUrl(raw?: string): string {
   let val = (raw ?? '').trim()
   if (val === '') return BAILUCODE_DEFAULT_BASE
-  if (!/^https?:\/\//i.test(val)) val = `https://${val}`
+  if (!/^[a-z][a-z0-9+.-]*:\/\//i.test(val)) val = `https://${val}`
   val = val.replace(/\/+$/, '')
-  if (/\/openapi\/v1$/i.test(val) || /\/v1$/i.test(val)) return val
-  if (/\/openapi$/i.test(val)) return `${val}/v1`
+  let u: URL
   try {
-    const u = new URL(val)
-    if (u.pathname === '' || u.pathname === '/') return `${u.origin}/openapi/v1`
+    u = new URL(val)
   } catch {
     return BAILUCODE_DEFAULT_BASE
   }
+  // SSRF 防护：仅允许 HTTPS、无内嵌凭据、主机名必须属于 bailucode.com（含子域）
+  if (u.protocol !== 'https:' || u.username !== '' || u.password !== '') return BAILUCODE_DEFAULT_BASE
+  const host = u.hostname.toLowerCase().replace(/\.+$/, '')
+  if (host !== 'bailucode.com' && !host.endsWith('.bailucode.com')) return BAILUCODE_DEFAULT_BASE
+  if (/\/openapi\/v1$/i.test(val) || /\/v1$/i.test(val)) return val
+  if (/\/openapi$/i.test(val)) return `${val}/v1`
+  if (u.pathname === '' || u.pathname === '/') return `${u.origin}/openapi/v1`
   return val
 }
 
@@ -318,6 +323,7 @@ async function fetchPortalWallet(
     signal: AbortSignal.any([signal, AbortSignal.timeout(TIMEOUT_MS)]),
   })
   if (res.status >= 300 && res.status < 400) {
+    await res.body?.cancel().catch(() => {})
     throw new ProviderError({
       provider: BAILUCODE_PROVIDER_ID,
       httpStatus: 401,
@@ -325,6 +331,7 @@ async function fetchPortalWallet(
     })
   }
   if (res.status === 403) {
+    await res.body?.cancel().catch(() => {})
     throw new ProviderError({
       provider: BAILUCODE_PROVIDER_ID,
       httpStatus: 403,
@@ -536,6 +543,7 @@ export async function chat(credential: ProviderCredential, request: ChatRequest)
   }
   const ct = (res.headers.get('content-type') ?? '').toLowerCase()
   if (ct.includes('text/html')) {
+    await res.body?.cancel().catch(() => {})
     throw new ProviderError({ provider: BAILUCODE_PROVIDER_ID, httpStatus: 502, retryable: true, message: CLOUDFLARE_HINT })
   }
   if (ct.includes('application/json')) {

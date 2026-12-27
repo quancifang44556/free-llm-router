@@ -2192,6 +2192,7 @@ async function readSingleBillingRecord(
       signal: reqSignal,
     })
     if (!res.ok) {
+      await res.body?.cancel().catch(() => {})
       // 4xx 不会再落账，立即放弃；429/5xx 可在等待窗口内重试
       return res.status === 429 || res.status >= 500 ? null : false
     }

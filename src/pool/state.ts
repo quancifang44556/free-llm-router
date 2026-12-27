@@ -334,6 +334,8 @@ export interface AccountState {
   refreshFailSignature?: string
   /** 同文案连续命中次数。 */
   refreshFailSameStreak?: number
+  /** `ceiling` 策略的独立周期高水位基线（不随 6 条采样窗口滚出而失忆）。 */
+  ceilingPeakCredits?: number
 }
 
 /**
@@ -569,6 +571,9 @@ export function normalizeAccountState(raw: unknown): AccountState | undefined {
     ...(typeof o.refreshFailSameStreak === 'number' && Number.isFinite(o.refreshFailSameStreak) && o.refreshFailSameStreak > 0
       ? { refreshFailSameStreak: Math.floor(o.refreshFailSameStreak) }
       : {}),
+    ...(typeof o.ceilingPeakCredits === 'number' && Number.isFinite(o.ceilingPeakCredits) && o.ceilingPeakCredits >= 0
+      ? { ceilingPeakCredits: o.ceilingPeakCredits }
+      : {}),
   }
 }
 
@@ -613,6 +618,7 @@ export function hardCooldownActive(state: AccountState, now: number): boolean {
 export function healthy(state: AccountState, now: number): boolean {
   if (state.disabled) return false
   if (state.needsRelogin === true) return false
+  if (isActive(state.refreshBackoffUntil ?? 0, now)) return false
   if (isActive(state.until, now)) return false
   if (isActive(state.breakerUntil, now)) return false
   if (isActive(state.degradeUntil, now)) return false
@@ -636,6 +642,7 @@ export function healthyForFreeModel(
 ): boolean {
   if (state.disabled) return false
   if (state.needsRelogin === true) return false
+  if (isActive(state.refreshBackoffUntil ?? 0, now)) return false
   if (state.coolKind !== 'hard' && isActive(state.until, now)) return false
   if (isActive(state.breakerUntil, now)) return false
   if (isActive(state.degradeUntil, now)) return false
