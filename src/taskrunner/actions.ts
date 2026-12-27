@@ -23,7 +23,7 @@
 import { resolveUpstream, type Env } from '../env.js'
 import { billingHeaders, desktopHeaders, mpHeaders, webHeaders, deriveDeviceId, MP_MACHINE_ID } from '../upstream/headers.js'
 import { callUpstream, UpstreamError } from '../upstream/client.js'
-import { dailyCheckin, fetchBalance } from '../upstream/checkin.js'
+import { dailyCheckin, fetchBalance, isCheckinSecurityBlockedError } from '../upstream/checkin.js'
 import { runWebDailyChat } from '../upstream/webagent.js'
 import {
   acceptTasks,
@@ -163,7 +163,13 @@ const ACTIONS: Record<string, ActionHandler> = {
       if (result.alreadyDone) return { ok: true, detail: '今日已签到（幂等命中）' }
       return { ok: true, detail: `签到成功${result.credit > 0 ? ` +${result.credit} 积分` : ''}` }
     } catch (error) {
-      return { ok: false, detail: describeError(error, '签到') }
+      const detail = describeError(error, '签到')
+      if (isCheckinSecurityBlockedError(error)) {
+        await env.ACCOUNT_POOL.get(env.ACCOUNT_POOL.idFromName(ctx.realm))
+          .noteCheckinSecurityBlocked(ctx.uid, ctx.now, detail)
+          .catch(() => 0)
+      }
+      return { ok: false, detail }
     }
   },
 

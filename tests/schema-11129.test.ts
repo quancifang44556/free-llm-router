@@ -168,7 +168,7 @@ test('⚠️ 深层 draft-4 与元 Schema 规整：布尔开区间、外部 $ref
       localRef: { $ref: '#/$defs/Node' },
       status: { enum: ['open', 'closed'] },
       mixedEnum: { enum: ['a', 1] },
-      badMeta: { type: 'string', title: 123, minimum: '0', uniqueItems: 'true', allOf: [], not: 'invalid' },
+      badMeta: { type: 'string', title: 123, minimum: '0', maximum: 'not-a-number', uniqueItems: 'true', allOf: [], not: 'invalid' },
     },
     $defs: {
       Node: { type: 'dict', properties: { v: { type: 'int' } } },
@@ -183,7 +183,8 @@ test('⚠️ 深层 draft-4 与元 Schema 规整：布尔开区间、外部 $ref
   assert.deepEqual(props.localRef, { $ref: '#/$defs/Node' })
   assert.deepEqual(props.status, { enum: ['open', 'closed'], type: 'string' })
   assert.deepEqual(props.mixedEnum, { enum: ['a', 1] }, '混合标量 enum 不臆猜 type')
-  assert.deepEqual(props.badMeta, { type: 'string' })
+  // 合法数字字符串约束 `"0"` 归一为 JSON 数字 `0`（防 Gemini/GenAI 400002），非数字脏串 `"not-a-number"` 仍清理
+  assert.deepEqual(props.badMeta, { type: 'string', minimum: 0 })
   assert.deepEqual((params.$defs as Record<string, M>).Node, {
     type: 'object',
     properties: { v: { type: 'integer' } },

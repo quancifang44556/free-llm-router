@@ -237,22 +237,34 @@ export class TaskRunnerDO extends DurableObject<Env> {
         await this.save(state)
         return
       }
-      if (needsCredentialFetch(context.accessToken)) {
-        const credential = (await pool.getCredential(context.uid)) as { accessToken?: unknown } | undefined
-        accessToken = effectiveAccessToken(
-          context.accessToken,
-          typeof credential?.accessToken === 'string' ? credential.accessToken : '',
-        )
-      }
+      if (
+        step.action === 'checkin' &&
+        context.triggeredBy === 'cron' &&
+        typeof accountState?.checkinBlockedUntil === 'number' &&
+        accountState.checkinBlockedUntil > now
+      ) {
+        result = {
+          ok: true,
+          detail: '今日签到已触发风控安全拦截，自动签到已锁定至北京时间次日 00:00（手动触发仍允许）',
+        }
+      } else {
+        if (needsCredentialFetch(context.accessToken)) {
+          const credential = (await pool.getCredential(context.uid)) as { accessToken?: unknown } | undefined
+          accessToken = effectiveAccessToken(
+            context.accessToken,
+            typeof credential?.accessToken === 'string' ? credential.accessToken : '',
+          )
+        }
 
-      const actionContext: ActionContext = {
-        uid: context.uid,
-        nickname: context.nickname,
-        realm: context.realm,
-        accessToken,
-        now,
+        const actionContext: ActionContext = {
+          uid: context.uid,
+          nickname: context.nickname,
+          realm: context.realm,
+          accessToken,
+          now,
+        }
+        result = await executeAction(step, actionContext, this.env)
       }
-      result = await executeAction(step, actionContext, this.env)
     } catch (error) {
       // ⚠️ 不吞异常：把原文写进 lastError，便于面板看到真实原因（AGENTS.md §7.2）。
       result = { ok: false, detail: error instanceof Error ? `${error.name}: ${error.message}` : String(error) }

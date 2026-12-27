@@ -37,6 +37,29 @@ export type Event = Record<string, unknown>
  * ⚠️ `reportDelay` 与 `timestamp` 必须同时存在且为数值类型（参考 `xu20060420fan-cell` `188fee0`：
  * 国际服桌面 `/v2/report` 缺任一字段即回 HTTP 400 `code=10001 event missing both reportDelay and timestamp fields`）。
  */
+/** 默认模拟桌面端内存大小（GiB 整数，对齐 WorkBuddy 官方 `OSEventProcessor` 口径，plugins#2776）。 */
+export const DEFAULT_DESKTOP_MEMORY_GIB = 24
+
+const ONE_GIB_BYTES = 1024 * 1024 * 1024
+
+/**
+ * 将内存容量规整为正整数 GiB（对齐官方 `Math.round(totalmem() / 1024 / 1024 / 1024)`，plugins#2776）。
+ *
+ * - 缺省或非法值回落 {@link DEFAULT_DESKTOP_MEMORY_GIB}（`24`）；
+ * - 若调用方传入原始字节数（`>= 1 MiB`），自动换算为最接近的 GiB 整数（最少 1 GiB），
+ *   严禁将数十亿字节直接上报给 `/v2/report`；
+ * - 若已为 GiB 数值（如 `16` / `24` / `32`），四舍五入为正整数保留。
+ */
+export function normalizeMemorySizeGiB(value?: number): number {
+  if (typeof value !== 'number' || !Number.isFinite(value) || value <= 0) {
+    return DEFAULT_DESKTOP_MEMORY_GIB
+  }
+  if (value >= 1024 * 1024) {
+    return Math.max(1, Math.round(value / ONE_GIB_BYTES))
+  }
+  return Math.max(1, Math.round(value))
+}
+
 export function desktopFingerprint(input: {
   uid: string
   nickname: string
@@ -45,6 +68,8 @@ export function desktopFingerprint(input: {
   now: number
   realm?: string
   reportDelay?: number
+  /** 可选主机内存（支持 GiB 或原始字节数，内部一律归一为 GiB 整数，缺省 24）。 */
+  memorySize?: number
 }): Event {
   const isGlobal = input.realm === 'global' || input.realm === 'intl' || input.realm === 'workbuddy'
   const triple = desktopVersionTriple(isGlobal ? 'global' : 'cn')
@@ -68,7 +93,7 @@ export function desktopFingerprint(input: {
     arch: 'x64',
     osVersion: '10.0.26220',
     cpuCores: 20,
-    memorySize: 24,
+    memorySize: normalizeMemorySizeGiB(input.memorySize),
     timestamp: input.now,
     presentAt: input.now,
   }

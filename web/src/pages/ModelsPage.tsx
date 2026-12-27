@@ -294,6 +294,20 @@ export function ModelsPage() {
             ) : (
               <span className="text-muted-foreground text-xs">—</span>
             )}
+            {m.pricing_period && (
+              <Badge
+                tone={m.pricing_period.period === 'offpeak' ? 'success' : 'warning'}
+                title={`${m.pricing_period.label} · ${m.pricing_period.schedule}`}
+                className="h-5 px-1.5 text-[10px]"
+              >
+                {m.pricing_period.badge}
+              </Badge>
+            )}
+            {m.free_window && (
+              <Badge tone="neutral" title={m.free_window.hint} className="h-5 px-1.5 text-[10px]">
+                {m.free_window.label}
+              </Badge>
+            )}
             {agg ? (
               <span className="text-muted-foreground text-[11px]">随渠道</span>
             ) : est ? (
@@ -384,13 +398,28 @@ export function ModelsPage() {
           <TD className="text-muted-foreground hidden whitespace-nowrap md:table-cell">{nameOf(m.owned_by)}</TD>
         )}
         <TD className="whitespace-nowrap">
-          {p ? (
-            <Badge tone={p.tone} title={p.title}>
-              {p.label}
-            </Badge>
-          ) : (
-            <span className="text-muted-foreground">—</span>
-          )}
+          <div className="flex flex-wrap items-center gap-1">
+            {p ? (
+              <Badge tone={p.tone} title={p.title}>
+                {p.label}
+              </Badge>
+            ) : (
+              <span className="text-muted-foreground">—</span>
+            )}
+            {m.pricing_period && (
+              <Badge
+                tone={m.pricing_period.period === 'offpeak' ? 'success' : 'warning'}
+                title={`${m.pricing_period.label} · ${m.pricing_period.schedule}`}
+              >
+                {m.pricing_period.badge}
+              </Badge>
+            )}
+            {m.free_window && (
+              <Badge tone="neutral" title={m.free_window.hint}>
+                {m.free_window.label}
+              </Badge>
+            )}
+          </div>
         </TD>
         <TD className="whitespace-nowrap">
           {agg ? (

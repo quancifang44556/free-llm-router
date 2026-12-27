@@ -97,7 +97,7 @@ import {
 import { ProviderError, snapshotCredentialExtras, splitModelName, type ProviderCredential } from '../providers/types.js'
 import { isCodeArtsAuthFailure, isCodeArtsNeedsReloginError } from '../providers/codearts.js'
 import { isTraeAccessRejected } from '../providers/trae.js'
-import { isRefreshRevokedError, type LoginCredential } from '../upstream/auth.js'
+import { isRefreshRevokedError, isRefreshUnsureError, type LoginCredential } from '../upstream/auth.js'
 import type { AccountPoolDO, PickResult } from '../pool/AccountPoolDO.js'
 import {
   healthyForFreeModel,
@@ -504,7 +504,12 @@ function scheduleDelayed500Refresh(params: {
         if (provider?.refresh === undefined) return
         const latestState = (await pool.listAccounts(params.realm, Date.now()).catch(() => []))
           .find((a) => a.uid === uid)
-        if (latestState?.disabled === true || latestState?.needsRelogin === true || latestState?.nonRenewable === true) {
+        if (
+          latestState?.disabled === true ||
+          latestState?.needsRelogin === true ||
+          latestState?.nonRenewable === true ||
+          (typeof latestState?.refreshBackoffUntil === 'number' && latestState.refreshBackoffUntil > Date.now())
+        ) {
           return
         }
         const latest = (await pool.getCredential(uid)) as ProviderCredential | undefined
@@ -513,8 +518,8 @@ function scheduleDelayed500Refresh(params: {
         await pool.putCredential(uid, fresh, Date.now())
         console.log(`[http500-refresh] ${providerId} ${uid} 延迟 60s 后台 OAuth 刷新成功`)
       } catch (err) {
+        const reason = err instanceof Error ? err.message : String(err)
         if (isRefreshRevokedError(err) || (providerId === 'codearts' && isCodeArtsNeedsReloginError(err))) {
-          const reason = err instanceof Error ? err.message : String(err)
           await pool
             .markNeedsRelogin(
               uid,
@@ -523,6 +528,10 @@ function scheduleDelayed500Refresh(params: {
               isRefreshRevokedError(err) ? { nonRenewable: true, refreshRevoked: true } : { nonRenewable: true },
             )
             .catch(() => false)
+        } else if ((providerId === DEFAULT_PROVIDER || providerId === 'workbuddy') && isRefreshUnsureError(err)) {
+          await pool
+            .noteRefreshTransientFailure?.(uid, Date.now(), { kind: 'unsure_refresh', reason })
+            ?.catch(() => undefined)
         }
       }
     })()
@@ -2049,9 +2058,16 @@ export async function handleChatCompletions(
     if (!upstream.ok) {
       let text = await upstream.text().catch(() => '')
       let { kind, msg, code: classifiedCode } = classify(upstream.status, text)
+      let postRefresh401Handled = false
       if (kind === 'auth_error' && candidate.credential.refreshToken && !request.signal.aborted) {
         const boundBuddy = bindBuddy(env)
-        if (boundBuddy.refresh !== undefined) {
+        const backoffState = await pool.isRefreshBackoffActive?.(candidate.uid, Date.now()).catch(() => undefined)
+        if (backoffState?.active === true) {
+          postRefresh401Handled = true
+          console.warn(
+            `[refresh] ${DEFAULT_PROVIDER} ${candidate.uid} 处于续期退避窗内（剩余 ${Math.ceil((backoffState.until - Date.now()) / 1000)}s），跳过本次续期`,
+          )
+        } else if (boundBuddy.refresh !== undefined) {
           try {
             // 先读库内完整最新凭据，保留 nickname 与全部 extras（绝不硬编码空 nickname 覆写）
             const stored = (await pool.getCredential(candidate.uid)) as ProviderCredential | undefined
@@ -2086,6 +2102,17 @@ export async function handleChatCompletions(
               upstream = retried
               text = await upstream.text().catch(() => '')
               ;({ kind, msg, code: classifiedCode } = classify(upstream.status, text))
+              // 刚续期成功后重放仍返回 401（对齐 Magpie 0.2.90）：走 1/2/4/8/16 分钟指数退避，
+              // 连续 6 次才标待重登，绝不一次 401 就立即把刚换好令牌的号标停用或吊销。
+              if (upstream.status === 401 || kind === 'auth_error') {
+                postRefresh401Handled = true
+                await pool
+                  .noteRefreshTransientFailure?.(candidate.uid, Date.now(), {
+                    kind: 'post_refresh_401',
+                    reason: msg || text.slice(0, 160) || `HTTP ${upstream.status}`,
+                  })
+                  ?.catch(logPoolError('noteRefreshTransientFailure'))
+              }
             }
           } catch (refreshErr) {
             const refreshMsg = refreshErr instanceof Error ? refreshErr.message : String(refreshErr)
@@ -2094,11 +2121,28 @@ export async function handleChatCompletions(
               await pool
                 .markNeedsRelogin(candidate.uid, refreshMsg, Date.now(), { nonRenewable: true, refreshRevoked: true })
                 .catch(logPoolError('markNeedsRelogin'))
+            } else if (isRefreshUnsureError(refreshErr)) {
+              postRefresh401Handled = true
+              await pool
+                .noteRefreshTransientFailure?.(candidate.uid, Date.now(), {
+                  kind: 'unsure_refresh',
+                  reason: refreshMsg,
+                })
+                ?.catch(logPoolError('noteRefreshTransientFailure'))
             }
           }
         }
       }
       if (!upstream.ok) {
+      // 刚续期后偶发 401 或非吊销 12153 退避中：不走传统 session_dead 立即停用，轮转其他可用号。
+      if (postRefresh401Handled && (upstream.status === 401 || kind === 'auth_error')) {
+        lastError = {
+          status: 401,
+          message: `auth_error: ${msg || text.slice(0, 160)}（已进入指数退避，稍后自动重试）`,
+          kind: 'auth_error',
+        }
+        continue
+      }
       // 无业务码 HTTP 500：触发去重 60s 后台 OAuth 刷新（PR #94）
       if (upstream.status === 500 && classifiedCode === undefined) {
         scheduleDelayed500Refresh({
@@ -2707,6 +2751,11 @@ export function streamResponse(
             const frame = parseSseLine(line)
 
             if (frame.kind === 'done') {
+              const pending = translator.flush()
+              if (pending !== '') {
+                sawChunk = true
+                write(pending)
+              }
               sawDone = true
               write(doneFrame())
             } else if (frame.kind === 'chunk' && frame.data !== undefined) {
@@ -2758,7 +2807,8 @@ export function streamResponse(
                   // usage 解析失败不影响转发
                 }
               }
-              write(translator.translate(frame.data))
+              const translated = translator.translate(frame.data)
+              if (translated !== '') write(translated)
             } else if (frame.kind === 'error') {
               // ⚠️ 非预期形状必须让客户端看到（不静默丢）。
               // 错误帧是**终态**：不再继续读上游，也不补 finish / usage / [DONE]
@@ -2774,6 +2824,15 @@ export function streamResponse(
           buffer = start > 0 ? buffer.slice(start) : buffer
         }
 
+        if (!errorDetected && !sawDone && !hooks.clientGone?.()) {
+          const pending = translator.flush()
+          if (pending !== '') {
+            sawChunk = true
+            try {
+              write(pending)
+            } catch {}
+          }
+        }
         // 流结束但从未产生内容 → 明确报「疑似截断」，而不是假装模型没话说
         // ⚠️ 已检出错误帧时不重复报：错误已发过，再补一条会污染客户端判断。
         if (!errorDetected && !sawChunk && !sawDone) {
@@ -3451,6 +3510,18 @@ export async function handleProviderChat(input: {
       //
       // 这里按同样的判据（鉴权类错误）尝试续期并重放一次。
       if (isProviderAuthFailure(providerId, peStatus, message) && provider.refresh !== undefined && !refreshed) {
+        const isWbFamily = providerId === 'workbuddy' || providerId === DEFAULT_PROVIDER
+        const backoffState = isWbFamily
+          ? await pool.isRefreshBackoffActive?.(picked.uid, Date.now()).catch(() => undefined)
+          : undefined
+        if (backoffState?.active === true) {
+          lastError = {
+            status: 401,
+            message: `${providerId} 续期退避中（剩余 ${Math.ceil((backoffState.until - Date.now()) / 1000)}s），稍后自动重试`,
+            kind: 'auth_error',
+          }
+          continue
+        }
         try {
           refreshed = true
           const fresh = await provider.refresh(activeCredential, AbortSignal.timeout(30_000))
@@ -3470,10 +3541,35 @@ export async function handleProviderChat(input: {
               sessionTrace: acctSafety.sessionTrace,
               conversation: { conversationId: providerConversationId, turnRequestId: providerTurnRequestId },
             })
+          } catch (retryErr) {
+            const retryStatus = typeof (retryErr as { httpStatus?: unknown })?.httpStatus === 'number'
+              ? (retryErr as { httpStatus: number }).httpStatus
+              : 0
+            const retryMsg = retryErr instanceof Error ? retryErr.message : String(retryErr)
+            if (isWbFamily && isProviderAuthFailure(providerId, retryStatus, retryMsg)) {
+              await pool
+                .noteRefreshTransientFailure?.(picked.uid, Date.now(), {
+                  kind: 'post_refresh_401',
+                  reason: retryMsg,
+                })
+                ?.catch(logPoolError('noteRefreshTransientFailure'))
+            }
+            throw retryErr
           } finally {
             if (snapshotCredentialExtras(fresh) !== beforeRetryExtras) {
               await syncCredentialExtras(pool, picked.uid, fresh, Date.now())
             }
+          }
+          if (!retry.ok && isWbFamily && retry.status === 401) {
+            const retryText = await retry.text().catch(() => '')
+            await pool
+              .noteRefreshTransientFailure?.(picked.uid, Date.now(), {
+                kind: 'post_refresh_401',
+                reason: retryText.slice(0, 160) || 'HTTP 401',
+              })
+              ?.catch(logPoolError('noteRefreshTransientFailure'))
+            lastError = { status: 401, message: `${providerId} 刚续期后偶发 401（已进入指数退避）`, kind: 'auth_error' }
+            continue
           }
           if (retry.ok && retry.body !== null) {
             const peekedRetry = await peekStreamForError(retry.body)
@@ -3572,6 +3668,13 @@ export async function handleProviderChat(input: {
                 isRefreshRevokedError(refreshError) ? { nonRenewable: true, refreshRevoked: true } : { nonRenewable: true },
               )
               .catch(logPoolError('markNeedsRelogin'))
+          } else if (isWbFamily && isRefreshUnsureError(refreshError)) {
+            await pool
+              .noteRefreshTransientFailure?.(picked.uid, Date.now(), {
+                kind: 'unsure_refresh',
+                reason: refreshErrMsg,
+              })
+              ?.catch(logPoolError('noteRefreshTransientFailure'))
           }
         }
       } else if (providerId === 'codearts' && isCodeArtsNeedsReloginError(error)) {
@@ -3823,6 +3926,18 @@ export async function handleProviderChat(input: {
       // 只看状态码的话，这个分支根本不进 —— 续期逻辑形同虚设，
       // 而 catch 分支（另一条路）已经改成按内容判了，两条路判据必须一致。
       if (isProviderAuthFailure(providerId, upstream.status, text) && provider.refresh !== undefined && !refreshed) {
+        const isWbFamily = providerId === 'workbuddy' || providerId === DEFAULT_PROVIDER
+        const backoffState = isWbFamily
+          ? await pool.isRefreshBackoffActive?.(picked.uid, Date.now()).catch(() => undefined)
+          : undefined
+        if (backoffState?.active === true) {
+          lastError = {
+            status: 401,
+            message: `${providerId} 续期退避中（剩余 ${Math.ceil((backoffState.until - Date.now()) / 1000)}s），稍后自动重试`,
+            kind: 'auth_error',
+          }
+          continue
+        }
         try {
           refreshed = true
           const fresh = await provider.refresh(credential, AbortSignal.timeout(30_000))
@@ -3838,6 +3953,17 @@ export async function handleProviderChat(input: {
             sessionTrace: acctSafety.sessionTrace,
             conversation: { conversationId: providerConversationId, turnRequestId: providerTurnRequestId },
           })
+          if (!retry.ok && isWbFamily && retry.status === 401) {
+            const retryText = await retry.text().catch(() => '')
+            await pool
+              .noteRefreshTransientFailure?.(picked.uid, Date.now(), {
+                kind: 'post_refresh_401',
+                reason: retryText.slice(0, 160) || 'HTTP 401',
+              })
+              ?.catch(logPoolError('noteRefreshTransientFailure'))
+            lastError = { status: 401, message: `${providerId} 刚续期后偶发 401（已进入指数退避）`, kind: 'auth_error' }
+            continue
+          }
           if (retry.ok && retry.body !== null) {
             const peekedRetry = await peekStreamForError(retry.body)
             if (peekedRetry.error !== undefined) {
@@ -3942,6 +4068,13 @@ export async function handleProviderChat(input: {
                 isRefreshRevokedError(error) ? { nonRenewable: true, refreshRevoked: true } : { nonRenewable: true },
               )
               .catch(logPoolError('markNeedsRelogin'))
+          } else if (isWbFamily && isRefreshUnsureError(error)) {
+            await pool
+              .noteRefreshTransientFailure?.(picked.uid, Date.now(), {
+                kind: 'unsure_refresh',
+                reason: refreshFailure,
+              })
+              ?.catch(logPoolError('noteRefreshTransientFailure'))
           }
         }
       }
@@ -5334,14 +5467,18 @@ async function listModelsForProvider(
             setAggregateCatalogEntry(cacheKey, models)
             return models
           } catch (refreshErr) {
+            const reason = refreshErr instanceof Error ? refreshErr.message : String(refreshErr)
             if (isRefreshRevokedError(refreshErr) || (providerId === 'codearts' && isCodeArtsNeedsReloginError(refreshErr))) {
-              const reason = refreshErr instanceof Error ? refreshErr.message : String(refreshErr)
               await pool.markNeedsRelogin(
                 account.uid,
                 reason,
                 Date.now(),
                 isRefreshRevokedError(refreshErr) ? { nonRenewable: true, refreshRevoked: true } : { nonRenewable: true },
               ).catch(() => false)
+            } else if ((providerId === 'workbuddy' || providerId === DEFAULT_PROVIDER) && isRefreshUnsureError(refreshErr)) {
+              await pool
+                .noteRefreshTransientFailure?.(account.uid, Date.now(), { kind: 'unsure_refresh', reason })
+                ?.catch(() => undefined)
             }
             lastError = refreshErr
             continue

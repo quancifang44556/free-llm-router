@@ -240,6 +240,13 @@ export interface AccountState {
   /** 最近一次定时签到已探测且返回 `requiresManual`（需人工处理）的 UTC+8 日期（`YYYY-MM-DD`），防止同日重复探测刷屏。 */
   lastManualCheckinDay?: string
   /**
+   * 签到命中上游风控安全拦截（如 `blocked for security reasons`）时的自动签到熔断截止时刻（epoch ms，北京时间次日 00:00）。
+   * 锁定期间定时任务跳过自动签到避免每小时重复撞枪口；手动触发仍允许显式重试。
+   */
+  checkinBlockedUntil?: number
+  /** 最近一次签到风控安全拦截的原因文案（仅诊断/展示）。 */
+  checkinBlockedReason?: string
+  /**
    * 最近一次「国际版网页端活跃打卡」成功的 UTC+8 日期（`YYYY-MM-DD`）。
    * ⚠️ 与 `lastCheckinDay`（每日签到）分开：两者是两个独立每日奖励，
    * 共用同一字段会互相压制（签到成功导致活跃打卡被跳过，反之亦然）。
@@ -317,6 +324,16 @@ export interface AccountState {
   lastAuthError?: string
   /** 最近一次持久化鉴权/续期失败时刻（epoch ms）。 */
   lastAuthErrorAt?: number
+  /** 非吊销 12153 / 刚续期后偶发 401 的连续失败计数（1/2/4/8/16 分钟退避，达阈值才标待重登）。 */
+  refreshFailStreak?: number
+  /** 非吊销续期失败 / 刚续期后偶发 401 的退避截止时刻（epoch ms，窗内不再重复消耗 refreshToken）。 */
+  refreshBackoffUntil?: number
+  /** 当前退避来源类型。 */
+  refreshBackoffKind?: 'unsure_refresh' | 'post_refresh_401'
+  /** 归一化后的最近一次退避原因指纹（用于同文案 6 次 / 变文案 12 次收敛）。 */
+  refreshFailSignature?: string
+  /** 同文案连续命中次数。 */
+  refreshFailSameStreak?: number
 }
 
 /**
@@ -522,6 +539,12 @@ export function normalizeAccountState(raw: unknown): AccountState | undefined {
     ...(typeof o.lastManualCheckinDay === 'string' && o.lastManualCheckinDay.trim() !== ''
       ? { lastManualCheckinDay: o.lastManualCheckinDay.trim() }
       : {}),
+    ...(typeof o.checkinBlockedUntil === 'number' && Number.isFinite(o.checkinBlockedUntil) && o.checkinBlockedUntil > 0
+      ? { checkinBlockedUntil: o.checkinBlockedUntil }
+      : {}),
+    ...(typeof o.checkinBlockedReason === 'string' && o.checkinBlockedReason.trim() !== ''
+      ? { checkinBlockedReason: o.checkinBlockedReason.trim().slice(0, 200) }
+      : {}),
     ...(typeof o.lastIntlChatDay === 'string' && o.lastIntlChatDay.trim() !== ''
       ? { lastIntlChatDay: o.lastIntlChatDay.trim() }
       : {}),
@@ -530,6 +553,21 @@ export function normalizeAccountState(raw: unknown): AccountState | undefined {
       : {}),
     ...(typeof o.lastAuthErrorAt === 'number' && Number.isFinite(o.lastAuthErrorAt) && o.lastAuthErrorAt > 0
       ? { lastAuthErrorAt: o.lastAuthErrorAt }
+      : {}),
+    ...(typeof o.refreshFailStreak === 'number' && Number.isFinite(o.refreshFailStreak) && o.refreshFailStreak > 0
+      ? { refreshFailStreak: Math.floor(o.refreshFailStreak) }
+      : {}),
+    ...(typeof o.refreshBackoffUntil === 'number' && Number.isFinite(o.refreshBackoffUntil) && o.refreshBackoffUntil > 0
+      ? { refreshBackoffUntil: o.refreshBackoffUntil }
+      : {}),
+    ...(o.refreshBackoffKind === 'unsure_refresh' || o.refreshBackoffKind === 'post_refresh_401'
+      ? { refreshBackoffKind: o.refreshBackoffKind }
+      : {}),
+    ...(typeof o.refreshFailSignature === 'string' && o.refreshFailSignature.trim() !== ''
+      ? { refreshFailSignature: o.refreshFailSignature.trim().slice(0, 160) }
+      : {}),
+    ...(typeof o.refreshFailSameStreak === 'number' && Number.isFinite(o.refreshFailSameStreak) && o.refreshFailSameStreak > 0
+      ? { refreshFailSameStreak: Math.floor(o.refreshFailSameStreak) }
       : {}),
   }
 }

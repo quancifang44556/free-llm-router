@@ -1072,6 +1072,17 @@ const SCHEMA_STRING_KEYWORDS = [
   '$dynamicRef',
 ] as const
 
+const SCHEMA_INTEGER_KEYWORDS = new Set([
+  'minLength',
+  'maxLength',
+  'minItems',
+  'maxItems',
+  'minProperties',
+  'maxProperties',
+  'minContains',
+  'maxContains',
+])
+
 const SCHEMA_NUMBER_KEYWORDS = [
   'minimum',
   'maximum',
@@ -1087,6 +1098,33 @@ const SCHEMA_NUMBER_KEYWORDS = [
   'minContains',
   'maxContains',
 ] as const
+
+/** 严格有限十进制数字字面量（排除十六进制 `0x10`、`Infinity`、`NaN`、科学计数脏串或带单位值）。 */
+const SCHEMA_DECIMAL_STRING_RE = /^[+-]?(?:\d+(?:\.\d+)?|\.\d+)$/
+
+/**
+ * 将 Gemini / GenAI protobuf-JSON 传入的数字字符串约束（如 `"minLength": "1"`、`"minItems": "2"`）
+ * 转为合法 JSON number，避免 WorkBuddy 上游返回 `400002`（plugins#2957）。
+ *
+ * - 整数类关键字（`minLength` / `maxItems` 等）仅接受非负整数；
+ * - `multipleOf` 仅接受正有限数；
+ * - 其余范围约束（`minimum` / `maximum` / `exclusiveMinimum` / `exclusiveMaximum`）接受任意有限十进制数；
+ * - 非法字符串返回 `undefined`，交由后续步骤安全剔除。
+ */
+export function parseSchemaNumericString(keyword: string, value: unknown): number | undefined {
+  if (typeof value !== 'string') return undefined
+  const trimmed = value.trim()
+  if (trimmed === '' || !SCHEMA_DECIMAL_STRING_RE.test(trimmed)) return undefined
+  const parsed = Number(trimmed)
+  if (!Number.isFinite(parsed)) return undefined
+  if (SCHEMA_INTEGER_KEYWORDS.has(keyword)) {
+    return Number.isInteger(parsed) && parsed >= 0 ? parsed : undefined
+  }
+  if (keyword === 'multipleOf') {
+    return parsed > 0 ? parsed : undefined
+  }
+  return parsed
+}
 
 const SCHEMA_BOOLEAN_KEYWORDS = ['uniqueItems', 'readOnly', 'writeOnly', 'deprecated'] as const
 
@@ -1197,11 +1235,23 @@ function normalizeSchema(s: Msg, mark: () => void, depth = 0): void {
     }
   }
 
-  // 2. Draft-4 布尔型开区间边界迁移（必须在数值类型校验前执行）
+  // 2. 数字字符串约束归一（如 Gemini/GenAI 传入 `"minLength":"1"` / `"minItems":"2"` → 数字，防 400002）
+  //    必须在 draft-4 布尔开区间迁移之前执行，确保 `{ minimum: "1", exclusiveMinimum: true }` 也能正确转换。
+  for (const k of SCHEMA_NUMBER_KEYWORDS) {
+    if (k in s && typeof s[k] === 'string') {
+      const parsed = parseSchemaNumericString(k, s[k])
+      if (parsed !== undefined) {
+        s[k] = parsed
+        mark()
+      }
+    }
+  }
+
+  // 3. Draft-4 布尔型开区间边界迁移（必须在数值类型校验前执行）
   normalizeExclusiveBound(s, 'exclusiveMinimum', 'minimum', mark)
   normalizeExclusiveBound(s, 'exclusiveMaximum', 'maximum', mark)
 
-  // 3. 剥离无法被上游解析的外部 $ref（保留 #/... 文档内引用）
+  // 4. 剥离无法被上游解析的外部 $ref（保留 #/... 文档内引用）
   if ('$ref' in s) {
     const ref = s.$ref
     if (typeof ref !== 'string' || ref.trim() === '' || !ref.startsWith('#')) {
@@ -1210,7 +1260,7 @@ function normalizeSchema(s: Msg, mark: () => void, depth = 0): void {
     }
   }
 
-  // 4. 元 Schema 标量/数组关键字类型纠偏
+  // 5. 元 Schema 标量/数组关键字类型纠偏
   for (const k of SCHEMA_STRING_KEYWORDS) {
     if (k in s && typeof s[k] !== 'string') {
       delete s[k]
@@ -1478,6 +1528,29 @@ function normalizeSchema(s: Msg, mark: () => void, depth = 0): void {
   }
 
   void SCHEMA_DATA_KEYS
+}
+
+/**
+ * 规整 `response_format.json_schema.schema` 中的工具型 JSON Schema（含数字字符串约束转数字，plugins#2957）。
+ * 合规或无该字段时零改动返回 `false`。
+ */
+export function normalizeResponseFormatSchema(body: Record<string, unknown>): boolean {
+  const rf = body.response_format
+  if (!isObj(rf) || rf.type !== 'json_schema') return false
+  const js = rf.json_schema
+  if (!isObj(js) || !isObj(js.schema)) return false
+  let changed = false
+  const cloned = structuredClone(js.schema) as Msg
+  normalizeSchema(cloned, () => { changed = true }, 0)
+  if (!changed) return false
+  body.response_format = {
+    ...rf,
+    json_schema: {
+      ...js,
+      schema: cloned,
+    },
+  }
+  return true
 }
 
 /**
@@ -1893,8 +1966,9 @@ export function prepareChatBody(input: unknown): PrepareResult {
     if (body.tool_choice !== before) applied.push('tool_choice')
   }
 
-  // ⑤ tools / stop / reasoning_effort 归一化（schema 不合法 11129、stop 字符串 11101、思考档位兼容）
+  // ⑤ tools / response_format / stop / reasoning_effort 归一化（schema 不合法 11129/400002、stop 字符串 11101、思考档位兼容）
   if (normalizeTools(body)) applied.push('tools')
+  if (normalizeResponseFormatSchema(body)) applied.push('response_format.schema')
   if (normalizeStop(body)) applied.push('stop[]')
   if (normalizeReasoningEffort(body)) {
     const eff = typeof body.reasoning_effort === 'string' && body.reasoning_effort !== '' ? `=${body.reasoning_effort}` : ''
