@@ -66,7 +66,10 @@ export function computeAccountPace(
   now: number,
   fallbackWindowHours = DEFAULT_PACE_WINDOW_HOURS,
 ): PaceMetrics {
-  const safeWindow = sanitizePaceWindowHours(fallbackWindowHours, DEFAULT_PACE_WINDOW_HOURS)
+  return paceMetrics(state, now, sanitizePaceWindowHours(fallbackWindowHours))
+}
+
+function paceMetrics(state: AccountState, now: number, safeWindow: number): PaceMetrics {
   const expiringCredits =
     typeof state.creditsExpiring === 'number' && Number.isFinite(state.creditsExpiring)
       ? Math.max(0, state.creditsExpiring)
@@ -151,81 +154,134 @@ export function computeAccountUsedPct(state: AccountState): CeilingMetrics {
     return { usedPct: 0, peakCredits: peak, hasBaseline: false }
   }
   const burned = Math.max(0, peak - current)
-  const usedPct = Math.min(100, Math.max(0, (burned / peak) * 100))
+  // 先乘后除，避免恰好达到 29% 等阈值时被分入较低的水位。
+  const usedPct = peak > Number.MAX_VALUE / 100 ? (burned / peak) * 100 : (burned * 100) / peak
   return { usedPct, peakCredits: peak, hasBaseline: true }
 }
 
-/**
- * 按 `pace` 策略对候选池排序（不修改入参，返回新数组）。
- *
- * 将速率预量化为微单位整数（`paceMicro = Math.round(pace * 1e6)`）按字典序比较，
- * 严格满足全序传递性，排序结果与入参排列顺序完全无关。
- */
+/** 所有确定性策略共用字典序。排序和只取第一名必须使用相同的量化、轮换及平局规则。 */
+interface Rank {
+  state: AccountState
+  group: number
+  priority: number
+  lastPicked: number
+  credits: number
+}
+
+function compareRanks(a: Rank, b: Rank): number {
+  if (a.group !== b.group) return a.group - b.group
+  if (a.priority !== b.priority) return a.priority - b.priority
+  if (a.lastPicked !== b.lastPicked) return a.lastPicked - b.lastPicked
+  if (a.credits !== b.credits) return b.credits - a.credits
+  return a.state.uid.localeCompare(b.state.uid)
+}
+
+function rank(
+  state: AccountState,
+  lastPicked: number,
+  strategy: Exclude<RoutingStrategy, 'random'>,
+  now: number,
+  windowHours: number,
+  limit: number,
+  reuse?: Rank,
+): Rank {
+  let group = 0
+  let priority = 0
+  let credits = 0
+  if (strategy === 'expiry') {
+    const expiring = state.creditsExpiring > 0 && state.creditsEarliestExpiry > now
+    group = expiring ? state.creditsEarliestExpiry : Infinity
+    if (expiring) priority = -state.creditsExpiring
+  } else if (strategy === 'pace') {
+    const metrics = paceMetrics(state, now, windowHours)
+    group = metrics.tier
+    priority = -Math.round(metrics.pace * 1_000_000)
+  } else if (strategy === 'ceiling') {
+    const { usedPct, hasBaseline } = computeAccountUsedPct(state)
+    const over = hasBaseline && usedPct >= limit
+    const balance = Number.isFinite(state.credits) ? state.credits : 0
+    // 空余额排在全部正余额之后。未触顶按 5% 水位桶轮换，触顶后按消耗占比轮换。
+    group = (balance <= 0 ? 2 : 0) + (over ? 1 : 0)
+    priority = over ? Math.round(usedPct * 1_000_000) : Math.floor(usedPct / 5)
+    if (!over) credits = balance
+  }
+  if (reuse === undefined) return { state, group, priority, lastPicked, credits }
+  reuse.state = state
+  reuse.group = group
+  reuse.priority = priority
+  reuse.lastPicked = lastPicked
+  reuse.credits = credits
+  return reuse
+}
+
+/** 返回完整排名，不改变输入数组。 */
 export function rankAccountsByPace(
   pool: readonly AccountState[],
   now: number,
   pickedAt: (uid: string) => number,
   fallbackWindowHours = DEFAULT_PACE_WINDOW_HOURS,
 ): AccountState[] {
-  const scored = pool.map((state) => {
-    const metrics = computeAccountPace(state, now, fallbackWindowHours)
-    return {
-      state,
-      tier: metrics.tier,
-      paceMicro: Math.round(metrics.pace * 1_000_000),
-      lastPicked: pickedAt(state.uid),
-    }
-  })
-  scored.sort((a, b) => {
-    if (a.tier !== b.tier) return a.tier - b.tier
-    if (a.paceMicro !== b.paceMicro) return b.paceMicro - a.paceMicro
-    if (a.lastPicked !== b.lastPicked) return a.lastPicked - b.lastPicked
-    return a.state.uid.localeCompare(b.state.uid)
-  })
-  return scored.map((x) => x.state)
+  const hours = sanitizePaceWindowHours(fallbackWindowHours)
+  return pool.map((s) => rank(s, pickedAt(s.uid), 'pace', now, hours, 0))
+    .sort(compareRanks).map((item) => item.state)
 }
 
-/**
- * 按 `ceiling` 策略对候选池排序（不修改入参，返回新数组）。
- *
- * - 未达消耗上限（`usedPct < ceilingPct`）的账号恒排在已达上限账号之前；
- * - 未达上限梯队内：按 5% 离散水位桶（`Math.floor(usedPct / 5)`）升序优先低水位，
- *   同水位桶内按最久未用轮换、余额多优先、uid 稳定兜底；
- * - 全池均达上限时：兜底按预量化消耗占比（`Math.round(usedPct * 1e6)`）升序（余量最多者优先），
- *   再按最久未用轮换；
- * - 全部比较键均经离散化预处理，严格满足传递性与输入排列无关。
- */
 export function rankAccountsByCeiling(
   pool: readonly AccountState[],
   pickedAt: (uid: string) => number,
   ceilingPct = DEFAULT_CEILING_PCT,
 ): AccountState[] {
-  const limit = sanitizeCeilingPct(ceilingPct, DEFAULT_CEILING_PCT)
-  const scored = pool.map((state) => {
-    const credits = typeof state.credits === 'number' && Number.isFinite(state.credits) ? state.credits : 0
-    const metrics = computeAccountUsedPct(state)
-    return {
-      state,
-      // 空余额 / 尚未观测到正余额的号单独归入低优先级组，绝不因「0% 消耗」抢占正余额健康号
-      emptyCredits: credits <= 0,
-      usedBucket: Math.floor(metrics.usedPct / 5),
-      usedMicro: Math.round(metrics.usedPct * 1_000_000),
-      overCeiling: metrics.hasBaseline && metrics.usedPct >= limit,
-      lastPicked: pickedAt(state.uid),
+  const limit = sanitizeCeilingPct(ceilingPct)
+  return pool.map((s) => rank(s, pickedAt(s.uid), 'ceiling', 0, 0, limit))
+    .sort(compareRanks).map((item) => item.state)
+}
+
+/**
+ * 单遍筛选最高优先级的候选并取第一名。tier 返回 undefined 表示不可用，数值越小越优先。
+ * 确定性策略复用两个比较记录。加权随机仅留同档引用，保持原抽签顺序和一次随机调用。
+ */
+export function selectScheduledAccount(
+  accounts: Iterable<AccountState>,
+  options: { strategy: RoutingStrategy; now: number; paceWindowHours?: number; ceilingPct?: number },
+  pickedAt: (uid: string) => number,
+  tier: (state: AccountState, lastPicked: number) => number | undefined,
+): AccountState | undefined {
+  const { strategy, now } = options
+  const hours = sanitizePaceWindowHours(options.paceWindowHours)
+  const limit = sanitizeCeilingPct(options.ceilingPct)
+  let bestTier = Infinity
+  let best: Rank | undefined
+  let scratch: Rank | undefined
+  let lottery: AccountState[] | undefined
+  let total = 0
+  for (const state of accounts) {
+    const lastPicked = pickedAt(state.uid)
+    const level = tier(state, lastPicked)
+    if (level === undefined || level > bestTier) continue
+    if (strategy === 'random') {
+      lottery ??= []
+      if (level < bestTier) {
+        lottery.length = 0
+        total = 0
+      }
+      lottery.push(state)
+      total += 1 + Math.max(0, state.credits) / 100
+    } else {
+      scratch = rank(state, lastPicked, strategy, now, hours, limit, scratch)
+      if (best === undefined || level < bestTier || compareRanks(scratch, best) < 0) {
+        const previous = best
+        best = scratch
+        scratch = previous
+      }
     }
-  })
-  scored.sort((a, b) => {
-    if (a.emptyCredits !== b.emptyCredits) return a.emptyCredits ? 1 : -1
-    if (a.overCeiling !== b.overCeiling) return a.overCeiling ? 1 : -1
-    if (a.overCeiling && b.overCeiling) {
-      if (a.usedMicro !== b.usedMicro) return a.usedMicro - b.usedMicro
-      if (a.lastPicked !== b.lastPicked) return a.lastPicked - b.lastPicked
-      return a.state.uid.localeCompare(b.state.uid)
-    }
-    if (a.usedBucket !== b.usedBucket) return a.usedBucket - b.usedBucket
-    if (a.lastPicked !== b.lastPicked) return a.lastPicked - b.lastPicked
-    if (a.state.credits !== b.state.credits) return b.state.credits - a.state.credits
-    return a.state.uid.localeCompare(b.state.uid)
-  })
-  return scored.map((x) => x.state)
+    bestTier = level
+  }
+  if (!lottery) return best?.state
+  let roll = Math.random() * total
+  for (const state of lottery) {
+    roll -= 1 + Math.max(0, state.credits) / 100
+    if (roll <= 0) return state
+  }
+  // 浮点累加误差留给最后一个候选。
+  return lottery[lottery.length - 1]
 }

@@ -21,112 +21,8 @@
  * （通过 `error` 帧），绝不静默吞掉。
  */
 
-/** 一帧的解析结果。 */
-export type FrameKind = 'chunk' | 'done' | 'error' | 'ignore'
-
-export interface ParsedFrame {
-  kind: FrameKind
-  /** `data:` 后面的原始 JSON 文本（`kind==='chunk'` 时）。 */
-  data?: string
-  /** 错误说明（`kind==='error'` 时）。 */
-  error?: string
-}
-
-/**
- * 解析一行 SSE。
- *
- * @param line 不含换行符的单行
- */
-export function parseSseLine(line: string): ParsedFrame {
-  const trimmed = line.trim()
-  if (trimmed === '') return { kind: 'ignore' }
-
-  // 注释行（`: heartbeat`）——上游用它保活，直接忽略
-  if (trimmed.startsWith(':')) return { kind: 'ignore' }
-
-  if (!trimmed.startsWith('data:')) {
-    // `event:` / `id:` / `retry:` 等：本项目不需要，忽略
-    return { kind: 'ignore' }
-  }
-
-  const payload = trimmed.slice(5).trim() // 去掉 'data:'
-  if (payload === '') return { kind: 'ignore' }
-  if (payload === '[DONE]') return { kind: 'done' }
-
-  // 校验是 JSON 对象；不是则如实报错（不静默丢）
-  if (!payload.startsWith('{')) {
-    return { kind: 'error', error: `非预期的 SSE 数据帧（不是 JSON 对象）：${payload.slice(0, 160)}` }
-  }
-
-  return { kind: 'chunk', data: payload }
-}
-
-/**
- * 判断一个已解析的 chunk 是否是**错误帧**。
- *
- * ## 为什么必须显式识别
- *
- * Go 侧记录了多个「没有任何报错就中断」的真实缺陷，全部源于解析器不认错误帧：
- * - 网关形态错误帧 `{stackTrace:[...], message, statusCodeValue:400}`
- *   —— **既没有 `code` 也没有 `error`、也没有 `choices`**；
- * - 上游直接回 JSON（完全没有 `data:` 帧）。
- *
- * 若不识别，客户端会看到「干净地停止、无任何报错」—— 这正是最糟的失败形态。
- *
- * @returns 错误说明，或 undefined（不是错误帧）
- */
-export function detectErrorFrame(chunk: Record<string, unknown>): string | undefined {
-  // 形态 1：OpenAI 标准错误
-  const err = chunk.error
-  if (err !== null && typeof err === 'object') {
-    const e = err as Record<string, unknown>
-    const msg = typeof e.message === 'string' ? e.message : JSON.stringify(e).slice(0, 200)
-    return msg
-  }
-
-  // 形态 2：业务码非 0（同时兼容数字码与字符串码如 Loomy 的 "100002"，及 msg/desc/message）
-  const code = chunk.code
-  const isNumErr = typeof code === 'number' && code !== 0
-  const isStrErr = typeof code === 'string' && code.trim() !== '' && code.trim() !== '0' && !/^0+$/.test(code.trim())
-  if (isNumErr || isStrErr) {
-    const msg = typeof chunk.msg === 'string' && chunk.msg !== ''
-      ? chunk.msg
-      : (typeof chunk.desc === 'string' && chunk.desc !== ''
-        ? chunk.desc
-        : (typeof chunk.message === 'string' ? chunk.message : ''))
-    return `上游业务错误 code=${String(code)}${msg === '' ? '' : ` msg=${msg}`}`
-  }
-
-  // 形态 3：网关形态（statusCodeValue / stackTrace）—— 最容易被漏掉的一类
-  const statusCodeValue = chunk.statusCodeValue
-  if (typeof statusCodeValue === 'number' && statusCodeValue >= 400) {
-    const msg = typeof chunk.message === 'string' ? chunk.message : '网关错误'
-    return `${msg}（statusCodeValue=${statusCodeValue}）`
-  }
-  if (Array.isArray(chunk.stackTrace) && chunk.choices === undefined) {
-    const msg = typeof chunk.message === 'string' ? chunk.message : '上游返回了堆栈信息'
-    return msg
-  }
-
-  // 形态 4：华为云风格 `{error_code, error_msg}`（CodeArts 在用）。
-  //
-  // ⚠️ 实测踩到：CodeArts 模型名不对时上游回的是
-  // `{"text":"[DONE]","error_code":"InferHub.002002009.404",
-  //   "error_msg":"The model is not registered, please request other model"}`
-  // —— 这一帧**既没有 `error`、也没有 `code`**（它是 `error_code`），
-  // 于是被当成普通帧丢掉，最终给客户端一个 **`content:''` + `finish_reason:'stop'`
-  // 的空回答**。用户看到的是「模型返回了空」，完全看不出是模型名错了。
-  //
-  // 这类「静默空回答」比报错更糟：用户会以为模型不行，而不是自己选错了模型。
-  const errorCode = chunk.error_code
-  if (typeof errorCode === 'string' && errorCode !== '') {
-    const msg = typeof chunk.error_msg === 'string' ? chunk.error_msg : ''
-    return `上游错误 ${errorCode}${msg === '' ? '' : `：${msg}`}`
-  }
-
-  // 形态 5：既没有 choices 也没有已知错误字段 —— 可疑但可能是 usage 帧
-  return undefined
-}
+import { chatFramesFromText, detectErrorFrame } from './sse-core.js'
+export { detectErrorFrame, parseSseLine, type FrameKind, type ParsedFrame } from './sse-core.js'
 
 /**
  * 把上游的一帧转成给客户端的输出。
@@ -629,7 +525,7 @@ const EMPTY_VALUE_PATTERN = /"(?:reasoning_content|refusal|finish_reason|name)":
  * 故仅在**前 {@link ERROR_CHECK_FRAMES} 帧**做这个检查 —— 之后完全不查。
  * 这是「用语义换 CPU」：正确性不降，成本归零。
  */
-export const ERROR_HINT_PATTERN = /"error"|"statusCodeValue"|"stackTrace"|"code"/
+export const ERROR_HINT_PATTERN = /"error"|"error_code"|"statusCodeValue"|"stackTrace"|"code"/
 
 /**
  * 只在前多少帧做**错误帧**检查（见 `ERROR_HINT_PATTERN` 的说明）。
@@ -869,41 +765,10 @@ export function isEmptyAssistantTurn(
   return true
 }
 
-/**
- * 在**原始响应体**里找上游的错误帧。
- *
- * 上游经常在 **HTTP 200** 里用 SSE 帧或裸 JSON 报错
- *（限流、模型名错、并发超限…）。不主动扫出来，就会把错误当成「空答案」返回。
- *
- * 两种形态都要认（都实测踩过）：
- * 1. **整个 body 就是一个裸 JSON**（如 CodeArts 经华为 APIG）—— 没有 `data:` 前缀；
- * 2. **标准 SSE** —— 逐行 `data: {...}`。
- *
- * ⚠️ SSE 行解析一律走 `parseSseLine`，不要手写 `startsWith('data:')`：
- * 它同时容忍 `data: ` 与 `data:` 两种写法（历史上手写漏过无空格形态）。
- */
+/** 扫描 HTTP 200 响应中的 SSE 错误事件或裸 JSON 错误对象。 */
 export function findErrorFrameInRaw(raw: string): string | undefined {
-  const trimmed = raw.trim()
-  if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
-    try {
-      const whole = JSON.parse(trimmed) as Record<string, unknown>
-      const err = detectErrorFrame(whole)
-      if (err !== undefined) return err
-    } catch {
-      // 不是单个 JSON，继续按 SSE 扫
-    }
-  }
-  for (const line of raw.split('\n')) {
-    const frame = parseSseLine(line)
-    if (frame.kind === 'error' && typeof frame.error === 'string') return frame.error
-    if (frame.kind !== 'chunk' || typeof frame.data !== 'string') continue
-    try {
-      const parsed = JSON.parse(frame.data) as Record<string, unknown>
-      const err = detectErrorFrame(parsed)
-      if (err !== undefined) return err
-    } catch {
-      // 非 JSON 帧，继续
-    }
+  for (const frame of chatFramesFromText(raw)) {
+    if (frame.kind === 'error') return frame.error
   }
   return undefined
 }
@@ -1002,26 +867,9 @@ export function aggregateSse(
   const choice = result.choices[0]
   if (choice === undefined) return result
 
-  // ⚠️ **必须复用 `parseSseLine`**，不能自己写一套 `data: ` 前缀判断。
-  //
-  // 实测踩到（就是这条 bug 导致 CodeArts 非流式恒为空回答）：
-  // 我第一版写的是 `line.startsWith('data: ')`（**带空格**），
-  // 而部分上游发的是 `data:{...}`（**不带空格**）——
-  // 于是每一帧都被 `continue` 掉，聚合结果恒为 `content:''`，
-  // 客户端看到「模型返回空」，而流式路径（用的是 `parseSseLine`）却正常。
-  //
-  // 教训：同一件事只能有一个实现。两条路径共用 `parseSseLine` 后，
-  // 「带不带空格」「`[DONE]` 怎么判」「非 JSON 帧怎么办」都不会再分叉。
-  for (const line of rawSse.split('\n')) {
-    const parsed = parseSseLine(line)
-    if (parsed.kind !== 'chunk' || parsed.data === undefined) continue
-
-    let frame: Record<string, unknown>
-    try {
-      frame = JSON.parse(parsed.data) as Record<string, unknown>
-    } catch {
-      continue // parseSseLine 已校验过是 `{` 开头，走到这里说明 JSON 本身坏了
-    }
+  for (const parsed of chatFramesFromText(rawSse)) {
+    if (parsed.kind !== 'chunk') break
+    const frame = parsed.chunk
 
     // 顶层 id / usage 取最后一次出现的值
     if (typeof frame['id'] === 'string' && frame['id'] !== '') result.id = frame['id']

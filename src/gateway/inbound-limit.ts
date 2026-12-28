@@ -36,15 +36,24 @@ const MAX_FAILURES = 30
 /** 上限保护：别让伪造源 IP 把这张表撑爆。 */
 const MAX_TRACKED_IPS = 10_000
 
-/** ip → 失败时刻列表（升序） */
+// 按最后一次失败的时间排序。满表时优先淘汰未达阈值的 IP，避免零星失败冲掉封锁记录。
 const failures = new Map<string, number[]>()
+const fullWindows = new Map<string, number[]>()
+let nextSweep = 0
 
-function prune(list: number[], now: number): number[] {
-  // 只用时间戳，不用定时器（Workers 里没有 setTimeout）
-  const cutoff = now - WINDOW_MS
-  let i = 0
-  while (i < list.length && list[i]! < cutoff) i += 1
-  return i === 0 ? list : list.slice(i)
+function sweepExpired(now: number): void {
+  if (now < nextSweep) return
+  nextSweep = now + WINDOW_MS
+  for (const table of [failures, fullWindows]) {
+    for (const [ip, times] of table) {
+      const expires = times[times.length - 1]! + WINDOW_MS
+      if (expires > now) {
+        nextSweep = Math.min(nextSweep, expires)
+        break
+      }
+      table.delete(ip)
+    }
+  }
 }
 
 /**
@@ -55,23 +64,37 @@ function prune(list: number[], now: number): number[] {
  */
 export function authBlocked(ip: string, now: number = Date.now()): { limited: boolean; retryAfterMs: number } {
   if (ip === '') return { limited: false, retryAfterMs: 0 }
-  const list = failures.get(ip)
-  if (list === undefined) return { limited: false, retryAfterMs: 0 }
-  const live = prune(list, now)
-  if (live.length !== list.length) failures.set(ip, live)
-  if (live.length < MAX_FAILURES) return { limited: false, retryAfterMs: 0 }
-  // 最早一次失败滑出窗口时即可恢复
-  const oldest = live[0] ?? now
-  return { limited: true, retryAfterMs: Math.max(1000, oldest + WINDOW_MS - now) }
+  sweepExpired(now)
+  const times = fullWindows.get(ip)
+  if (times === undefined || times[0]! <= now - WINDOW_MS) return { limited: false, retryAfterMs: 0 }
+  return { limited: true, retryAfterMs: Math.max(1000, times[0]! + WINDOW_MS - now) }
 }
 
 /** 记一次鉴权失败。 */
 export function noteAuthFailure(ip: string, now: number = Date.now()): void {
   if (ip === '') return
-  if (failures.size > MAX_TRACKED_IPS) failures.clear()
-  const list = prune(failures.get(ip) ?? [], now)
-  list.push(now)
-  failures.set(ip, list)
+  sweepExpired(now)
+  let times = failures.get(ip) ?? fullWindows.get(ip)
+  if (times === undefined) {
+    if (failures.size + fullWindows.size >= MAX_TRACKED_IPS) {
+      const table = failures.size > 0 ? failures : fullWindows
+      table.delete(table.keys().next().value!)
+    }
+    times = []
+  } else {
+    const table = times.length === MAX_FAILURES ? fullWindows : failures
+    table.delete(ip)
+    // 并发鉴权可能在封锁前已通过检查。只需保留最近 MAX_FAILURES 次即可精确判断何时解封。
+    let start = times.length === MAX_FAILURES ? 1 : 0
+    while (start < times.length && times[start]! <= now - WINDOW_MS) start += 1
+    if (start > 0) {
+      times.copyWithin(0, start)
+      times.length -= start
+    }
+  }
+  times.push(now)
+  const table = times.length === MAX_FAILURES ? fullWindows : failures
+  table.set(ip, times)
 }
 
 /**
@@ -83,11 +106,14 @@ export function noteAuthFailure(ip: string, now: number = Date.now()): void {
 export function noteAuthSuccess(ip: string): void {
   if (ip === '') return
   failures.delete(ip)
+  fullWindows.delete(ip)
 }
 
 /** 仅供测试：清空状态。 */
 export function resetAuthLimiter(): void {
   failures.clear()
+  fullWindows.clear()
+  nextSweep = 0
 }
 
 export const AUTH_LIMIT_CONSTANTS = { WINDOW_MS, MAX_FAILURES } as const

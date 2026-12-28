@@ -27,7 +27,7 @@ import {
   Users,
   X,
 } from 'lucide-react'
-import { Fragment, useEffect, useMemo, useRef, useState, type KeyboardEvent, type PointerEvent } from 'react'
+import { Fragment, lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent, type PointerEvent } from 'react'
 import { PageHeader } from '@/components/layout/PageHeader'
 import { PIN_META, PinBadge } from '@/components/PinBadge'
 import { StatCardCompact as StatCard } from '@/components/StatCard'
@@ -65,7 +65,9 @@ import { accountStatus, fmtRemaining, recoveryText, STATUS_META, type AccountSta
 import type { Account, PinMode, Provider, Realm } from '@/lib/types'
 import { cn, fmtInt, fmtRelative } from '@/lib/utils'
 import { AddAccountDialog } from './AddAccountDialog'
-import { ProviderSheet, type SheetTab } from './ProviderSheet'
+import type { SheetTab } from './ProviderSheet'
+
+const ProviderSheet = lazy(() => import('./ProviderSheet').then((m) => ({ default: m.ProviderSheet })))
 
 /** 按供应商给出易懂的余额口径说明，避免用户看到 0 积分或 — 时误以为登录失败。 */
 export function providerBalanceHint(provider: Provider | undefined): string {
@@ -159,7 +161,11 @@ export function ProvidersPage() {
 
   const byProvider = useMemo(() => {
     const m = new Map<string, Account[]>()
-    for (const a of accounts.data ?? []) m.set(a.provider, [...(m.get(a.provider) ?? []), a])
+    for (const a of accounts.data ?? []) {
+      const list = m.get(a.provider)
+      if (list) list.push(a)
+      else m.set(a.provider, [a])
+    }
     return m
   }, [accounts.data])
 
@@ -167,18 +173,18 @@ export function ProvidersPage() {
     () => new Map((providers.data?.providers ?? []).map((p) => [p.id, p])),
     [providers.data],
   )
-  const providerName = (id: string) => providerMap.get(id)?.name ?? id
+  const providerName = useCallback((id: string) => providerMap.get(id)?.name ?? id, [providerMap])
 
+  const customOrder = (providers.data?.order?.length ?? 0) > 0
   const providerOrderIndex = useMemo(() => {
     const m = new Map<string, number>()
     ;(providers.data?.providers ?? []).forEach((p, idx) => m.set(p.id, idx))
     return m
   }, [providers.data])
 
-  const matchesStatusAndQuery = (a: Account, kw: string): boolean => {
-    const s = accountStatus(a)
+  const matchesStatusAndQuery = useCallback((a: Account, kw: string, s: AccountStatus): boolean => {
     if (filter === 'ok' && s !== 'ok') return false
-    // ⚠️ 「有问题」必须覆盖全部非正常态（含需重登与额度耗尽），且不混同于手动停用
+    // 注意：「有问题」必须覆盖全部非正常态（含需重登与额度耗尽），且不混同于手动停用
     if (
       filter === 'issue' &&
       !(
@@ -194,10 +200,12 @@ export function ProvidersPage() {
       return false
     if (filter === 'disabled' && s !== 'disabled') return false
     return !kw || `${a.nickname} ${a.uid} ${a.provider} ${providerName(a.provider)}`.toLowerCase().includes(kw)
-  }
+  }, [filter, providerName])
 
   /** 按当前状态与搜索词统计每个供应商的账号分布（供分类胶囊展示）。 */
-  const providerTabs = useMemo(() => {
+  const { providerTabs, filteredAccounts } = useMemo(() => {
+    const filteredAccounts: Account[] = []
+    const now = Date.now()
     const kw = q.trim().toLowerCase()
     const stats = new Map<string, { id: string; name: string; total: number; filtered: number; ok: number }>()
     for (const a of accounts.data ?? []) {
@@ -209,12 +217,15 @@ export function ProvidersPage() {
         ok: 0,
       }
       cur.total += 1
-      if (accountStatus(a) === 'ok') cur.ok += 1
-      if (matchesStatusAndQuery(a, kw)) cur.filtered += 1
+      const status = accountStatus(a, now)
+      if (status === 'ok') cur.ok += 1
+      if (matchesStatusAndQuery(a, kw, status)) {
+        cur.filtered += 1
+        filteredAccounts.push(a)
+      }
       stats.set(a.provider, cur)
     }
-    const customOrder = (providers.data?.order?.length ?? 0) > 0
-    return [...stats.values()].sort((a, b) => {
+    const providerTabs = [...stats.values()].sort((a, b) => {
       if (customOrder) {
         const ia = providerOrderIndex.get(a.id) ?? 999
         const ib = providerOrderIndex.get(b.id) ?? 999
@@ -223,8 +234,10 @@ export function ProvidersPage() {
       if (b.total !== a.total) return b.total - a.total
       return a.name.localeCompare(b.name)
     })
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [accounts.data, providers.data, providerOrderIndex, filter, q])
+    return { providerTabs, filteredAccounts }
+  }, [accounts.data, customOrder, providerOrderIndex, matchesStatusAndQuery, providerName, q])
+
+  const providerOrder = useMemo(() => providerTabs.map((t) => t.id), [providerTabs])
 
   // 若当前选中的供应商已无账号，自动回到「全部」
   useEffect(() => {
@@ -233,14 +246,10 @@ export function ProvidersPage() {
     }
   }, [selectedProvider, byProvider])
 
-  const rows = useMemo(() => {
-    const kw = q.trim().toLowerCase()
-    return (accounts.data ?? []).filter((a) => {
-      if (selectedProvider && a.provider !== selectedProvider) return false
-      return matchesStatusAndQuery(a, kw)
-    })
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [accounts.data, selectedProvider, filter, q, providers.data])
+  const rows = useMemo(
+    () => (selectedProvider ? filteredAccounts.filter((a) => a.provider === selectedProvider) : filteredAccounts),
+    [filteredAccounts, selectedProvider],
+  )
 
   const refreshableRows = useMemo(
     () => rows.filter((a) => !a.disabled && providerMap.get(a.provider)?.capabilities.balance !== false),
@@ -248,19 +257,18 @@ export function ProvidersPage() {
   )
 
   const c = pool.data
-  const withAccounts = providers.data?.providers.filter((p) => byProvider.has(p.id)).length ?? 0
   const [sorting, setSorting] = useState(false)
   const setOrder = useSetProviderOrder()
   // 排过序就按保存的顺序（useProviders 已排好）；从没排过时，账号多的在前
-  const customOrder = (providers.data?.order?.length ?? 0) > 0
-  const providerList = (providers.data?.providers ?? [])
-    .filter((p) => showEmpty || byProvider.has(p.id))
-    .sort((a, b) => (customOrder ? 0 : (byProvider.get(b.id)?.length ?? 0) - (byProvider.get(a.id)?.length ?? 0)))
   // 排序模式下列出全部供应商（顺序要完整保存），初始顺序与当前展示一致
   const sortSeed = useMemo(() => {
     const all = providers.data?.providers ?? []
     return customOrder ? all : [...all].sort((a, b) => (byProvider.get(b.id)?.length ?? 0) - (byProvider.get(a.id)?.length ?? 0))
   }, [providers.data, customOrder, byProvider])
+
+  const activeProviders = useMemo(() => sortSeed.filter((p) => byProvider.has(p.id)), [byProvider, sortSeed])
+  const withAccounts = activeProviders.length
+  const providerList = showEmpty ? sortSeed : activeProviders
 
   const totalExpiring = useMemo(
     () => (accounts.data ?? []).reduce((sum, a) => sum + (a.creditsExpiring ?? 0), 0),
@@ -282,7 +290,7 @@ export function ProvidersPage() {
         description="账号池总览。网关会在这些账号之间自动选号、冷却与容灾。"
         actions={
           <Button onClick={() => setAdding(true)}>
-            <Plus /> 添加账号
+            <Plus strokeWidth={1.75} /> 添加账号
           </Button>
         }
       />
@@ -360,7 +368,7 @@ export function ProvidersPage() {
       */}
       <div className="mt-4 grid gap-4">
         {/*
-          ⚠️ `min-w-0` 不可省（2026-11-07 手机端横向溢出修复）。
+          注意：`min-w-0` 不可省（2026-11-07 手机端横向溢出修复）。
 
           ## 实测故障
           390px 视口下 `document.scrollWidth` 是 **630px** —— 整页横向可滚 240px。
@@ -386,9 +394,9 @@ export function ProvidersPage() {
             </div>
             <div className="flex w-full min-w-0 flex-wrap items-center gap-2 sm:w-auto">
               <div className="relative w-full min-w-0 sm:w-52">
-                <Search className="text-muted-foreground absolute top-1/2 left-2.5 size-4 -translate-y-1/2" />
+                <Search className="text-muted-foreground absolute top-1/2 left-2.5 size-4 -translate-y-1/2" strokeWidth={1.75} />
                 {/*
-                  ⚠️ `type="search"` + `autoComplete="off"` 是为了**挡住浏览器自动填充**
+                  注意：`type="search"` + `autoComplete="off"` 是为了**挡住浏览器自动填充**
                   （2026-11-07 实测故障）。
                 */}
                 <Input
@@ -396,6 +404,7 @@ export function ProvidersPage() {
                   autoComplete="off"
                   value={q}
                   onChange={(e) => setQ(e.target.value)}
+                  aria-label="搜索昵称、UID 或供应商"
                   placeholder="搜索昵称 / UID / 供应商"
                   className="h-8 pl-8 text-[13px]"
                 />
@@ -515,7 +524,7 @@ export function ProvidersPage() {
                     )}
                     title={`${tab.name}：${tab.ok}/${tab.total} 可用`}
                   >
-                    <span className={cn('size-1.5 shrink-0 rounded-full', dotColor)} />
+                    <span className={cn('w-1.5 h-1.5 shrink-0 rounded-full', dotColor)} />
                     <span className="truncate">{tab.name}</span>
                     <span
                       className={cn(
@@ -537,7 +546,7 @@ export function ProvidersPage() {
             providerName={providerName}
             query={q}
             groupByProvider={viewMode === 'grouped' && !selectedProvider}
-            providerOrder={providerTabs.map((t) => t.id)}
+            providerOrder={providerOrder}
             onOpenProvider={(pid) => {
               const p = providers.data?.providers.find((x) => x.id === pid)
               if (p) openSheet(p)
@@ -567,7 +576,7 @@ export function ProvidersPage() {
                 </button>
               )}
               <Button
-                variant={sorting ? 'default' : 'ghost'}
+                variant="outline"
                 size="sm"
                 disabled={!providers.data}
                 onClick={() => setSorting((v) => !v)}
@@ -575,17 +584,17 @@ export function ProvidersPage() {
               >
                 {sorting ? (
                   <>
-                    <Check /> 完成
+                    <Check strokeWidth={1.75} /> 完成
                   </>
                 ) : (
                   <>
-                    <ArrowUpDown /> 排序
+                    <ArrowUpDown strokeWidth={1.75} /> 排序
                   </>
                 )}
               </Button>
             </div>
           </CardHeader>
-          <div className="flex-1 px-2 pb-2 md:grid md:grid-cols-2 md:content-start xl:grid-cols-3">
+          <div className="min-w-0 flex-1 px-2 pb-2 md:grid md:grid-cols-2 md:content-start xl:grid-cols-3">
             {sorting && providers.data ? (
               <SortableProviders
                 items={sortSeed}
@@ -618,7 +627,7 @@ export function ProvidersPage() {
                         )}
                         {pin && (
                           <span title={`已指定账号：${pin.nickname || pin.uid}（${PIN_META[pin.mode].label}）`} className="text-primary shrink-0">
-                            <Pin className="size-3.5" strokeWidth={2.5} />
+                            <Pin className="size-3.5" strokeWidth={1.75} />
                           </span>
                         )}
                       </div>
@@ -626,7 +635,7 @@ export function ProvidersPage() {
                         {list.length ? (
                           <>
                             <span className="inline-flex items-center gap-1.5">
-                              <span className={cn('size-1.5 shrink-0 rounded-full', ok === list.length ? 'bg-success' : ok ? 'bg-warning' : 'bg-danger')} />
+                              <span className={cn('w-1.5 h-1.5 shrink-0 rounded-full', ok === list.length ? 'bg-success' : ok ? 'bg-warning' : 'bg-danger')} />
                               <span className="font-sans tabular-nums">
                                 {ok}/{list.length} 可用
                               </span>
@@ -642,7 +651,7 @@ export function ProvidersPage() {
                       </div>
                     </div>
                     <HealthBar list={list} />
-                    <ChevronRight className="text-muted-foreground/50 group-hover:text-muted-foreground size-4 shrink-0" />
+                    <ChevronRight className="text-muted-foreground/50 group-hover:text-muted-foreground size-4 shrink-0" strokeWidth={1.75} />
                   </button>
                 )
               })
@@ -651,12 +660,16 @@ export function ProvidersPage() {
         </Card>
       </div>
 
-      <ProviderSheet
-        provider={openProvider}
-        initialTab={sheetTab}
-        accounts={openProvider ? (byProvider.get(openProvider.id) ?? []) : []}
-        onClose={() => setOpenProvider(null)}
-      />
+      {openProvider && (
+        <Suspense fallback={null}>
+          <ProviderSheet
+            provider={openProvider}
+            initialTab={sheetTab}
+            accounts={byProvider.get(openProvider.id) ?? []}
+            onClose={() => setOpenProvider(null)}
+          />
+        </Suspense>
+      )}
       <AddAccountDialog open={adding} onOpenChange={setAdding} providers={providers.data?.providers ?? []} onLogin={(p) => openSheet(p, 'add')} />
     </>
   )
@@ -665,7 +678,7 @@ export function ProvidersPage() {
 /**
  * 拖动排序（只拖手柄，不拖整行）。
  *
- * ⚠️ 用 Pointer Events 而不是 HTML5 拖放：iOS Safari 不支持普通元素的 HTML5 拖放，
+ * 注意：用 Pointer Events 而不是 HTML5 拖放：iOS Safari 不支持普通元素的 HTML5 拖放，
  * 手柄加 `touch-none` 防止手指拖动时页面跟着滚。键盘上用 ↑ / ↓ 调整。
  * 松手（或按键）即保存；排序只影响面板展示，不改默认供应商与路由。
  */
@@ -739,7 +752,7 @@ function SortableProviders({ items, counts, onCommit }: { items: Provider[]; cou
               onPointerCancel={onUp}
               onKeyDown={onKey(id)}
             >
-              <GripVertical className="size-4" />
+              <GripVertical className="size-4" strokeWidth={1.75} />
             </button>
             <ProviderAvatar id={p.id} name={p.name} />
             <span className="min-w-0 flex-1 truncate text-[13.5px] font-medium">{p.name}</span>
@@ -940,7 +953,7 @@ export function AccountsTable({
     // 密钥形态：`sk-` 开头，或一长串无空格字符 —— 都不可能匹配昵称/UID。
     const looksLikeKey = term.startsWith('sk-') || term.length >= 24
     return (
-      <Empty icon={<Users />} title={looksLikeKey ? '搜索内容看起来像密钥，不是账号' : '没有符合条件的账号'}>
+      <Empty icon={<Users strokeWidth={1.75} />} title={looksLikeKey ? '搜索内容看起来像密钥，不是账号' : '没有符合条件的账号'}>
         {looksLikeKey
           ? `搜索词是 ${term.slice(0, 6)}…（${term.length} 字符），这更像 API 密钥。清空搜索框即可看到全部账号。`
           : '换个筛选条件，或点右上角「添加账号」。'}
@@ -1128,8 +1141,8 @@ export function AccountsTable({
                   </TD>
                 )}
                 <TD>
-                  <div className="flex items-center gap-1.5 font-medium">
-                    <span className="truncate">{a.nickname || '未命名'}</span>
+                  <div className="flex max-w-48 min-w-0 items-center gap-1.5 font-medium">
+                    <span className="min-w-0 truncate" title={a.nickname}>{a.nickname || '未命名'}</span>
                     {mode && <PinBadge mode={mode} />}
                   </div>
                   <div className="flex items-center gap-2">
@@ -1145,7 +1158,7 @@ export function AccountsTable({
                       type="button"
                       aria-label="探测该账号当前是否可用"
                       title="探测该账号当前是否可用（会真实打一次上游，消耗极少配额）"
-                      className="text-muted-foreground hover:text-foreground shrink-0 cursor-pointer text-[11px] underline decoration-dotted transition-opacity sm:opacity-0 sm:group-hover:opacity-100"
+                      className="text-muted-foreground hover:text-foreground shrink-0 cursor-pointer text-[11px] underline decoration-dotted transition-opacity sm:opacity-0 sm:group-hover:opacity-100 sm:focus-visible:opacity-100"
                       onClick={() => probe.mutate({ uid: a.uid, realm: a.realm })}
                       disabled={probe.isPending}
                     >
@@ -1157,7 +1170,7 @@ export function AccountsTable({
                   <TD className="hidden md:table-cell md:px-2">
                     <div className="flex items-center gap-1.5">
                       <ProviderAvatar id={a.provider} name={providerName(a.provider)} size="sm" />
-                      <span className="max-w-40 truncate">{providerName(a.provider)}</span>
+                      <span className="max-w-40 truncate" title={providerName(a.provider)}>{providerName(a.provider)}</span>
                     </div>
                   </TD>
                 )}
@@ -1201,7 +1214,7 @@ export function AccountsTable({
                             className="flex max-w-[170px] items-center gap-2 text-[11px] leading-tight text-amber-600 dark:text-amber-500"
                             title={`${m.model} 冷却至 ${new Date(m.until).toLocaleString()}`}
                           >
-                            <span className="min-w-0 flex-1 truncate font-mono">{m.model}</span>
+                            <span className="min-w-0 flex-1 truncate font-mono" title={m.model}>{m.model}</span>
                             <span className="text-muted-foreground shrink-0 whitespace-nowrap tabular">
                               {fmtRemaining(m.until, now)}
                             </span>
@@ -1282,45 +1295,45 @@ export function AccountsTable({
                 <TD>
                   <Menu>
                     <MenuTrigger asChild>
-                      <Button variant="ghost" size="icon-sm" aria-label="更多操作">
-                        <MoreHorizontal />
+                      <Button variant="ghost" size="icon-sm" aria-label={`更多操作：${a.nickname || a.uid}`} title="更多操作">
+                        <MoreHorizontal strokeWidth={1.75} />
                       </Button>
                     </MenuTrigger>
                     <MenuContent className="min-w-56">
                       <MenuLabel>指定账号</MenuLabel>
                       <MenuItem active={mode === 'only'} onSelect={() => pinTo(a, 'only')}>
-                        <Pin />
+                        <Pin strokeWidth={1.75} />
                         <PinOption title="只用这个账号" desc="不可用时直接报错，不换号" checked={mode === 'only'} />
                       </MenuItem>
                       <MenuItem active={mode === 'prefer'} onSelect={() => pinTo(a, 'prefer')}>
-                        <Star />
+                        <Star strokeWidth={1.75} />
                         <PinOption title="优先用这个账号" desc="不可用时自动换号" checked={mode === 'prefer'} />
                       </MenuItem>
                       {mode && (
                         <MenuItem onSelect={() => pinTo(a, null)}>
-                          <PinOff /> 取消指定（自动选号）
+                          <PinOff strokeWidth={1.75} /> 取消指定（自动选号）
                         </MenuItem>
                       )}
                       <MenuSeparator />
                       {providers.data?.providers.find((p) => p.id === a.provider)?.capabilities.balance && (
                         <MenuItem onSelect={() => balance.mutate(a)}>
-                          <RefreshCw /> 刷新余额
+                          <RefreshCw strokeWidth={1.75} /> 刷新余额
                         </MenuItem>
                       )}
                       {(s === 'cooling' || s === 'credit_exhausted' || s === 'breaker' || s === 'model' || s === 'degraded' || s === 'restricted') && (
                         <MenuItem onSelect={() => clearCd.mutate({ uid: a.uid, realm: a.realm })}>
-                          <Snowflake /> 清除冷却
+                          <Snowflake strokeWidth={1.75} /> 清除冷却
                         </MenuItem>
                       )}
                       <MenuItem onSelect={() => setSafetyFor(a)}>
-                        <Shield /> 防封设置（本账号）
+                        <Shield strokeWidth={1.75} /> 防封设置（本账号）
                       </MenuItem>
                       <MenuItem onSelect={() => toggle.mutate(a)}>
-                        <Power /> {a.disabled ? '启用（同时清除冷却）' : '停用'}
+                        <Power strokeWidth={1.75} /> {a.disabled ? '启用（同时清除冷却）' : '停用'}
                       </MenuItem>
                       <MenuSeparator />
                       <MenuItem danger onSelect={() => setConfirm(a)}>
-                        <Trash2 /> 删除账号
+                        <Trash2 strokeWidth={1.75} /> 删除账号
                       </MenuItem>
                     </MenuContent>
                   </Menu>
@@ -1342,7 +1355,7 @@ export function AccountsTable({
                 <Fragment key={`grp:${g.id}`}>
                   <tr className="border-b border-black/[0.06] bg-black/[0.025] dark:border-white/[0.07] dark:bg-white/[0.03]">
                     {selectable && (
-                      <td className="w-9 py-2 pr-0 pl-4 align-middle">
+                      <td className="w-9 py-2 pr-0 pl-4 align-middle whitespace-nowrap">
                         <input
                           type="checkbox"
                           aria-label={`全选 ${g.name} 账号`}
@@ -1355,7 +1368,7 @@ export function AccountsTable({
                         />
                       </td>
                     )}
-                    <td colSpan={selectable ? totalCols - 1 : totalCols} className="px-3 py-2 align-middle sm:px-4">
+                    <td colSpan={selectable ? totalCols - 1 : totalCols} className="px-3 py-2 align-middle whitespace-nowrap sm:px-4">
                       <div className="flex min-w-0 items-center justify-between gap-2">
                         <button
                           type="button"
@@ -1369,9 +1382,9 @@ export function AccountsTable({
                             <ChevronDown className="text-muted-foreground size-4 shrink-0 transition-transform" strokeWidth={1.75} />
                           )}
                           <ProviderAvatar id={g.id} name={g.name} size="sm" />
-                          <span className="truncate text-[13px] font-semibold group-hover/grp:underline">{g.name}</span>
+                          <span className="max-w-56 truncate text-[13px] font-semibold group-hover/grp:underline" title={g.name}>{g.name}</span>
                           <span className="inline-flex shrink-0 items-center gap-1.5 rounded-full border border-black/[0.06] bg-white/80 px-2 py-0.5 font-sans text-[11px] font-medium whitespace-nowrap tabular-nums dark:border-white/[0.08] dark:bg-white/[0.06]">
-                            <span className={cn('size-1.5 shrink-0 rounded-full', dotColor)} />
+                            <span className={cn('w-1.5 h-1.5 shrink-0 rounded-full', dotColor)} />
                             {g.ok}/{g.items.length} 可用
                           </span>
                           {(() => {
@@ -1434,7 +1447,7 @@ export function AccountsTable({
         {confirm && (
           <div className="bg-muted/60 rounded-lg px-4 py-3">
             <div className="font-medium break-words">{confirm.nickname}</div>
-            <div className="text-muted-foreground font-mono text-xs break-all">{confirm.uid}</div>
+            <div className="text-muted-foreground truncate font-mono text-xs" title={confirm.uid}>{confirm.uid}</div>
           </div>
         )}
       </Dialog>
@@ -1447,11 +1460,11 @@ export function AccountsTable({
 function PinOption({ title, desc, checked }: { title: string; desc: string; checked: boolean }) {
   return (
     <>
-      <span className="flex-1">
+      <span className="min-w-0 flex-1 break-words">
         <span className="block leading-5">{title}</span>
         <span className="text-muted-foreground block text-[11.5px] leading-4 font-normal">{desc}</span>
       </span>
-      {checked && <Check className="text-primary" />}
+      {checked && <Check className="text-primary" strokeWidth={1.75} />}
     </>
   )
 }
@@ -1465,7 +1478,7 @@ function PinOption({ title, desc, checked }: { title: string; desc: string; chec
  * 只给两态（开关）就无法表达「这个号跟随全局」——
  * 用户关掉全局后，所有账号都变成"显式关"，从此全局默认再也管不到它们。
  *
- * ⚠️ 故每个字段都有「跟随全局」这个第三选项，且**默认就是它**。
+ * 注意：故每个字段都有「跟随全局」这个第三选项，且**默认就是它**。
  * 这也是后端 `patch` 里用 `null` 表示删除覆盖的原因（见 `useSaveAccountSafety`）。
  */
 function AccountSafetyDialog({ account, onClose }: { account: Account | null; onClose: () => void }) {
@@ -1488,7 +1501,7 @@ function AccountSafetyDialog({ account, onClose }: { account: Account | null; on
 
   /**
    * 某个字段当前是否「显式覆盖」。
-   * ⚠️ 判据必须查 `patch` 优先（含 `null`）、其次查服务端 `override` ——
+   * 注意：判据必须查 `patch` 优先（含 `null`）、其次查服务端 `override` ——
    * 否则用户点了「恢复跟随全局」之后界面不会立刻变。
    */
   const hasOverride = (key: string): boolean => {
@@ -1538,7 +1551,7 @@ function AccountSafetyDialog({ account, onClose }: { account: Account | null; on
         <div className="space-y-3">
           <div className="bg-muted/60 rounded-lg px-4 py-2.5">
             <div className="font-medium break-words">{account.nickname || '未命名'}</div>
-            <div className="text-muted-foreground font-mono text-[11.5px] break-all">{account.uid}</div>
+            <div className="text-muted-foreground truncate font-mono text-[11.5px]" title={account.uid}>{account.uid}</div>
           </div>
 
           {q.isLoading && <Skeleton className="h-24 w-full" />}
@@ -1616,7 +1629,7 @@ function AccountSafetyDialog({ account, onClose }: { account: Account | null; on
 /**
  * 单个字段的编辑行（**必须是模块级组件**）。
  *
- * ## 🔴 为什么不能定义在 `AccountSafetyDialog` 体内（2026-10-22 修）
+ * ## 为什么不能定义在 `AccountSafetyDialog` 体内（2026-10-22 修）
  *
  * React 用**函数引用**判断组件类型。在另一个组件体内定义组件，每次渲染都会
  * 产生一个**新的函数对象** ⇒ React 认为类型变了 ⇒ **卸载整棵子树再重建**。
@@ -1624,7 +1637,7 @@ function AccountSafetyDialog({ account, onClose }: { account: Account | null; on
  *
  * 这是 React 的经典陷阱，而它的表现（"输入框不听话"）极容易被误当成浏览器问题。
  *
- * ## ⚠️ 数字字段的两个边界
+ * ## 注意：数字字段的两个边界
  *
  * - `Number(undefined) ?? 0` 得到的是 **`NaN`**（`??` 只挡 null/undefined，
  *   而 `Number(undefined)` 已经是 NaN）—— 直接用会显示 `NaN`。
@@ -1683,7 +1696,7 @@ function SafetyField({
             className="tabular w-32"
             value={current === undefined || current === null || Number.isNaN(current) ? '' : String(current)}
             onChange={(e) => {
-              // ⚠️ 空串**不写值**：否则用户想输入 "0.5" 时，第一个字符被抹成 0，
+              // 注意：空串**不写值**：否则用户想输入 "0.5" 时，第一个字符被抹成 0，
               // 后面接不上（实测过这个体验缺陷）。失焦时再补 0。
               if (e.target.value === '') return
               const n = Number(e.target.value)

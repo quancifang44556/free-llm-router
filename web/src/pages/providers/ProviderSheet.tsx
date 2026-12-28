@@ -58,15 +58,15 @@ export function ProviderSheet({
   initialTab = 'accounts',
   onClose,
 }: {
-  provider: Provider | null
+  provider: Provider
   accounts: Account[]
   initialTab?: SheetTab
   onClose: () => void
 }) {
   return (
-    <Sheet open={!!provider} onOpenChange={(o) => !o && onClose()} title={provider?.name ?? ''}>
+    <Sheet open onOpenChange={(o) => !o && onClose()} title={provider.name}>
       {/* key：换供应商时重置 Tab 等内部状态 */}
-      {provider && <SheetBody key={provider.id + initialTab} provider={provider} accounts={accounts} initialTab={initialTab} />}
+      <SheetBody key={provider.id + initialTab} provider={provider} accounts={accounts} initialTab={initialTab} />
     </Sheet>
   )
 }
@@ -95,14 +95,14 @@ function SheetBody({ provider, accounts, initialTab }: { provider: Provider; acc
           <ProviderAvatar id={provider.id} name={provider.name} />
           <div className="min-w-0 flex-1">
             <div className="flex min-w-0 items-center gap-2 text-base font-semibold">
-              <span className="truncate">{provider.name}</span>
+              <span className="min-w-0 truncate" title={provider.name}>{provider.name}</span>
               {disabled && (
                 <Badge tone="danger" className="shrink-0">
                   已停用
                 </Badge>
               )}
             </div>
-            <div className="text-muted-foreground truncate font-mono text-xs">{provider.id}</div>
+            <div className="text-muted-foreground truncate font-mono text-xs" title={provider.id}>{provider.id}</div>
           </div>
           <label className="text-muted-foreground flex shrink-0 cursor-pointer items-center gap-2 text-[12.5px]">
             <span className="hidden sm:inline">{disabled ? '已停用' : '已启用'}</span>
@@ -134,11 +134,11 @@ function SheetBody({ provider, accounts, initialTab }: { provider: Provider; acc
           {CAPS.map((c) =>
             provider.capabilities[c.key] ? (
               <Badge key={c.key} tone="success">
-                <Check className="size-3" strokeWidth={3} /> {c.key === 'login' ? loginKindLabel(provider.id) : c.label}
+                <Check className="size-3.5" strokeWidth={1.75} /> {c.key === 'login' ? loginKindLabel(provider.id) : c.label}
               </Badge>
             ) : (
               <Badge key={c.key} tone="neutral" className="line-through decoration-1">
-                <X className="size-3" strokeWidth={3} /> {c.label}
+                <X className="size-3.5" strokeWidth={1.75} /> {c.label}
               </Badge>
             ),
           )}
@@ -181,7 +181,7 @@ function SheetBody({ provider, accounts, initialTab }: { provider: Provider; acc
           ]}
         />
       </div>
-      <div className="min-w-0 flex-1 overflow-x-hidden overflow-y-auto">
+      <div className="min-w-0 flex-1 overflow-y-auto">
         {tab === 'accounts' && (
           <>
             <PinSection provider={provider} accounts={accounts} />
@@ -223,7 +223,7 @@ function SheetBody({ provider, accounts, initialTab }: { provider: Provider; acc
             {accounts.length ? (
               <AccountsTable rows={accounts} compact />
             ) : (
-              <Empty icon={<Users />} title="还没有账号">
+              <Empty icon={<Users strokeWidth={1.75} />} title="还没有账号">
                 <Button size="sm" variant="outline" className="mt-1" onClick={() => setTab('add')}>
                   添加第一个账号
                 </Button>
@@ -261,7 +261,7 @@ function SheetBody({ provider, accounts, initialTab }: { provider: Provider; acc
 function TabLabel({ icon: Icon, text }: { icon: typeof Users; text: string }) {
   return (
     <span className="flex items-center justify-center gap-1.5 font-sans whitespace-nowrap tabular-nums">
-      <Icon className="size-3.5 shrink-0" /> {text}
+      <Icon className="size-3.5 shrink-0" strokeWidth={1.75} /> {text}
     </span>
   )
 }
@@ -286,7 +286,7 @@ function ModelsTab({ provider, hasAccounts }: { provider: Provider; hasAccounts:
     )
   if (q.isError)
     return (
-      <Empty icon={<AlertTriangle />} title="模型目录拉取失败">
+      <Empty icon={<AlertTriangle strokeWidth={1.75} />} title="模型目录拉取失败">
         <span className="block">{hasAccounts ? '上游暂时不可达，或账号凭据已失效。' : '这家还没有账号，无法拉取模型目录。'}</span>
         {q.error.message !== '模型目录拉取失败' && (
           <span className="text-muted-foreground/80 mt-1 block font-mono text-[11.5px] break-words [overflow-wrap:anywhere]">
@@ -300,7 +300,7 @@ function ModelsTab({ provider, hasAccounts }: { provider: Provider; hasAccounts:
     )
   if (!models.length)
     return (
-      <Empty icon={<Boxes />} title="没有模型">
+      <Empty icon={<Boxes strokeWidth={1.75} />} title="没有模型">
         {q.data?.note}
       </Empty>
     )
@@ -308,9 +308,9 @@ function ModelsTab({ provider, hasAccounts }: { provider: Provider; hasAccounts:
   return (
     <div className="min-w-0 px-4 py-5 sm:px-6">
       <div className="mb-3 flex flex-wrap items-center gap-2">
-        <div className="relative min-w-[160px] flex-1">
-          <Search className="text-muted-foreground absolute top-1/2 left-2.5 size-4 -translate-y-1/2" />
-          <Input value={kw} onChange={(e) => setKw(e.target.value)} placeholder="搜索模型" className="h-8 pl-8 text-[13px]" />
+        <div className="relative min-w-0 basis-full sm:flex-1">
+          <Search className="text-muted-foreground absolute top-1/2 left-2.5 size-4 -translate-y-1/2" strokeWidth={1.75} />
+          <Input value={kw} onChange={(e) => setKw(e.target.value)} aria-label="搜索模型" placeholder="搜索模型" className="h-8 pl-8 text-[13px]" />
         </div>
         <div className="flex shrink-0 items-center gap-2">
           <Button
@@ -353,12 +353,12 @@ function ModelsTab({ provider, hasAccounts }: { provider: Provider; hasAccounts:
           return (
             <div key={m.id} className={cn('flex min-w-0 items-center gap-3 px-3.5 py-2.5', !on && 'opacity-60')}>
               <div className="min-w-0 flex-1">
-                <div className="font-mono text-[12.5px] leading-snug break-all">{m.id}</div>
+                <div className="min-w-0 truncate font-mono text-[12.5px] leading-snug" title={m.id}>{m.id}</div>
                 {m.name && m.name !== m.id && (
                   <div className="text-muted-foreground mt-0.5 text-xs leading-snug break-words">{m.name}</div>
                 )}
               </div>
-              {busy && <Loader2 className="text-muted-foreground size-3.5 shrink-0 animate-spin" />}
+              {busy && <Loader2 className="text-muted-foreground size-3.5 shrink-0 animate-spin" strokeWidth={1.75} />}
               <Switch
                 label={`启用 ${m.id}`}
                 checked={on}
@@ -392,7 +392,7 @@ function PinSection({ provider, accounts }: { provider: Provider; accounts: Acco
     return (
       <div className="px-4 pt-5 sm:px-6">
         <div className="flex items-start gap-3 rounded-lg border px-4 py-3">
-          <Shuffle className="text-muted-foreground mt-0.5 size-4 shrink-0" />
+          <Shuffle className="text-muted-foreground mt-0.5 size-4 shrink-0" strokeWidth={1.75} />
           <div className="min-w-0 text-[13px]">
             <div className="font-medium">自动选号</div>
             <div className="text-muted-foreground mt-0.5 text-[12.5px] leading-relaxed break-words">
@@ -421,7 +421,7 @@ function PinSection({ provider, accounts }: { provider: Provider; accounts: Acco
       <div className="border-primary/30 bg-primary/[0.04] rounded-lg border px-4 py-3">
         <div className="flex min-w-0 items-center gap-3">
           <span className="bg-primary/10 text-primary grid size-8 shrink-0 place-items-center rounded-md">
-            <Pin className="size-4" strokeWidth={2.5} />
+            <Pin className="size-4" strokeWidth={1.75} />
           </span>
           <div className="min-w-0 flex-1">
             <div className="text-muted-foreground text-xs">已指定账号</div>
@@ -430,7 +430,7 @@ function PinSection({ provider, accounts }: { provider: Provider; accounts: Acco
             </div>
           </div>
           <Button variant="ghost" size="sm" className="shrink-0" onClick={() => change(null)} disabled={setPin.isPending}>
-            <PinOff /> 取消
+            <PinOff strokeWidth={1.75} /> 取消
           </Button>
         </div>
         <div className="mt-3 flex flex-wrap items-center gap-x-3 gap-y-2">
@@ -447,7 +447,7 @@ function PinSection({ provider, accounts }: { provider: Provider; accounts: Acco
         </div>
         {pin.mode === 'only' && status && status !== 'ok' && (
           <div className="text-warning bg-warning/10 mt-3 flex items-start gap-2 rounded-md px-3 py-2 text-[12.5px] leading-relaxed">
-            <AlertTriangle className="mt-0.5 size-3.5 shrink-0" />
+            <AlertTriangle className="mt-0.5 size-3.5 shrink-0" strokeWidth={1.75} />
             <span>
               它当前「{STATUS_META[status].label}」，{provider.name} 的请求会直接报错，直到它恢复。可以改成「优先用它」让请求自动换号。
             </span>

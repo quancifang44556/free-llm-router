@@ -21,8 +21,9 @@ import {
   X,
   Zap,
 } from 'lucide-react'
-import { Fragment, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
+import { Fragment, memo, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { toast } from 'sonner'
+import { useCopyFeedback } from '@/lib/useCopyFeedback'
 import { PageHeader } from '@/components/layout/PageHeader'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
@@ -164,12 +165,11 @@ function renderInline(line: string): ReactNode[] {
 }
 
 function CodeBlock({ lang, code }: { lang: string; code: string }) {
-  const [copied, setCopied] = useState(false)
+  const [copied, setCopied] = useCopyFeedback(false, 1500)
   const copy = async () => {
     try {
       await navigator.clipboard.writeText(code)
       setCopied(true)
-      setTimeout(() => setCopied(false), 1500)
     } catch {
       toast.error('复制失败')
     }
@@ -183,11 +183,11 @@ function CodeBlock({ lang, code }: { lang: string; code: string }) {
           onClick={() => void copy()}
           className="text-muted-foreground hover:text-foreground inline-flex shrink-0 cursor-pointer items-center gap-1 rounded-md px-2 py-0.5 text-[11.5px] transition-all duration-150 active:scale-[0.98] hover:bg-black/[0.05] dark:hover:bg-white/[0.07]"
         >
-          {copied ? <Check className="size-3.5 text-[#30D158]" strokeWidth={2} /> : <Copy className="size-3.5" strokeWidth={1.75} />}
+          {copied ? <Check className="size-3.5 text-[#30D158]" strokeWidth={1.75} /> : <Copy className="size-3.5" strokeWidth={1.75} />}
           <span>{copied ? '已复制' : '复制代码'}</span>
         </button>
       </div>
-      <pre className="w-full max-w-full overflow-x-auto p-3 font-mono text-[12px] leading-relaxed sm:p-3.5 sm:text-[12.5px] [&::-webkit-scrollbar]:h-1.5">
+      <pre className="w-full max-w-full min-w-0 overflow-x-auto overscroll-x-contain p-3 font-mono text-[12px] leading-relaxed sm:p-3.5 sm:text-[12.5px] [&::-webkit-scrollbar]:h-1.5">
         <code className="block min-w-0">{code}</code>
       </pre>
     </div>
@@ -216,12 +216,12 @@ function ToolCallsPanel({ calls }: { calls: ToolCallItem[] }) {
             <div className="flex min-w-0 items-center justify-between gap-2 border-b border-black/[0.06] bg-black/[0.025] px-3 py-1.5 text-[11.5px] dark:border-white/[0.07] dark:bg-white/[0.03]">
               <div className="flex min-w-0 items-center gap-1.5">
                 <Terminal className="size-3.5 shrink-0 text-[#0071E3] dark:text-[#409CFF]" strokeWidth={1.75} />
-                <span className="truncate font-mono font-medium">{tc.name || 'tool_call'}</span>
+                <span className="min-w-0 truncate font-mono font-medium" title={tc.name}>{tc.name || 'tool_call'}</span>
               </div>
-              {tc.id && <span className="text-muted-foreground max-w-[120px] shrink-0 truncate font-mono text-[10.5px]">{tc.id}</span>}
+              {tc.id && <span className="text-muted-foreground max-w-[120px] shrink-0 truncate font-mono text-[10.5px]" title={tc.id}>{tc.id}</span>}
             </div>
             {formatted && (
-              <pre className="w-full max-w-full overflow-x-auto p-3 font-mono text-[12px] leading-relaxed [&::-webkit-scrollbar]:h-1.5">
+              <pre className="w-full max-w-full min-w-0 overflow-x-auto overscroll-x-contain p-3 font-mono text-[12px] leading-relaxed [&::-webkit-scrollbar]:h-1.5">
                 <code className="block min-w-0">{formatted}</code>
               </pre>
             )}
@@ -233,7 +233,7 @@ function ToolCallsPanel({ calls }: { calls: ToolCallItem[] }) {
 }
 
 /** 安全纯 JSX Markdown 渲染器（兼容流式未闭合代码块，零横向溢出）。 */
-function SafeMarkdown({ text }: { text: string }) {
+const SafeMarkdown = memo(function SafeMarkdown({ text }: { text: string }) {
   const blocks = useMemo(() => {
     const out: ({ kind: 'code'; lang: string; code: string } | { kind: 'text'; content: string })[] = []
     const lines = text.split('\n')
@@ -329,7 +329,7 @@ function SafeMarkdown({ text }: { text: string }) {
       })}
     </div>
   )
-}
+})
 
 function ReasoningPanel({ reasoning, streaming, hasContent }: { reasoning: string; streaming?: boolean; hasContent: boolean }) {
   const [open, setOpen] = useState(true)
@@ -349,6 +349,7 @@ function ReasoningPanel({ reasoning, streaming, hasContent }: { reasoning: strin
     <div className="mb-3 min-w-0 overflow-hidden rounded-xl border border-black/[0.06] bg-black/[0.02] dark:border-white/[0.08] dark:bg-white/[0.03] dark:shadow-[inset_0_1px_0_0_rgba(255,255,255,0.04)]">
       <button
         type="button"
+        aria-expanded={open}
         onClick={() => {
           userToggledRef.current = true
           setOpen((v) => !v)
@@ -364,7 +365,7 @@ function ReasoningPanel({ reasoning, streaming, hasContent }: { reasoning: strin
         />
       </button>
       {open && (
-        <div className="text-muted-foreground max-h-72 overflow-y-auto border-t border-black/[0.05] px-3.5 py-2.5 text-xs leading-relaxed whitespace-pre-wrap break-words dark:border-white/[0.06]">
+        <div className="text-muted-foreground max-h-72 min-w-0 overflow-y-auto border-t border-black/[0.05] px-3.5 py-2.5 text-xs leading-relaxed whitespace-pre-wrap break-words dark:border-white/[0.06]">
           {reasoning}
         </div>
       )}
@@ -372,7 +373,7 @@ function ReasoningPanel({ reasoning, streaming, hasContent }: { reasoning: strin
   )
 }
 
-function ModelPicker({
+const ModelPicker = memo(function ModelPicker({
   value,
   onChange,
   models,
@@ -424,7 +425,7 @@ function ModelPicker({
     return [...map.entries()]
   }, [merged, filter])
 
-  const currentMeta = merged.find((m) => m.id === value)
+  const currentMeta = useMemo(() => merged.find((m) => m.id === value), [merged, value])
   const currentPrice = currentMeta ? priceOf(currentMeta, probeCache[currentMeta.id]) : undefined
   const currentHasReasoning = supportsReasoningMeta(currentMeta)
   const parsedCurrent = splitModelId(value, currentMeta?.owned_by)
@@ -435,14 +436,14 @@ function ModelPicker({
         type="button"
         onClick={() => setOpen((v) => !v)}
         aria-expanded={open}
-        aria-label="选择测试模型"
+        aria-label={`选择测试模型，当前为 ${value}`}
         title={value}
-        className="flex min-h-10 w-full min-w-0 cursor-pointer items-center justify-between gap-2 rounded-xl border border-black/[0.08] bg-white px-3 py-1.5 text-left text-[13px] shadow-[0_1px_2px_rgba(0,0,0,0.03)] transition-all duration-150 ease-[cubic-bezier(0.22,1,0.36,1)] hover:bg-black/[0.02] active:scale-[0.99] sm:min-h-9 sm:rounded-lg dark:border-white/[0.09] dark:bg-[#18181C] dark:shadow-[inset_0_1px_0_0_rgba(255,255,255,0.05)] dark:hover:bg-white/[0.05]"
+        className="flex min-h-10 w-full min-w-0 cursor-pointer items-center justify-between gap-2 rounded-xl border border-black/[0.08] bg-white px-3 py-1.5 text-left text-[13px] shadow-[0_1px_2px_rgba(0,0,0,0.03)] transition-all duration-150 ease-[cubic-bezier(0.22,1,0.36,1)] hover:bg-black/[0.02] active:scale-[0.98] sm:min-h-9 sm:rounded-lg dark:border-white/[0.09] dark:bg-[#18181C] dark:shadow-[inset_0_1px_0_0_rgba(255,255,255,0.05)] dark:hover:bg-white/[0.05]"
       >
         <div className="flex min-w-0 flex-1 items-center gap-2">
           <Sparkles className="size-3.5 shrink-0 text-[#0071E3] dark:text-[#409CFF]" strokeWidth={1.75} />
           <div className="min-w-0 flex-1">
-            <div className="line-clamp-2 text-left leading-snug break-words [overflow-wrap:anywhere] lg:line-clamp-none">
+            <div className="min-w-0 truncate text-left leading-snug" title={value}>
               {parsedCurrent.provider && (
                 <span className="text-muted-foreground mr-1.5 inline-block rounded bg-black/[0.05] px-1.5 py-0.5 align-middle font-mono text-[11px] leading-none font-medium dark:bg-white/[0.09]">
                   {parsedCurrent.provider}
@@ -464,7 +465,7 @@ function ModelPicker({
               }
               className="inline-flex items-center rounded-full bg-[#0071E3]/10 p-1 text-[#0071E3] dark:bg-[#0A84FF]/16 dark:text-[#409CFF]"
             >
-              <Brain className="size-3" strokeWidth={1.75} />
+              <Brain className="size-3.5" strokeWidth={1.75} />
             </span>
           )}
           {currentPrice?.label === '免费' && (
@@ -497,6 +498,7 @@ function ModelPicker({
                   setOpen(false)
                 }
               }}
+              aria-label="搜索模型 ID 或渠道"
               placeholder="搜索模型 ID 或渠道…"
               className="placeholder:text-muted-foreground/70 min-w-0 flex-1 bg-transparent text-base outline-none sm:text-xs"
             />
@@ -512,7 +514,7 @@ function ModelPicker({
             )}
           </div>
 
-          <div className="min-h-0 flex-1 overflow-y-auto p-1.5 [&::-webkit-scrollbar]:w-1.5">
+          <div className="min-h-0 min-w-0 flex-1 overflow-y-auto p-1.5 [&::-webkit-scrollbar]:w-1.5">
             {filter.trim() && !merged.some((m) => m.id === filter.trim()) && (
               <button
                 type="button"
@@ -520,9 +522,9 @@ function ModelPicker({
                   onChange(filter.trim())
                   setOpen(false)
                 }}
-                className="mb-1 flex w-full min-w-0 cursor-pointer items-center justify-between gap-2 rounded-lg bg-[#0071E3]/[0.08] px-2.5 py-2 text-left text-xs font-medium text-[#0071E3] active:scale-[0.99] dark:bg-[#0A84FF]/[0.15] dark:text-[#409CFF]"
+                className="mb-1 flex w-full min-w-0 cursor-pointer items-center justify-between gap-2 rounded-lg bg-[#0071E3]/[0.08] px-2.5 py-2 text-left text-xs font-medium text-[#0071E3] active:scale-[0.98] dark:bg-[#0A84FF]/[0.15] dark:text-[#409CFF]"
               >
-                <span className="min-w-0 flex-1 leading-snug break-all">使用自定义模型 / 统一别名：{filter.trim()}</span>
+                <span className="min-w-0 flex-1 truncate leading-snug" title={filter.trim()}>使用自定义模型 / 统一别名：{filter.trim()}</span>
                 <CornerDownLeft className="size-3.5 shrink-0" strokeWidth={1.75} />
               </button>
             )}
@@ -551,14 +553,14 @@ function ModelPicker({
                           setOpen(false)
                         }}
                         className={cn(
-                          'flex w-full min-w-0 cursor-pointer items-start justify-between gap-2.5 rounded-lg px-2.5 py-2 text-left text-xs transition-all duration-150 active:scale-[0.99]',
+                          'flex w-full min-w-0 cursor-pointer items-start justify-between gap-2.5 rounded-lg px-2.5 py-2 text-left text-xs transition-all duration-150 active:scale-[0.98]',
                           active
                             ? 'bg-[#0071E3]/[0.1] font-medium text-[#0071E3] dark:bg-[#0A84FF]/[0.18] dark:text-[#409CFF]'
                             : 'hover:bg-black/[0.04] dark:hover:bg-white/[0.05]',
                         )}
                       >
                         <div className="min-w-0 flex-1">
-                          <div className="font-mono text-[12.5px] leading-snug break-words [overflow-wrap:anywhere]">
+                          <div className="min-w-0 truncate font-mono text-[12.5px] leading-snug" title={m.id}>
                             {parts.provider && (
                               <span className={cn('font-normal', active ? 'opacity-80' : 'text-muted-foreground')}>
                                 {parts.provider}/
@@ -583,7 +585,7 @@ function ModelPicker({
                                   : '支持深度思考'
                               }
                             >
-                              <Brain className="size-2.5" strokeWidth={1.75} />
+                              <Brain className="size-3.5" strokeWidth={1.75} />
                               <span>思考</span>
                             </Badge>
                           )}
@@ -592,7 +594,7 @@ function ModelPicker({
                               {p.label}
                             </Badge>
                           )}
-                          {active && <Check className="size-3.5 shrink-0" strokeWidth={2} />}
+                          {active && <Check className="size-3.5 shrink-0" strokeWidth={1.75} />}
                         </div>
                       </button>
                     )
@@ -605,7 +607,7 @@ function ModelPicker({
       )}
     </div>
   )
-}
+})
 
 export function PlaygroundPage() {
   const hashModel = useHashParam('model')
@@ -629,7 +631,7 @@ export function PlaygroundPage() {
   const [turns, setTurns] = useState<ChatTurn[]>([])
   const [input, setInput] = useState('')
   const [streaming, setStreaming] = useState(false)
-  const [copiedTurnId, setCopiedTurnId] = useState<string | null>(null)
+  const [copiedTurnId, setCopiedTurnId] = useCopyFeedback<string | null>(null, 1500)
 
   const abortRef = useRef<AbortController | null>(null)
   const scrollEndRef = useRef<HTMLDivElement>(null)
@@ -703,20 +705,33 @@ export function PlaygroundPage() {
     }
 
     const syncTurn = (patch?: Partial<ChatTurn>) => {
+      const content = accContent
+      const reasoning = accReasoning
       const toolCallsSnapshot = accToolCalls.length > 0 ? accToolCalls.map((tc) => ({ ...tc })) : undefined
       setTurns((prev) =>
         prev.map((t) =>
           t.id === assistantId
             ? {
                 ...t,
-                content: accContent,
-                reasoning: accReasoning,
+                content,
+                reasoning,
                 toolCalls: toolCallsSnapshot,
                 ...patch,
               }
             : t,
         ),
       )
+    }
+
+    // 同一帧内的多个 SSE 事件只更新一次；结束、停止或出错时立即写入最终快照。
+    let frame: number | null = null
+    let reader: ReadableStreamDefaultReader<Uint8Array> | undefined
+    const scheduleSync = () => {
+      if (frame !== null) return
+      frame = requestAnimationFrame(() => {
+        frame = null
+        syncTurn()
+      })
     }
 
     try {
@@ -844,7 +859,7 @@ export function PlaygroundPage() {
           if (typeof usage?.output_tokens === 'number') outputTokens = usage.output_tokens
         }
       } else {
-        const reader = res.body.getReader()
+        reader = res.body.getReader()
         const decoder = new TextDecoder()
         let buffer = ''
         let currentEvent = ''
@@ -921,7 +936,7 @@ export function PlaygroundPage() {
                 }
               }
             }
-            syncTurn()
+            scheduleSync()
           } else {
             const evType = (typeof parsed.type === 'string' ? parsed.type : eventName).trim()
             if (evType === 'error') {
@@ -943,11 +958,11 @@ export function PlaygroundPage() {
               if (blk?.type === 'thinking' && blk.thinking) {
                 markFirstToken()
                 accReasoning += blk.thinking
-                syncTurn()
+                scheduleSync()
               } else if (blk?.type === 'text' && blk.text) {
                 markFirstToken()
                 accContent += blk.text
-                syncTurn()
+                scheduleSync()
               } else if (blk?.type === 'tool_use') {
                 markFirstToken()
                 const initArgs =
@@ -960,23 +975,23 @@ export function PlaygroundPage() {
                   arguments: initArgs,
                 })
                 activeAnthropicToolIdx = accToolCalls.length - 1
-                syncTurn()
+                scheduleSync()
               }
             } else if (evType === 'content_block_delta') {
               const delta = parsed.delta as { type?: string; thinking?: string; text?: string; partial_json?: string } | undefined
               if (delta?.type === 'thinking_delta' && typeof delta.thinking === 'string') {
                 markFirstToken()
                 accReasoning += delta.thinking
-                syncTurn()
+                scheduleSync()
               } else if (delta?.type === 'text_delta' && typeof delta.text === 'string') {
                 markFirstToken()
                 accContent += delta.text
-                syncTurn()
+                scheduleSync()
               } else if (delta?.type === 'input_json_delta' && typeof delta.partial_json === 'string') {
                 markFirstToken()
                 if (activeAnthropicToolIdx >= 0 && accToolCalls[activeAnthropicToolIdx]) {
                   accToolCalls[activeAnthropicToolIdx]!.arguments += delta.partial_json
-                  syncTurn()
+                  scheduleSync()
                 }
               }
             } else if (evType === 'content_block_stop') {
@@ -1065,9 +1080,12 @@ export function PlaygroundPage() {
         })
       } else {
         const msg = e instanceof Error ? e.message : String(e)
+        ctrl.abort()
         syncTurn({ streaming: false, error: msg })
       }
     } finally {
+      if (frame !== null) cancelAnimationFrame(frame)
+      reader?.releaseLock()
       if (abortRef.current === ctrl) {
         abortRef.current = null
         setStreaming(false)
@@ -1095,14 +1113,13 @@ export function PlaygroundPage() {
       await navigator.clipboard.writeText(turn.content)
       setCopiedTurnId(turn.id)
       toast.success('回复已复制到剪贴板')
-      setTimeout(() => setCopiedTurnId((id) => (id === turn.id ? null : id)), 1500)
     } catch {
       toast.error('复制失败')
     }
   }
 
   const endpointPath = protocol === 'openai' ? '/v1/chat/completions' : '/v1/messages'
-  const allCatalogModels = catalog.data?.models ?? []
+  const allCatalogModels = useMemo(() => catalog.data?.models ?? [], [catalog.data])
   const selectedModelMeta = useMemo(
     () => allCatalogModels.find((m) => m.id === model),
     [allCatalogModels, model],
@@ -1122,7 +1139,7 @@ export function PlaygroundPage() {
         description={
           <span>
             双协议真实流式回路实测，直连同源接口{' '}
-            <code className="inline-block rounded bg-black/[0.05] px-1.5 py-0.5 align-baseline font-mono text-xs whitespace-nowrap dark:bg-white/[0.07]">
+            <code className="inline-block max-w-full rounded bg-black/[0.05] px-1.5 py-0.5 align-baseline font-mono text-xs break-words dark:bg-white/[0.07]">
               {endpointPath}
             </code>
             ，实时观测思考过程与首字延迟。
@@ -1185,7 +1202,7 @@ export function PlaygroundPage() {
                     </span>
                   )}
                   {!reasoningEffort && hasCustomParams && (
-                    <span className="size-1.5 rounded-full bg-[#0071E3] dark:bg-[#0A84FF]" aria-hidden />
+                    <span className="w-1.5 h-1.5 rounded-full bg-[#0071E3] dark:bg-[#0A84FF]" aria-hidden />
                   )}
                 </Button>
                 {turns.length > 0 && (
@@ -1232,7 +1249,7 @@ export function PlaygroundPage() {
                 <Segmented<string>
                   value={reasoningEffort}
                   onChange={setReasoningEffort}
-                  className="h-auto w-full flex-wrap gap-0.5 sm:h-9 sm:w-auto sm:flex-nowrap [&_button]:flex-1 [&_button]:justify-center [&_button]:px-2 sm:[&_button]:flex-initial sm:[&_button]:px-2.5"
+                  className="h-auto w-full min-w-0 flex-wrap gap-0.5 sm:w-auto [&_button]:flex-1 [&_button]:justify-center [&_button]:px-2 sm:[&_button]:flex-initial sm:[&_button]:px-2.5"
                   options={effortOptions}
                 />
               </div>
@@ -1280,11 +1297,11 @@ export function PlaygroundPage() {
         </div>
 
         {/* 消息流工作区（严禁任何子项产生横向溢出） */}
-        <div className="min-h-[280px] min-w-0 flex-1 overflow-x-hidden overflow-y-auto px-3 py-4 sm:min-h-[320px] sm:px-6 sm:py-5">
+        <div className="min-h-[280px] min-w-0 flex-1 overflow-y-auto px-3 py-4 sm:min-h-[320px] sm:px-6 sm:py-5">
           {turns.length === 0 ? (
             <div className="mx-auto flex h-full max-w-xl min-w-0 flex-col items-center justify-center py-8 text-center sm:py-10">
               <div className="mb-4 flex size-12 items-center justify-center rounded-2xl border border-black/[0.06] bg-[#0071E3]/[0.08] text-[#0071E3] dark:border-white/[0.08] dark:bg-[#0A84FF]/[0.15] dark:text-[#409CFF]">
-                <MessagesSquare className="size-5" strokeWidth={1.75} />
+                <MessagesSquare className="size-4" strokeWidth={1.75} />
               </div>
               <h2 className="text-[16px] font-semibold tracking-[-0.01em]">开始流式对话实测</h2>
               <p className="text-muted-foreground mt-1.5 max-w-md min-w-0 px-1 text-[13px] leading-relaxed break-words">
@@ -1354,7 +1371,7 @@ export function PlaygroundPage() {
                         </div>
                       ) : turn.streaming ? (
                         <div className="text-muted-foreground inline-flex max-w-full items-center gap-2 rounded-xl border border-black/[0.06] bg-[#FAFAFC] px-3.5 py-2.5 text-xs dark:border-white/[0.07] dark:bg-[#17171C]">
-                          <span className="size-2 shrink-0 animate-ping rounded-full bg-[#0071E3] dark:bg-[#0A84FF]" />
+                          <span className="w-1.5 h-1.5 shrink-0 animate-ping rounded-full bg-[#0071E3] dark:bg-[#0A84FF]" />
                           <span className="truncate">正在等待上游首字响应…</span>
                         </div>
                       ) : turn.reasoning ? (
@@ -1407,17 +1424,17 @@ export function PlaygroundPage() {
                             <>
                               {tel.ttftMs !== null && (
                                 <span className="text-muted-foreground inline-flex items-center gap-1 rounded-md border border-black/[0.06] bg-black/[0.025] px-2 py-0.5 font-sans tabular-nums dark:border-white/[0.07] dark:bg-white/[0.04]">
-                                  <Zap className="size-3 text-[#30D158]" strokeWidth={1.75} />
+                                  <Zap className="size-3.5 text-[#30D158]" strokeWidth={1.75} />
                                   TTFT {fmtInt(tel.ttftMs)} ms
                                 </span>
                               )}
                               <span className="text-muted-foreground inline-flex items-center gap-1 rounded-md border border-black/[0.06] bg-black/[0.025] px-2 py-0.5 font-sans tabular-nums dark:border-white/[0.07] dark:bg-white/[0.04]">
-                                <Clock className="size-3" strokeWidth={1.75} />
+                                <Clock className="size-3.5" strokeWidth={1.75} />
                                 总耗时 {(tel.totalMs / 1000).toFixed(1)}s
                               </span>
                               {tel.tokPerSec !== null && (
                                 <span className="text-muted-foreground inline-flex items-center gap-1 rounded-md border border-black/[0.06] bg-black/[0.025] px-2 py-0.5 font-sans tabular-nums dark:border-white/[0.07] dark:bg-white/[0.04]">
-                                  <Gauge className="size-3 text-[#0071E3] dark:text-[#409CFF]" strokeWidth={1.75} />
+                                  <Gauge className="size-3.5 text-[#0071E3] dark:text-[#409CFF]" strokeWidth={1.75} />
                                   {tel.tokPerSec.toFixed(1)} tok/s
                                 </span>
                               )}
@@ -1430,20 +1447,20 @@ export function PlaygroundPage() {
                               )}
                               {isLengthTruncated && (
                                 <span className="inline-flex items-center gap-1 rounded-md border border-[#FF9F0A]/30 bg-[#FF9F0A]/[0.1] px-2 py-0.5 font-sans text-[#B25000] dark:border-[#FF9F0A]/35 dark:bg-[#FF9F0A]/[0.15] dark:text-[#FFD60A]">
-                                  <AlertCircle className="size-3" strokeWidth={1.75} />
+                                  <AlertCircle className="size-3.5" strokeWidth={1.75} />
                                   已达上限截断 ({tel.finishReason})
                                 </span>
                               )}
                               {tel.effort && (
                                 <span className="text-muted-foreground inline-flex items-center gap-1 rounded-md border border-black/[0.06] bg-black/[0.025] px-2 py-0.5 font-mono text-[10.5px] dark:border-white/[0.07] dark:bg-white/[0.04]">
-                                  <Brain className="size-3 text-[#0071E3] dark:text-[#409CFF]" strokeWidth={1.75} />
+                                  <Brain className="size-3.5 text-[#0071E3] dark:text-[#409CFF]" strokeWidth={1.75} />
                                   {tel.effort}
                                 </span>
                               )}
                             </>
                           )}
 
-                          <div className="ml-auto flex shrink-0 items-center gap-1">
+                          <div className="ml-auto flex max-w-full min-w-0 flex-wrap items-center justify-end gap-1">
                             {isLengthTruncated && turn.content && isLast && (
                               <button
                                 type="button"
@@ -1453,7 +1470,7 @@ export function PlaygroundPage() {
                                 }}
                                 className="inline-flex cursor-pointer items-center gap-1 rounded-md px-2 py-1 text-[#B25000] transition-all duration-150 hover:bg-[#FF9F0A]/[0.12] active:scale-[0.98] dark:text-[#FFD60A] dark:hover:bg-[#FF9F0A]/[0.18]"
                               >
-                                <RotateCcw className="size-3" strokeWidth={1.75} />
+                                <RotateCcw className="size-3.5" strokeWidth={1.75} />
                                 <span>调高至 {fmtInt(nextCap)} 重试</span>
                               </button>
                             )}
@@ -1464,9 +1481,9 @@ export function PlaygroundPage() {
                                 className="text-muted-foreground hover:text-foreground inline-flex cursor-pointer items-center gap-1 rounded-md px-2 py-1 transition-all duration-150 active:scale-[0.98] hover:bg-black/[0.05] dark:hover:bg-white/[0.07]"
                               >
                                 {copiedTurnId === turn.id ? (
-                                  <Check className="size-3 text-[#30D158]" strokeWidth={2} />
+                                  <Check className="size-3.5 text-[#30D158]" strokeWidth={1.75} />
                                 ) : (
-                                  <Copy className="size-3" strokeWidth={1.75} />
+                                  <Copy className="size-3.5" strokeWidth={1.75} />
                                 )}
                                 <span>复制</span>
                               </button>
@@ -1477,7 +1494,7 @@ export function PlaygroundPage() {
                                 onClick={() => retryLast()}
                                 className="text-muted-foreground hover:text-foreground inline-flex cursor-pointer items-center gap-1 rounded-md px-2 py-1 transition-all duration-150 active:scale-[0.98] hover:bg-black/[0.05] dark:hover:bg-white/[0.07]"
                               >
-                                <RotateCcw className="size-3" strokeWidth={1.75} />
+                                <RotateCcw className="size-3.5" strokeWidth={1.75} />
                                 <span>重试</span>
                               </button>
                             )}

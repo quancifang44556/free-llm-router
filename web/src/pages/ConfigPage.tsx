@@ -25,6 +25,7 @@ import {
 } from 'lucide-react'
 import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { toast } from 'sonner'
+import { useCopyFeedback } from '@/lib/useCopyFeedback'
 import { PageHeader } from '@/components/layout/PageHeader'
 import { AggregateOrderCard } from '@/components/AggregateOrderCard'
 import { GatewayMiddlewareCard } from '@/components/GatewayMiddlewareCard'
@@ -67,8 +68,10 @@ async function copyText(text: string, ok = '已复制') {
   try {
     await navigator.clipboard.writeText(text)
     toast.success(ok)
+    return true
   } catch {
     toast.error('复制失败，请手动选择复制')
+    return false
   }
 }
 
@@ -94,7 +97,7 @@ interface SearchableCardItem {
   id: string
   group: GroupId
   keywords: string
-  render: () => ReactNode
+  content: ReactNode
 }
 
 export function ConfigPage() {
@@ -109,87 +112,88 @@ export function ConfigPage() {
     setSearch('')
   }, [group])
 
+  const kw = search.trim().toLowerCase()
+  const isSearching = kw.length > 0
+  // 跨组搜索同时展示多张表单，保留一个返回分组的主操作。
+  const actionVariant = isSearching ? 'outline' : 'default'
   const items: SearchableCardItem[] = useMemo(
     () => [
       {
         id: 'connect-guide',
         group: 'connect',
         keywords: '快速接入 接入指南 base url 主密钥 api_key curl claude code messages anthropic openai python env 环境变量 dsh reasoningEfforts x-flr-account mcp 媒体 语音',
-        render: () => <ConnectCard />,
+        content: <ConnectCard actionVariant={actionVariant} />,
       },
       {
         id: 'balance-summary',
         group: 'connect',
         keywords: '额度查询 余额汇总 balance-summary /v1/balance-summary 积分 临期积分 状态栏 小组件 只读 子密钥',
-        render: () => <BalanceSummaryCard />,
+        content: <BalanceSummaryCard />,
       },
       {
         id: 'routing-strategy',
         group: 'routing',
         keywords:
           '路由与调度 选号策略 临期优先 轮询 随机 速率平滑 上限保留 expiry roundrobin random pace ceiling ceilingPct paceWindowHours 配额 水位 失败换号 maxRetries 限流冷却 softCooldownSeconds 流式截断自动续写 悬停救援 autoContinuation',
-        render: () => <RoutingCard />,
+        content: <RoutingCard actionVariant={actionVariant} />,
       },
       {
         id: 'aggregate-order',
         group: 'routing',
         keywords: '聚合排序 aggregate 免费优先 1214 1017 候选顺序 优先级 自定义排序 消耗 1亿 token 积分预估',
-        render: () => <AggregateOrderCard />,
+        content: <AggregateOrderCard />,
       },
       {
         id: 'unified-models',
         group: 'routing',
         keywords: '统一模型映射 出口感知别名 unified-models alias 别名 映射 claude sonnet opus deepseek glm buddy workbuddy codearts modelscope 国内版 国际版',
-        render: () => <UnifiedModelsCard />,
+        content: <UnifiedModelsCard />,
       },
       {
         id: 'gateway-middleware',
         group: 'routing',
         keywords: '网关中间件 规则化中间件流水线 hook pipeline history-trim 上下文瘦身 param-override 参数覆写 system-prompt 系统提示词 think-tags 思考标签 reasoning_content swap-detect 暗中偷换模型 监测 白名单 hy4.1-flash',
-        render: () => <GatewayMiddlewareCard />,
+        content: <GatewayMiddlewareCard />,
       },
       {
         id: 'automation-schedule',
         group: 'automation',
         keywords: '定时自动化 自动签到 每日任务 autoTaskCron 国内福利随机错峰排程 错峰 窗口 cnTaskJitter 08:00 10:00 猫猫旅行 签到 自动续期登录凭据 autoRefreshCredential',
-        render: () => <AutomationScheduleCard />,
+        content: <AutomationScheduleCard actionVariant={actionVariant} />,
       },
       {
         id: 'safety-antiban',
         group: 'automation',
         keywords: '防封 风控规避 会话链 sessionTrace b3 x-conversation 模型级冷却 modelCooldownEnabled 单请求消息数上限 上下文裁剪 maxContextMessages 消耗熔断 burnRate qps 限速 随机抖动 rateJitterMs',
-        render: () => <SafetyCard />,
+        content: <SafetyCard />,
       },
       {
         id: 'cors-security',
         group: 'security',
         keywords: '数据面跨域 cors 跨域 白名单 origins 允许来源 浏览器 CORS_ORIGINS',
-        render: () => <CorsCard />,
+        content: <CorsCard actionVariant={actionVariant} />,
       },
       {
         id: 'permanent-locks',
         group: 'security',
         keywords: '永久积分锁 锁 积分保留线 0倍率 免费模型 豁免 permanent-locks 保护',
-        render: () => <LocksCard />,
+        content: <LocksCard />,
       },
       {
         id: 'system-update',
         group: 'status',
         keywords: '系统更新 自动更新 手动更新 升级 回滚 版本 release 检查更新 自更新',
-        render: () => <SystemUpdateCard />,
+        content: <SystemUpdateCard actionVariant={actionVariant} />,
       },
       {
         id: 'runtime-status',
         group: 'status',
         keywords: '运行状态 维护 waf 出口 ip 拦截 解除 冷却 清空 解冻 凭据 加密 备份 迁移 CREDENTIAL_KEY',
-        render: () => <StatusCard />,
+        content: <StatusCard />,
       },
     ],
-    [],
+    [actionVariant],
   )
-
-  const kw = search.trim().toLowerCase()
-  const isSearching = kw.length > 0
 
   const matchedByGroup = useMemo(() => {
     if (!isSearching) {
@@ -217,7 +221,7 @@ export function ConfigPage() {
         title="配置"
         description="客户端接入方式、统一模型路由、防封自动化与安全维护。"
         actions={
-          <div className="relative w-full sm:w-72">
+          <div className="relative w-full min-w-0 sm:w-72">
             <Search className="text-muted-foreground pointer-events-none absolute top-1/2 left-3 size-4 -translate-y-1/2" strokeWidth={1.75} />
             <Input
               type="search"
@@ -310,10 +314,10 @@ export function ConfigPage() {
           {isSearching && (
             <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-black/[0.06] bg-white/70 px-4 py-2.5 text-xs dark:border-white/[0.07] dark:bg-[#121215]/70">
               <span className="text-muted-foreground">
-                跨全部分组搜索「<span className="text-foreground font-medium">{search.trim()}</span>」，共命中{' '}
+                跨全部分组搜索「<span className="text-foreground font-medium break-words [overflow-wrap:anywhere]">{search.trim()}</span>」，共命中{' '}
                 <span className="text-foreground tabular font-semibold">{fmtInt(totalMatches)}</span> 项配置卡
               </span>
-              <Button variant="ghost" size="sm" className="h-7 px-2.5 text-xs" onClick={() => setSearch('')}>
+              <Button size="sm" className="h-7 px-2.5 text-xs" onClick={() => setSearch('')}>
                 返回分组视图
               </Button>
             </div>
@@ -341,7 +345,7 @@ export function ConfigPage() {
                 )}
                 {cards.map((c) => (
                   <div key={c.id} className="min-w-0">
-                    {c.render()}
+                    {c.content}
                   </div>
                 ))}
               </section>
@@ -371,16 +375,18 @@ function Head({ icon, title, desc, action }: { icon: ReactNode; title: string; d
           {desc && <CardDescription className="mt-1 leading-relaxed break-words [overflow-wrap:anywhere]">{desc}</CardDescription>}
         </div>
       </div>
-      {action && <div className="flex shrink-0 flex-wrap items-center justify-end gap-2 sm:justify-start">{action}</div>}
+      {action && <div className="flex max-w-full min-w-0 flex-wrap items-center justify-end gap-2 sm:justify-start">{action}</div>}
     </CardHeader>
   )
 }
 
 // ── 1. 快速接入：接入指南 ──
 
+type ActionProps = { actionVariant: 'default' | 'outline' }
+
 type Snippet = 'curl' | 'claude' | 'python' | 'env' | 'dsh'
 
-function ConnectCard() {
+function ConnectCard({ actionVariant }: ActionProps) {
   const [show, setShow] = useState(false)
   const [snippet, setSnippet] = useState<Snippet>('curl')
   const key = auth.get()
@@ -433,11 +439,10 @@ ANTHROPIC_API_KEY=${k}`
         <Field
           label="主密钥"
           value={show ? key : masked}
-          mono
-          capsule={!show}
+          keyVisible={show}
           onCopy={() => copyText(key, '已复制主密钥')}
           extra={
-            <Button variant="ghost" size="icon-sm" onClick={() => setShow((v) => !v)} aria-label={show ? '隐藏' : '显示'}>
+            <Button variant="ghost" size="icon-sm" onClick={() => setShow((v) => !v)} aria-label={show ? '隐藏主密钥' : '显示主密钥'} title={show ? '隐藏主密钥' : '显示主密钥'}>
               {show ? <EyeOff strokeWidth={1.75} /> : <Eye strokeWidth={1.75} />}
             </Button>
           }
@@ -457,11 +462,11 @@ ANTHROPIC_API_KEY=${k}`
                 { value: 'dsh', label: 'DSH' },
               ]}
             />
-            <Button variant="ghost" size="sm" onClick={() => copyText(code.replaceAll('YOUR_API_KEY', key), '已复制（含真实密钥）')}>
+            <Button variant={actionVariant} size="sm" onClick={() => copyText(code.replaceAll('YOUR_API_KEY', key), '已复制（含真实密钥）')}>
               <Copy strokeWidth={1.75} /> 复制
             </Button>
           </div>
-          <pre className={cn('bg-muted/70 max-w-full overflow-x-auto rounded-lg px-3.5 py-3 font-mono text-[12px] leading-relaxed sm:px-4', snippet === 'dsh' && 'max-h-96 overflow-y-auto')}>{code}</pre>
+          <pre className={cn('bg-muted/70 max-w-full min-w-0 overflow-x-auto overscroll-x-contain rounded-lg px-3.5 py-3 font-mono text-[12px] leading-relaxed whitespace-pre-wrap break-all sm:px-4 sm:whitespace-pre sm:break-normal', snippet === 'dsh' && 'max-h-96 overflow-y-auto')}>{code}</pre>
           {snippet === 'dsh' && (
             <p className="text-muted-foreground mt-2 text-[12.5px] leading-relaxed break-words">
               DSH 只给配置里声明了 <code className="font-mono break-all">reasoningEfforts</code> 的模型开「推理努力」，否则在本地直接报「不支持推理努力」。
@@ -471,29 +476,29 @@ ANTHROPIC_API_KEY=${k}`
             </p>
           )}
         </div>
-        <ul className="text-muted-foreground space-y-1.5 pt-1 text-[12.5px] leading-relaxed break-words [overflow-wrap:anywhere]">
+        <ul className="text-muted-foreground space-y-1.5 pt-1 text-[12.5px] leading-relaxed break-words">
           <li>
-            <span className="text-foreground font-medium">模型怎么填：</span>
+            <span className="text-foreground font-medium whitespace-nowrap">模型怎么填：</span>
             <code className="font-mono break-all">aggregate/auto</code> 自动挑可用的模型；
             <code className="font-mono break-all">aggregate/&lt;模型&gt;</code> 在所有家里找同一个模型；
             <code className="font-mono break-all">&lt;供应商&gt;/&lt;模型&gt;</code> 只走这一家。完整列表见「模型」页。
           </li>
           <li>
-            <span className="text-foreground font-medium">双协议鉴权：</span>
+            <span className="text-foreground font-medium whitespace-nowrap">双协议鉴权：</span>
             <span>数据面同时接受 Bearer 与 x-api-key 请求头（主密钥与子密钥均支持）。</span>
           </li>
           <li>
-            <span className="text-foreground font-medium">媒体、语音与检索端点：</span>
-            <code className="font-mono break-all">/v1/images/generations</code>、
-            <code className="font-mono break-all">/v1/videos/generations</code>、
-            <code className="font-mono break-all">/v1/audio/speech</code>、
-            <code className="font-mono break-all">/v1/audio/transcriptions</code>、
-            <code className="font-mono break-all">/v1/3d/generations</code>、
-            <code className="font-mono break-all">/v1/tools/search</code>、
-            <code className="font-mono break-all">/mcp</code>。
+            <span className="text-foreground font-medium whitespace-nowrap">媒体与检索端点：</span>
+            <code className="font-mono break-words [overflow-wrap:anywhere]">/v1/images/generations</code>、
+            <code className="font-mono break-words [overflow-wrap:anywhere]">/v1/videos/generations</code>、
+            <code className="font-mono break-words [overflow-wrap:anywhere]">/v1/audio/speech</code>、
+            <code className="font-mono break-words [overflow-wrap:anywhere]">/v1/audio/transcriptions</code>、
+            <code className="font-mono break-words [overflow-wrap:anywhere]">/v1/3d/generations</code>、
+            <code className="font-mono break-words [overflow-wrap:anywhere]">/v1/tools/search</code>、
+            <code className="font-mono break-words [overflow-wrap:anywhere]">/mcp</code>。
           </li>
           <li>
-            <span className="text-foreground font-medium">临时指定账号：</span>
+            <span className="text-foreground font-medium whitespace-nowrap">临时指定账号：</span>
             请求头加 <code className="font-mono break-all">X-FLR-Account: &lt;uid&gt;</code>
             ，只对这一次请求生效，且不换号。
           </li>
@@ -527,7 +532,7 @@ function BalanceSummaryCard() {
               <Copy strokeWidth={1.75} /> 复制命令
             </Button>
           </div>
-          <pre className="bg-muted/70 max-w-full overflow-x-auto rounded-lg px-3.5 py-3 font-mono text-[12px] leading-relaxed sm:px-4">{curlPreview}</pre>
+          <pre className="bg-muted/70 max-w-full min-w-0 overflow-x-auto overscroll-x-contain rounded-lg px-3.5 py-3 font-mono text-[12px] leading-relaxed whitespace-pre-wrap break-all sm:px-4 sm:whitespace-pre sm:break-normal">{curlPreview}</pre>
         </div>
         <ul className="text-muted-foreground space-y-1 pt-0.5 text-[12.5px] leading-relaxed break-words [overflow-wrap:anywhere]">
           <li>
@@ -547,31 +552,27 @@ function BalanceSummaryCard() {
 function Field({
   label,
   value,
-  mono = true,
-  capsule = false,
+  keyVisible,
   onCopy,
   extra,
   hint,
 }: {
   label: string
   value: string
-  mono?: boolean
-  capsule?: boolean
-  onCopy: () => void
+  keyVisible?: boolean
+  onCopy: () => Promise<boolean>
   extra?: ReactNode
   hint?: string
 }) {
-  const [copied, setCopied] = useState(false)
-  const handleCopy = () => {
-    onCopy()
-    setCopied(true)
-    window.setTimeout(() => setCopied(false), 1800)
+  const [copied, setCopied] = useCopyFeedback(false)
+  const handleCopy = async () => {
+    if (await onCopy()) setCopied(true)
   }
   return (
     <div className="min-w-0">
       <div className="text-muted-foreground mb-1 text-xs">{label}</div>
       <div className="flex min-w-0 items-center gap-1 rounded-lg border py-1 pr-1 pl-3">
-        {capsule ? (
+        {keyVisible === false ? (
           <div className="min-w-0 flex-1 py-0.5">
             <button
               type="button"
@@ -579,23 +580,31 @@ function Field({
               title={`点击复制${label}`}
               className="inline-flex max-w-full cursor-pointer items-center gap-1.5 rounded-md bg-zinc-100 px-2 py-0.5 font-mono text-[11px] text-foreground transition-colors hover:bg-zinc-200/75 active:scale-[0.98] dark:bg-white/[0.05] dark:hover:bg-white/[0.09]"
             >
-              <span className="truncate">{value}</span>
+              <span className="min-w-0 truncate" title={value}>{value}</span>
               {copied ? (
-                <Check className="size-3.5 shrink-0 text-[#30D158]" strokeWidth={2} />
+                <Check className="size-3.5 shrink-0 text-[#30D158]" strokeWidth={1.75} />
               ) : (
                 <Copy className="text-muted-foreground size-3.5 shrink-0" strokeWidth={1.75} />
               )}
             </button>
           </div>
         ) : (
-          <span className={cn('min-w-0 flex-1 py-0.5 text-[12.5px] leading-snug break-all sm:text-[13px]', mono && 'font-mono')}>
+          <span
+            title={value}
+            className={cn(
+              'min-w-0 flex-1 py-0.5 font-mono text-[12.5px] leading-snug sm:text-[13px]',
+              keyVisible ? 'truncate' : 'break-words [overflow-wrap:anywhere]',
+            )}
+          >
             {value}
           </span>
         )}
         {extra}
-        <Button variant="ghost" size="icon-sm" className="shrink-0" onClick={handleCopy} aria-label={`复制${label}`}>
-          {copied ? <Check className="text-[#30D158]" strokeWidth={2} /> : <Copy strokeWidth={1.75} />}
-        </Button>
+        {keyVisible !== false && (
+          <Button variant="ghost" size="icon-sm" className="shrink-0" onClick={handleCopy} aria-label={`复制${label}`} title={`复制${label}`}>
+            {copied ? <Check className="text-[#30D158]" strokeWidth={1.75} /> : <Copy strokeWidth={1.75} />}
+          </Button>
+        )}
       </div>
       {hint && <div className="text-muted-foreground mt-1 text-[11.5px] leading-relaxed break-words">{hint}</div>}
     </div>
@@ -643,7 +652,7 @@ function parseFallbackMap(text: string): Record<string, string[]> {
   return out
 }
 
-function RoutingCard() {
+function RoutingCard({ actionVariant }: ActionProps) {
   const q = useRoutingConfig()
   const save = useSaveRouting()
   const [form, setForm] = useState<RoutingConfig | null>(null)
@@ -720,6 +729,7 @@ function RoutingCard() {
                 </Button>
               )}
               <Button
+                variant={actionVariant}
                 size="sm"
                 disabled={!dirty || !retriesOk || !softOk || !activeStrategyParamsOk || save.isPending}
                 onClick={() =>
@@ -759,7 +769,7 @@ function RoutingCard() {
                   aria-checked={form.strategy === s.value}
                   onClick={() => set('strategy', s.value)}
                   className={cn(
-                    'cursor-pointer rounded-xl border px-3.5 py-3 text-left transition-all active:scale-[0.99]',
+                    'cursor-pointer rounded-xl border px-3.5 py-3 text-left transition-all active:scale-[0.98]',
                     form.strategy === s.value ? 'border-primary bg-primary/[0.05] ring-primary/20 ring-2' : 'hover:bg-muted/60',
                   )}
                 >
@@ -983,6 +993,7 @@ function UnifiedModelsCard() {
               )}
               <Button
                 size="sm"
+                variant="outline"
                 disabled={!dirty || !!validationError || save.isPending}
                 onClick={() => normalizedDraft && save.mutate(normalizedDraft)}
               >
@@ -1131,7 +1142,7 @@ function UnifiedModelsCard() {
 
 // ── 3. 自动化与防封：定时福利错峰排程与续期 ──
 
-function AutomationScheduleCard() {
+function AutomationScheduleCard({ actionVariant }: ActionProps) {
   const q = useRoutingConfig()
   const save = useSaveRouting()
   const [form, setForm] = useState<RoutingConfig | null>(null)
@@ -1172,6 +1183,7 @@ function AutomationScheduleCard() {
                 </Button>
               )}
               <Button
+                variant={actionVariant}
                 size="sm"
                 disabled={!dirty || save.isPending}
                 onClick={() =>
@@ -1325,7 +1337,7 @@ function SafetyCard() {
                   还原
                 </Button>
               )}
-              <Button size="sm" disabled={!dirty || !allOk || save.isPending} onClick={() => form && save.mutate(form)}>
+              <Button variant="outline" size="sm" disabled={!dirty || !allOk || save.isPending} onClick={() => form && save.mutate(form)}>
                 {save.isPending ? '保存中…' : '保存'}
               </Button>
             </>
@@ -1437,7 +1449,7 @@ function SafetyCard() {
 
 // ── 4. 安全与跨域：数据面 CORS ──
 
-function CorsCard() {
+function CorsCard({ actionVariant }: ActionProps) {
   const q = useCorsConfig()
   const save = useSaveCorsConfig()
   const [enabled, setEnabled] = useState(false)
@@ -1472,6 +1484,7 @@ function CorsCard() {
         action={
           q.data && dirty ? (
             <Button
+              variant={actionVariant}
               size="sm"
               disabled={save.isPending}
               onClick={() => save.mutate({ enabled, origins: originsText })}
@@ -1500,6 +1513,7 @@ function CorsCard() {
               <Input
                 value={originsText}
                 onChange={(e) => setOriginsText(e.target.value)}
+                aria-label="允许跨域的来源"
                 placeholder="例如：https://app.example.com, http://localhost:3000 或 *"
                 className="font-mono text-[12.5px]"
               />
@@ -1507,7 +1521,7 @@ function CorsCard() {
             {q.data.source === 'runtime' && (
               <button
                 type="button"
-                className="text-muted-foreground hover:text-foreground cursor-pointer text-left text-xs break-all underline decoration-dotted"
+                className="text-muted-foreground hover:text-foreground cursor-pointer text-left text-xs break-words [overflow-wrap:anywhere] underline decoration-dotted"
                 disabled={save.isPending}
                 onClick={() => save.mutate({ resetToEnv: true })}
               >
@@ -1561,7 +1575,7 @@ function LocksCard() {
                 <div key={p.id} className="flex min-w-0 items-center gap-2.5 px-3.5 py-2.5 sm:gap-3">
                   <ProviderAvatar id={p.id} name={p.name} size="sm" />
                   <div className="min-w-0 flex-1">
-                    <div className="truncate text-[13px] font-medium">{p.name}</div>
+                    <div className="min-w-0 truncate text-[13px] font-medium" title={p.name}>{p.name}</div>
                     <div className="text-muted-foreground text-[11.5px] leading-snug break-words">
                       {on
                         ? '已锁定，永久积分受保护（0 倍率免费模型豁免）'
@@ -1618,7 +1632,7 @@ function StatusCard() {
     <Card className="min-w-0 overflow-hidden">
       <Head icon={<Gauge strokeWidth={1.75} />} title="运行状态与维护" desc="实时观测池内账号健康度、出口 IP 拦截状态与冷却清理。" />
       <div className="min-w-0 space-y-3 px-4 pb-5 sm:px-5">
-        <div className="grid grid-cols-3 divide-x rounded-xl border">
+        <div className="grid min-w-0 grid-cols-3 divide-x rounded-xl border">
           {[
             ['账号', c?.total],
             ['可用', c?.healthy],

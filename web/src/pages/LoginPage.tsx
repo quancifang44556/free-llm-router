@@ -40,7 +40,7 @@ export function LoginPage({ onLogin }: { onLogin: () => void }) {
           <div className="flex min-w-0 items-center justify-between gap-2.5">
             <div className="flex min-w-0 items-center gap-2.5">
               <div className="flex size-10 shrink-0 items-center justify-center rounded-xl bg-[#0071E3] text-white shadow-[inset_0_1px_0_rgba(255,255,255,0.28),0_2px_8px_rgba(0,113,227,0.28)] dark:bg-[#0A84FF]">
-                <Route className="size-5" strokeWidth={1.75} />
+                <Route className="size-4" strokeWidth={1.75} />
               </div>
               <div className="min-w-0">
                 <div className="truncate text-sm font-semibold tracking-tight">free-llm-router</div>

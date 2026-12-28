@@ -56,7 +56,7 @@
  * @module src/gateway/zero-output.ts
  */
 
-import { detectErrorFrame } from './stream.js'
+import { cancelAfterError, chatFrames, detectErrorFrame, SseParser, StreamReader, type SseFrame } from './sse-core.js'
 
 /**
  * 目标级冷却时长：10 分钟。
@@ -206,13 +206,19 @@ export function declaresLengthTruncation(frame: unknown): boolean {
  * 「判定时的快照」与后续状态共享同一个对象，排查时读到脏值。
  */
 export function noteUpstreamFrame(probe: ZeroOutputProbe, frame: unknown): ZeroOutputProbe {
-  const next: ZeroOutputProbe = { ...probe, frames: probe.frames + 1 }
-  if (producedVisibleOutput(frame)) next.sawOutput = true
-  if (declaresLengthTruncation(frame)) next.sawLength = true
-  if (frame !== null && typeof frame === 'object' && detectErrorFrame(frame as Record<string, unknown>) !== undefined) {
-    next.sawError = true
+  const error = frame !== null && typeof frame === 'object'
+    && detectErrorFrame(frame as Record<string, unknown>) !== undefined
+  return recordFrame(probe, frame, error)
+}
+
+function recordFrame(probe: ZeroOutputProbe, frame: unknown, error: boolean): ZeroOutputProbe {
+  return {
+    ...probe,
+    frames: probe.frames + 1,
+    sawOutput: probe.sawOutput || producedVisibleOutput(frame),
+    sawLength: probe.sawLength || declaresLengthTruncation(frame),
+    sawError: probe.sawError || error,
   }
-  return next
 }
 
 /**
@@ -245,6 +251,8 @@ export interface ZeroOutputScreen {
   hit: boolean
 }
 
+type ReplayTail = StreamReader | { error: unknown } | 'eof'
+
 /**
  * 把「已缓冲的前缀 + 剩余的上游流」还原成一条完整的流。
  *
@@ -252,38 +260,28 @@ export interface ZeroOutputScreen {
  * 再继续从原 reader 读。**不得**重新编码/切片 —— 上游可能把一个多字节字符
  * 或一帧 JSON 拆在两个 chunk 里。
  */
-function replayStream(
-  prefix: Uint8Array[],
-  reader: ReadableStreamDefaultReader<Uint8Array>,
-  ended: boolean,
-): ReadableStream<Uint8Array> {
+function replayStream(prefix: Uint8Array[], tail: ReplayTail): ReadableStream<Uint8Array> {
   let index = 0
-  let released = ended
+  let cancelled = false
   return new ReadableStream<Uint8Array>({
     async pull(controller) {
       if (index < prefix.length) {
         controller.enqueue(prefix[index++]!)
         return
       }
-      if (ended) {
+      if (tail === 'eof') {
         controller.close()
         return
       }
-      const { done, value } = await reader.read()
-      if (done) {
-        released = true
-        controller.close()
-        return
-      }
-      if (value !== undefined) controller.enqueue(value)
+      if ('error' in tail) throw tail.error
+      const result = await tail.read()
+      if (cancelled) return
+      if (result.done) controller.close()
+      else controller.enqueue(result.value)
     },
-    async cancel(reason) {
-      if (released) return
-      try {
-        await reader.cancel(reason)
-      } catch {
-        // 上游已关闭：忽略
-      }
+    cancel(reason) {
+      cancelled = true
+      if (tail instanceof StreamReader) return tail.cancel(reason)
     },
   })
 }
@@ -321,88 +319,67 @@ export async function screenZeroOutputStream(
   const maxBytes = options?.maxBytes ?? ZERO_OUTPUT_PEEK_MAX_BYTES
   const maxFrames = options?.maxFrames ?? ZERO_OUTPUT_PEEK_MAX_FRAMES
 
-  const reader = body.getReader()
-  const decoder = new TextDecoder()
-  const prefix: Uint8Array[] = []
-  let bytes = 0
-  let text = ''
   let probe = emptyZeroOutputProbe()
-  let decided = false
-  let ended = false
-
-  /** 处理一行（可能来自分帧，也可能是 EOF 时的残余）。 */
-  const consumeLine = (line: string): void => {
-    const trimmed = line.trim()
-    if (trimmed === '') return
-    if (trimmed === 'data: [DONE]' || trimmed === 'data:[DONE]') {
-      probe = { ...probe, sawDone: true }
-      return
-    }
-    // ⚠️ 必须容忍 `data:` **不带空格**（本项目实测过的真实形态：
-    // codearts 经华为 APIG 回的 `data:{"error_code":...}`）。
-    // 也容忍整段就是一个裸 JSON（部分上游在 HTTP 200 下直接回 JSON）。
-    // 其余（`event:` / `id:` / 以 `:` 开头的心跳）一律忽略。
-    const payload = (trimmed.startsWith('data:') ? trimmed.slice(5) : trimmed).trim()
-    if (!payload.startsWith('{')) return
-    let parsed: unknown
-    try {
-      parsed = JSON.parse(payload)
-    } catch {
-      // ⚠️ 分包可能把一帧 JSON 截断（`peekStreamForError` 的注释记录过这条）。
-      // 解析失败**不得**据此判定，直接当作「未知帧」放过（保守方向）。
-      return
-    }
-    probe = noteUpstreamFrame(probe, parsed)
+  if (isCancelled()) {
+    return { stream: body, probe: { ...probe, sawAborted: true }, decided: false, hit: false }
   }
 
+  const reader = new StreamReader(body)
+  const parser = new SseParser()
+  const prefix: Uint8Array[] = []
+  let tail: ReplayTail = reader
+  let bytes = 0
+  let decided = false
+
   try {
-    for (;;) {
-      const { done, value } = await reader.read()
-      if (done) {
-        ended = true
+    while (bytes < maxBytes && probe.frames < maxFrames) {
+      let result: ReadableStreamReadResult<Uint8Array>
+      try {
+        result = await reader.read()
+      } catch (error) {
+        // 锁已经释放。先交还预读字节，再向下游重抛原始读错误。
+        tail = { error }
+        probe.sawAborted = isCancelled()
         break
       }
-      if (value === undefined) continue
-      prefix.push(value)
-      bytes += value.byteLength
-      text += decoder.decode(value, { stream: true })
 
-      let start = 0
-      let nl = text.indexOf('\n', start)
-      while (nl >= 0) {
-        consumeLine(text.slice(start, nl))
-        start = nl + 1
-        nl = text.indexOf('\n', start)
+      let events: Iterable<SseFrame>
+      if (result.done) {
+        tail = 'eof'
+        events = parser.finish()
+      } else {
+        // 仅解析预算内的字节，回放始终保留完整的原始块。预算边界不是 EOF。
+        prefix.push(result.value)
+        const remaining = maxBytes - bytes
+        events = parser.push(result.value.byteLength > remaining ? result.value.subarray(0, remaining) : result.value)
+        bytes += result.value.byteLength
       }
-      text = start > 0 ? text.slice(start) : text
 
-      // 三个收手条件：已能定论 / 已看到内容 / 超预算
-      if (probe.sawLength || probe.sawOutput || probe.sawError) {
+      for (const frame of chatFrames(events)) {
+        if (frame.kind === 'done') {
+          probe.sawDone = true
+          break
+        }
+        probe = recordFrame(probe, frame.chunk, frame.kind === 'error')
+        if (probe.frames >= maxFrames) break
+      }
+
+      if (isCancelled()) {
+        probe.sawAborted = true
+        break
+      }
+      if (result.done || probe.sawDone || probe.sawLength || probe.sawOutput || probe.sawError) {
         decided = true
         break
       }
-      if (bytes >= maxBytes || probe.frames >= maxFrames) break
     }
-
-    // EOF 时残余可能是一整段裸 JSON（无换行）或最后一帧
-    if (ended && !decided) {
-      const tail = (text + decoder.decode()).trim()
-      if (tail !== '') consumeLine(tail)
-      decided = true
-    }
-  } catch {
-    // 读取中断（上游掉线 / 客户端取消）：判定不可信，原样放行剩余部分
-    decided = false
-  }
-
-  if (isCancelled()) {
-    // ⚠️ 用户点停止不算失败：不改道、不冷却（项目为此踩过坑）
-    probe = { ...probe, sawAborted: true }
-    decided = false
+  } catch (error) {
+    await cancelAfterError(reader, error)
+    throw error
   }
 
   return {
-    stream: replayStream(prefix, reader, ended),
+    stream: replayStream(prefix, tail),
     probe,
     decided,
     hit: decided && isZeroOutputWallHit(probe),

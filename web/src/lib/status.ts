@@ -15,7 +15,7 @@ export type AccountStatus =
 /**
  * 账号状态判定。
  *
- * ⚠️ **必须与后端 `healthy()` 的维度对齐**，且区分：
+ * 注意：**必须与后端 `healthy()` 的维度对齐**，且区分：
  * - `disabled`：用户手动停用；
  * - `relogin`（`needsRelogin`）：凭据过期需重登（纳入异常筛选，重登或导入后自动恢复，不混同于手动停用）；
  * - `credit_exhausted`（`until > now && coolKind === 'hard'`）：当日免费额度耗尽（次日 04:00 恢复）。
@@ -46,7 +46,7 @@ export const STATUS_META: Record<AccountStatus, { label: string; tone: Tone }> =
 /**
  * 「还要等多久」：把剩余时长压成一句话，给「恢复（还剩 7 分钟）」用。
  *
- * ⚠️ 本文件会被后端单测在无 `web/node_modules` 环境下直接 import，故**只能有 `import type`**。
+ * 注意：本文件会被后端单测在无 `web/node_modules` 环境下直接 import，故**只能有 `import type`**。
  */
 export function fmtRemaining(until: number, now = Date.now()): string {
   if (!until || until <= now) return ''

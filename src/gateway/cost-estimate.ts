@@ -50,6 +50,11 @@ function finiteNonNegative(value: unknown): number | undefined {
   return value
 }
 
+/** 调用方已校验三个操作数。免费时避免先求和溢出，也统一 -0。 */
+function costAmount(input: number, output: number, factor: number): number {
+  return factor === 0 ? 0 : (input + output) * factor
+}
+
 /**
  * 估算一次/一段用量的相对费用。
  *
@@ -90,8 +95,7 @@ export function estimateCost(usage: CostUsage, priceFactor: number | undefined):
     }
   }
 
-  const amount = (input + output) * factor
-  // 理论上不会溢出（都是有限数），但仍兜一层：Infinity 不能流到面板
+  const amount = costAmount(input, output, factor)
   if (!Number.isFinite(amount)) {
     return { amount: undefined, comparable: false, note: '估算结果溢出，无法给出可信数字' }
   }
@@ -132,31 +136,28 @@ export function summarizeCost(
   let entries = 0
   let skipped = 0
 
-  for (const row of rows) {
-    const est = estimateCost(row.usage, row.priceFactor)
-    const i = finiteNonNegative(row.usage?.input)
-    const o = finiteNonNegative(row.usage?.output)
-    if (est.amount === undefined || i === undefined || o === undefined) {
+  for (const { usage, priceFactor } of rows) {
+    const i = finiteNonNegative(usage?.input)
+    const o = finiteNonNegative(usage?.output)
+    const factor = finiteNonNegative(priceFactor)
+    if (i === undefined || o === undefined || factor === undefined) {
+      skipped += 1
+      continue
+    }
+    // 汇总不创建逐行的展示对象。无法表示的用量不计入，费用累计溢出则整组不可比。
+    const cost = costAmount(i, o, factor)
+    if (!Number.isFinite(cost) || !Number.isFinite(input + i) || !Number.isFinite(output + o)) {
       skipped += 1
       continue
     }
     input += i
     output += o
-    amount += est.amount
+    amount += cost
     entries += 1
   }
 
-  if (entries === 0) {
-    return { input: 0, output: 0, amount: undefined, comparable: false, entries: 0, skipped }
-  }
-  return {
-    input,
-    output,
-    amount: Number.isFinite(amount) ? amount : undefined,
-    comparable: true,
-    entries,
-    skipped,
-  }
+  const comparable = entries > 0 && Number.isFinite(amount)
+  return { input, output, amount: comparable ? amount : undefined, comparable, entries, skipped }
 }
 
 /** 单个模型的账本实测扣分速率样本。 */
@@ -228,7 +229,9 @@ export function estimateCreditsPer100MTokens(
     m.totalTokens >= MIN_MEASURED_TOKENS &&
     Number.isFinite(m.deltaCredits) &&
     m.deltaCredits > 0 &&
-    Number.isFinite(m.creditsPer100M)
+    Number.isFinite(m.creditsPer100M) && m.creditsPer100M >= 0 &&
+    Number.isFinite(m.windows) && m.windows > 0 &&
+    Number.isFinite(m.requests) && m.requests > 0
   ) {
     return {
       credits: m.creditsPer100M,
@@ -241,25 +244,30 @@ export function estimateCreditsPer100MTokens(
   if (factor !== undefined && factor > 0) {
     const unitRate = finiteNonNegative(input.measuredProviderUnitRate)
     if (unitRate !== undefined && unitRate > 0) {
+      const credits = unitRate * factor
+      if (!Number.isFinite(credits)) return undefined
       return {
-        credits: unitRate * factor,
+        credits,
         source: 'calibrated',
         note: `按同厂商实测 x1.0 基准（约 ${Math.round(unitRate).toLocaleString('zh-CN')} 分/亿）× 倍率 ${factor} 推算`,
       }
     }
 
     const providerKey = input.provider.trim().toLowerCase()
-    const ref = REFERENCE_UNIT_RATE_BY_PROVIDER[providerKey]
+    const ref = Object.hasOwn(REFERENCE_UNIT_RATE_BY_PROVIDER, providerKey)
+      ? REFERENCE_UNIT_RATE_BY_PROVIDER[providerKey] : undefined
+    const credits = (ref?.rate ?? GENERIC_REFERENCE_UNIT_RATE) * factor
+    if (!Number.isFinite(credits)) return undefined
     if (ref !== undefined) {
       return {
-        credits: ref.rate * factor,
+        credits,
         source: 'reference',
         note: `${ref.note}（参考 x1.0=${ref.rate.toLocaleString('zh-CN')} × ${factor}）`,
       }
     }
 
     return {
-      credits: GENERIC_REFERENCE_UNIT_RATE * factor,
+      credits,
       source: 'reference',
       note: `通用参考（各家积分单位不同，跑出扣分记录后自动校准；参考 x1.0=${GENERIC_REFERENCE_UNIT_RATE.toLocaleString('zh-CN')} × ${factor}）`,
     }

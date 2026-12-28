@@ -23,7 +23,8 @@
  *   提交 `06a401e`、`2827974`、`89c84fb`、`6c50888`）
  */
 
-import { detectErrorFrame, parseSseLine } from './stream.js'
+import { cancelAfterError, SseParser, StreamReader, type ChatFrame } from './sse-core.js'
+import { doneFrame, errorFrame } from './stream.js'
 
 // ─────────────────────────── 常量与提示词 ───────────────────────────
 
@@ -928,26 +929,18 @@ export function wrapContinuationStream(
   const explicitMaxTokens = extractExplicitMaxTokens(options.requestBody)
 
   const abortController = new AbortController()
-  if (options.signal !== undefined) {
-    if (options.signal.aborted) {
-      abortController.abort(options.signal.reason)
-    } else {
-      options.signal.addEventListener(
-        'abort',
-        () => abortController.abort(options.signal?.reason),
-        { once: true },
-      )
-    }
-  }
-
   const isClientAborted = (): boolean => abortController.signal.aborted
-
-  let activeReader: ReadableStreamDefaultReader<Uint8Array> | undefined
+  let activeReader = new StreamReader(initialStream)
+  let cancelled = false
+  const onAbort = (): void => {
+    abortController.abort(options.signal?.reason)
+    // 即使上游一直无数据，也必须唤醒挂起的 read()。
+    void cancelAfterError(activeReader, abortController.signal.reason)
+  }
 
   return new ReadableStream<Uint8Array>({
     async start(controller) {
       const encoder = new TextEncoder()
-      let currentStream: ReadableStream<Uint8Array> = initialStream
       let segmentIndex = 0
       let narrationRescuesUsed = 0
       let lastRescueTextLength: number | undefined
@@ -983,58 +976,55 @@ export function wrapContinuationStream(
       const openNextWithKeepalive = async (
         nextBody: Record<string, unknown>,
       ): Promise<ReadableStream<Uint8Array> | null> => {
-        let settled = false
-        const openPromise = options
-          .openNextSegment(nextBody, abortController.signal)
-          .then((res) => {
-            settled = true
-            return res
-          })
-          .catch((err: unknown) => {
-            settled = true
-            console.warn(
-              '[continuation] 续写段请求失败，按已有内容收尾：',
-              err instanceof Error ? err.message : String(err),
-            )
-            return null
-          })
-
-        while (!settled && !isClientAborted()) {
-          let timer: ReturnType<typeof setTimeout> | undefined
-          const tick = new Promise<'tick'>((resolve) => {
-            timer = setTimeout(() => resolve('tick'), keepaliveMs)
-          })
+        const signal = abortController.signal
+        const open = async (): Promise<ReadableStream<Uint8Array> | null> => {
           try {
-            const winner = await Promise.race([
-              openPromise.then((s) => ({ kind: 'done' as const, stream: s })),
-              tick.then(() => ({ kind: 'tick' as const })),
-            ])
-            if (winner.kind === 'done') {
-              return winner.stream
+            return await options.openNextSegment(nextBody, signal)
+          } catch (err) {
+            if (!signal.aborted) {
+              console.warn(
+                '[continuation] 续写段请求失败，按已有内容收尾：',
+                err instanceof Error ? err.message : String(err),
+              )
             }
-            if (emittedAnyData && !isClientAborted()) {
-              emitRaw(KEEPALIVE_FRAME)
-            }
-          } finally {
-            if (timer !== undefined) clearTimeout(timer)
+            return null
           }
         }
 
-        return isClientAborted() ? null : await openPromise
+        let stopWaiting: () => void
+        const aborted = new Promise<'aborted'>((resolve) => {
+          stopWaiting = () => resolve('aborted')
+          signal.addEventListener('abort', stopWaiting, { once: true })
+        })
+        const timer = setInterval(() => {
+          if (emittedAnyData && !signal.aborted) emitRaw(KEEPALIVE_FRAME)
+        }, keepaliveMs)
+        try {
+          const pending = open()
+          const result = await Promise.race([pending, aborted])
+          if (result !== 'aborted') return result
+          // 建连方可能不响应 signal。先停止心跳并退出，迟到的 body 仍需取消。
+          void pending.then((stream) => {
+            if (stream !== null) return cancelAfterError(stream, signal.reason)
+          })
+          return null
+        } finally {
+          clearInterval(timer)
+          signal.removeEventListener('abort', stopWaiting!)
+        }
       }
 
       try {
-        for (;;) {
-          const reader = currentStream.getReader()
-          activeReader = reader
-          const decoder = new TextDecoder()
-          let buffer = ''
+        if (options.signal?.aborted) onAbort()
+        else options.signal?.addEventListener('abort', onAbort, { once: true })
+        while (!isClientAborted()) {
+          const parser = new SseParser((line) => emitRaw(`${line}\n\n`))
           let segFinishReason: string | null = null
           let segSawDone = false
           let segCompletionTokens = 0
           let segReasoningTokens = 0
           let segLatestUsage: Record<string, unknown> | undefined
-          let tailPayloads: string[] = []
+          const tailPayloads: string[] = []
           let browserHold = ''
           let browserCompleteSeen = false
           let browserIncomplete = false
@@ -1107,47 +1097,18 @@ export function wrapContinuationStream(
             emitDataPayload(JSON.stringify(chunkFrame))
           }
 
-          const handleLine = (line: string): void => {
-            const trimmed = line.trim()
-            if (trimmed === '') return
-            if (trimmed.startsWith(':')) {
-              emitRaw(`${trimmed}\n\n`)
-              return
-            }
-
-            const parsedLine = parseSseLine(line)
-            if (parsedLine.kind === 'done') {
+          const handleFrame = (parsed: ChatFrame): void => {
+            if (parsed.kind === 'done') {
               segSawDone = true
               return
             }
-            if (parsedLine.kind === 'error') {
+            if (parsed.kind === 'error') {
               sawError = true
-              const errJson = JSON.stringify({
-                error: { message: parsedLine.error ?? '非预期 SSE 帧', type: 'upstream_error' },
-              })
-              emitDataPayload(errJson)
+              if (parsed.data !== undefined) emitDataPayload(parsed.data)
+              else emitRaw(errorFrame(parsed.error))
               return
             }
-            if (parsedLine.kind !== 'chunk' || parsedLine.data === undefined) return
-
-            let frame: Record<string, unknown>
-            try {
-              const obj = JSON.parse(parsedLine.data) as unknown
-              if (!isObject(obj)) {
-                emitDataPayload(parsedLine.data)
-                return
-              }
-              frame = obj
-            } catch {
-              emitDataPayload(parsedLine.data)
-              return
-            }
-
-            if (detectErrorFrame(frame) !== undefined) {
-              sawError = true
-              emitDataPayload(parsedLine.data)
-              return
-            }
+            const frame = parsed.chunk
 
             if (typeof frame.id === 'string' && frame.id !== '' && streamId === '') {
               streamId = frame.id
@@ -1254,7 +1215,7 @@ export function wrapContinuationStream(
               }
             }
 
-            const outPayload = rebuilt ? JSON.stringify(frame) : parsedLine.data
+            const outPayload = rebuilt ? JSON.stringify(frame) : parsed.data
 
             if (segFinishReason !== null) {
               if (frameFinish !== null || deltaNonEmpty) {
@@ -1280,32 +1241,10 @@ export function wrapContinuationStream(
             emitDataPayload(outPayload)
           }
 
-          try {
-            for (;;) {
-              const { done, value } = await reader.read()
-              if (done) break
-              if (value === undefined) continue
-              buffer += decoder.decode(value, { stream: true })
-              // ⚠️ 用指针下标推进，整块 chunk 消费完只 slice 一次（避免 O(n²) 字符串复制）
-              let start = 0
-              let nl = buffer.indexOf('\n', start)
-              while (nl >= 0) {
-                handleLine(buffer.slice(start, nl))
-                start = nl + 1
-                nl = buffer.indexOf('\n', start)
-              }
-              if (start > 0) buffer = buffer.slice(start)
-            }
-            const rest = (buffer + decoder.decode()).trim()
-            if (rest !== '') handleLine(rest)
-          } finally {
-            try {
-              reader.releaseLock()
-            } catch {
-              // 忽略
-            }
-            activeReader = undefined
+          while (await activeReader.readFrames(parser, handleFrame)) {
+            if (isClientAborted()) break
           }
+          if (isClientAborted() || sawError) break
 
           if (segLatestUsage !== undefined) {
             mergedUsage = mergeSegmentUsage(mergedUsage, segLatestUsage)
@@ -1324,8 +1263,6 @@ export function wrapContinuationStream(
               finishReason: segFinishReason,
               text: fullText,
               hasToolCalls: sawToolCalls,
-              hasError: sawError,
-              clientAborted: isClientAborted(),
               requestBody: options.requestBody,
               browserCompleteTried,
               segmentIndex,
@@ -1347,8 +1284,6 @@ export function wrapContinuationStream(
               finishReason: segFinishReason,
               text: fullText,
               hasToolCalls: sawToolCalls,
-              hasError: sawError,
-              clientAborted: isClientAborted(),
               requestBody: options.requestBody,
               narrationRescuesUsed,
               maxNarrationRescues: maxRescues,
@@ -1369,8 +1304,6 @@ export function wrapContinuationStream(
             const shouldCont = shouldContinueTruncated({
               finishReason: segFinishReason,
               hasToolCalls: sawToolCalls,
-              hasError: sawError,
-              clientAborted: isClientAborted(),
               textLength: fullText.length,
               reasoningLength: fullReasoning.length,
               ...(explicitMaxTokens !== undefined ? { maxTokens: explicitMaxTokens } : {}),
@@ -1406,17 +1339,19 @@ export function wrapContinuationStream(
               browserCompleteTried = true
             }
             const nextStream = await openNextWithKeepalive(nextBody)
+            if (isClientAborted()) {
+              if (nextStream !== null) await cancelAfterError(nextStream, abortController.signal.reason)
+              break
+            }
             if (nextStream !== null) {
+              activeReader = new StreamReader(nextStream)
               segmentIndex += 1
-              tailPayloads = []
-              suppressedBrowserDirectiveText = ''
               options.onSegmentSwitch?.({
                 kind: switchKind,
                 segmentIndex,
                 reason: switchReason,
                 textBytes: utf8ByteLength(fullText),
               })
-              currentStream = nextStream
               continue
             }
             // 换段请求失败：回退计数并按原段尾帧正常收尾
@@ -1452,23 +1387,23 @@ export function wrapContinuationStream(
             emitDataPayload(JSON.stringify(usageFrame))
           }
           if (segSawDone || emittedAnyData) {
-            emitRaw('data: [DONE]\n\n')
+            emitRaw(doneFrame())
           }
           break
         }
+        // 仅正常结束时关闭。读取失败须由 start 的拒绝传给下游，不能先发 EOF。
+        if (!cancelled) controller.close()
+      } catch (error) {
+        await cancelAfterError(activeReader, error)
+        throw error
       } finally {
-        controller.close()
+        options.signal?.removeEventListener('abort', onAbort)
       }
     },
     async cancel(reason) {
+      cancelled = true
       abortController.abort(reason)
-      if (activeReader !== undefined) {
-        try {
-          await activeReader.cancel(reason)
-        } catch {
-          // 忽略
-        }
-      }
+      await activeReader.cancel(reason)
     },
   })
 }

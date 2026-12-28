@@ -493,7 +493,7 @@ export function AggregateOrderCard({ embedded = false, onSaved }: AggregateOrder
                     )}
                     title={`aggregate/${g.key}${g.isBuiltin ? '（内置分组）' : '（自定义分组）'}`}
                   >
-                    <span className="max-w-[180px] truncate sm:max-w-[220px]">{g.name}</span>
+                    <span className="max-w-[180px] min-w-0 truncate sm:max-w-[220px]" title={g.name}>{g.name}</span>
                     <span
                       className={cn(
                         'shrink-0 font-sans text-[10.5px] tabular-nums',
@@ -506,7 +506,7 @@ export function AggregateOrderCard({ embedded = false, onSaved }: AggregateOrder
                 )
               })}
             </div>
-            <div className="flex min-w-0 shrink-0 flex-wrap items-center gap-1.5">
+            <div className="flex max-w-full min-w-0 flex-wrap items-center gap-1.5">
               {hiddenBuiltins.length > 0 && (
                 <Button
                   type="button"
@@ -543,10 +543,11 @@ export function AggregateOrderCard({ embedded = false, onSaved }: AggregateOrder
                   <Input
                     value={newKeyInput}
                     onChange={(e) => setNewKeyInput(e.target.value)}
+                    aria-label="分组 ID"
                     placeholder="例如：coding-ds"
                     className="h-9 font-mono text-[16px] sm:h-8 sm:text-xs"
                   />
-                  <div className="text-muted-foreground font-mono text-[10.5px] break-all">
+                  <div className="text-muted-foreground truncate font-mono text-[10.5px]" title={`aggregate/${normalizedPreview}`}>
                     调用名：aggregate/{normalizedPreview || '...'}
                   </div>
                 </div>
@@ -555,6 +556,7 @@ export function AggregateOrderCard({ embedded = false, onSaved }: AggregateOrder
                   <Input
                     value={newNameInput}
                     onChange={(e) => setNewNameInput(e.target.value)}
+                    aria-label="展示名称"
                     placeholder="例如：编码主力 DeepSeek"
                     className="h-9 text-[16px] sm:h-8 sm:text-xs"
                   />
@@ -605,14 +607,14 @@ export function AggregateOrderCard({ embedded = false, onSaved }: AggregateOrder
                       className="inline-flex max-w-full min-w-0 cursor-pointer items-center gap-1.5 rounded-md bg-zinc-100 px-2 py-1 text-left font-mono text-[11.5px] font-medium text-foreground/90 transition-colors hover:bg-zinc-200/80 dark:bg-white/[0.07] dark:hover:bg-white/[0.12]"
                       title="点击复制对外调用模型 ID"
                     >
-                      <span className="min-w-0 break-all">aggregate/{currentGroup.key}</span>
-                      <Copy className="size-3 shrink-0 opacity-70" strokeWidth={1.75} />
+                      <span className="min-w-0 truncate" title={`aggregate/${currentGroup.key}`}>aggregate/{currentGroup.key}</span>
+                      <Copy className="size-3.5 shrink-0 opacity-70" strokeWidth={1.75} />
                     </button>
                     <Badge tone={currentGroup.isBuiltin ? 'neutral' : 'info'} className="px-2 py-0 text-[10.5px]">
                       {currentGroup.isBuiltin ? (currentGroup.isCustomized ? '内置 · 已改' : '内置') : '自定义'}
                     </Badge>
                   </div>
-                  <div className="flex shrink-0 flex-wrap items-center gap-1">
+                  <div className="flex max-w-full min-w-0 flex-wrap items-center gap-1">
                     {currentGroup.isBuiltin && hasCustomOverrideForCurrent && (
                       <Button
                         type="button"
@@ -720,7 +722,7 @@ export function AggregateOrderCard({ embedded = false, onSaved }: AggregateOrder
                             <ProviderAvatar id={c.provider} name={providerName(c.provider)} size="sm" />
                           </div>
                           <div className="min-w-0 flex-1">
-                            <div className="font-mono text-[12px] leading-snug font-medium break-all sm:text-[12.5px]">
+                            <div className="min-w-0 truncate font-mono text-[12px] leading-snug font-medium sm:text-[12.5px]" title={fullKey}>
                               {fullKey}
                             </div>
                             <div className="text-muted-foreground mt-1 flex min-w-0 flex-wrap items-center gap-1.5 text-[11px]">
@@ -762,7 +764,7 @@ export function AggregateOrderCard({ embedded = false, onSaved }: AggregateOrder
                               onClick={() => moveItem(idx, 0)}
                               title="置顶"
                               aria-label={`置顶 ${fullKey}`}
-                              className="text-muted-foreground hover:text-foreground inline-flex h-8 w-9 cursor-pointer items-center justify-center transition-colors hover:bg-black/[0.04] active:scale-[0.96] disabled:cursor-not-allowed disabled:opacity-30 sm:size-7 dark:hover:bg-white/[0.06]"
+                              className="text-muted-foreground hover:text-foreground inline-flex h-8 w-9 cursor-pointer items-center justify-center transition-colors hover:bg-black/[0.04] active:scale-[0.98] disabled:cursor-not-allowed disabled:opacity-30 sm:size-7 dark:hover:bg-white/[0.06]"
                             >
                               <ArrowUpToLine className="size-3.5" strokeWidth={1.75} />
                             </button>
@@ -772,7 +774,7 @@ export function AggregateOrderCard({ embedded = false, onSaved }: AggregateOrder
                               onClick={() => moveItem(idx, idx - 1)}
                               title="上移"
                               aria-label={`上移 ${fullKey}`}
-                              className="text-muted-foreground hover:text-foreground inline-flex h-8 w-9 cursor-pointer items-center justify-center transition-colors hover:bg-black/[0.04] active:scale-[0.96] disabled:cursor-not-allowed disabled:opacity-30 sm:size-7 dark:hover:bg-white/[0.06]"
+                              className="text-muted-foreground hover:text-foreground inline-flex h-8 w-9 cursor-pointer items-center justify-center transition-colors hover:bg-black/[0.04] active:scale-[0.98] disabled:cursor-not-allowed disabled:opacity-30 sm:size-7 dark:hover:bg-white/[0.06]"
                             >
                               <ArrowUp className="size-3.5" strokeWidth={1.75} />
                             </button>
@@ -782,7 +784,7 @@ export function AggregateOrderCard({ embedded = false, onSaved }: AggregateOrder
                               onClick={() => moveItem(idx, idx + 1)}
                               title="下移"
                               aria-label={`下移 ${fullKey}`}
-                              className="text-muted-foreground hover:text-foreground inline-flex h-8 w-9 cursor-pointer items-center justify-center transition-colors hover:bg-black/[0.04] active:scale-[0.96] disabled:cursor-not-allowed disabled:opacity-30 sm:size-7 dark:hover:bg-white/[0.06]"
+                              className="text-muted-foreground hover:text-foreground inline-flex h-8 w-9 cursor-pointer items-center justify-center transition-colors hover:bg-black/[0.04] active:scale-[0.98] disabled:cursor-not-allowed disabled:opacity-30 sm:size-7 dark:hover:bg-white/[0.06]"
                             >
                               <ArrowDown className="size-3.5" strokeWidth={1.75} />
                             </button>
@@ -791,7 +793,7 @@ export function AggregateOrderCard({ embedded = false, onSaved }: AggregateOrder
                               onClick={() => removeCandidate(idx)}
                               title="从分组移除"
                               aria-label={`移除 ${fullKey}`}
-                              className="text-muted-foreground inline-flex h-8 w-9 cursor-pointer items-center justify-center transition-colors hover:bg-red-500/10 hover:text-red-600 active:scale-[0.96] sm:size-7 dark:hover:text-red-400"
+                              className="text-muted-foreground inline-flex h-8 w-9 cursor-pointer items-center justify-center transition-colors hover:bg-red-500/10 hover:text-red-600 active:scale-[0.98] sm:size-7 dark:hover:text-red-400"
                             >
                               <X className="size-3.5" strokeWidth={1.75} />
                             </button>
@@ -826,6 +828,7 @@ export function AggregateOrderCard({ embedded = false, onSaved }: AggregateOrder
                       <Input
                         value={pickerQuery}
                         onChange={(e) => setPickerQuery(e.target.value)}
+                        aria-label="搜索任意渠道模型"
                         placeholder="搜索任意渠道模型（如 deepseek / kimi / glm）"
                         className="h-9 pr-7 pl-8 text-[16px] sm:h-8 sm:text-xs"
                       />
@@ -845,6 +848,7 @@ export function AggregateOrderCard({ embedded = false, onSaved }: AggregateOrder
                       <button
                         type="button"
                         onClick={() => setPickerProvider('')}
+                        aria-pressed={pickerProvider === ''}
                         className={cn(
                           'h-7 cursor-pointer rounded-md px-2.5 text-[11px] font-medium transition-colors sm:h-6 sm:px-2',
                           pickerProvider === ''
@@ -859,14 +863,16 @@ export function AggregateOrderCard({ embedded = false, onSaved }: AggregateOrder
                           key={pid}
                           type="button"
                           onClick={() => setPickerProvider(pickerProvider === pid ? '' : pid)}
+                          aria-pressed={pickerProvider === pid}
+                          title={providerName(pid)}
                           className={cn(
-                            'h-7 cursor-pointer rounded-md px-2.5 text-[11px] font-medium transition-colors sm:h-6 sm:px-2',
+                            'inline-flex h-7 max-w-full min-w-0 cursor-pointer items-center gap-1 rounded-md px-2.5 text-[11px] font-medium transition-colors sm:h-6 sm:px-2',
                             pickerProvider === pid
                               ? 'bg-[#1D1D1F] text-white dark:bg-zinc-100 dark:text-[#09090B]'
                               : 'bg-black/[0.05] text-foreground/80 hover:bg-black/[0.09] dark:bg-white/[0.06]',
                           )}
                         >
-                          {providerName(pid)}{' '}
+                          <span className="min-w-0 truncate">{providerName(pid)}</span>
                           <span className="font-sans opacity-70 tabular-nums">{cnt}</span>
                         </button>
                       ))}
@@ -910,7 +916,7 @@ export function AggregateOrderCard({ embedded = false, onSaved }: AggregateOrder
                                   <ProviderAvatar id={m.provider} name={providerName(m.provider)} size="sm" />
                                 </div>
                                 <div className="min-w-0 flex-1">
-                                  <div className="font-mono text-[12px] leading-snug font-medium break-all">
+                                  <div className="min-w-0 truncate font-mono text-[12px] leading-snug font-medium" title={id}>
                                     {id}
                                   </div>
                                   <div className="text-muted-foreground mt-1 flex flex-wrap items-center gap-1.5 text-[10.5px]">
@@ -936,7 +942,7 @@ export function AggregateOrderCard({ embedded = false, onSaved }: AggregateOrder
                               <span className="text-muted-foreground mt-0.5 inline-flex shrink-0 items-center gap-1 text-[11px] font-medium sm:mt-0">
                                 {added ? (
                                   <>
-                                    <Check className="size-3.5 text-[#30D158]" strokeWidth={2} />
+                                    <Check className="size-3.5 text-[#30D158]" strokeWidth={1.75} />
                                     已添加
                                   </>
                                 ) : (
@@ -973,7 +979,6 @@ export function AggregateOrderCard({ embedded = false, onSaved }: AggregateOrder
                 size="sm"
                 disabled={!dirty || save.isPending}
                 onClick={handleSave}
-                className="shrink-0 bg-[#0071E3] text-white transition-all duration-150 hover:bg-[#0077ED] active:scale-[0.98]"
               >
                 {save.isPending ? <Loader2 className="animate-spin" strokeWidth={1.75} /> : <Save strokeWidth={1.75} />}
                 保存配置
@@ -1006,7 +1011,8 @@ export function AggregateOrderCard({ embedded = false, onSaved }: AggregateOrder
           size="sm"
           disabled={!dirty || save.isPending}
           onClick={handleSave}
-          className="shrink-0 self-end bg-[#0071E3] text-white transition-all duration-150 hover:bg-[#0077ED] active:scale-[0.98] sm:self-auto"
+          variant="outline"
+          className="self-end sm:self-auto"
         >
           {save.isPending ? <Loader2 className="animate-spin" strokeWidth={1.75} /> : <Save strokeWidth={1.75} />}
           保存配置

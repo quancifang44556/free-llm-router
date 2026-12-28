@@ -2068,8 +2068,9 @@ async function balance(credential: ProviderCredential, signal: AbortSignal): Pro
       packages: planPackages,
     }
   }
-  // 上报真实可用余额（remaining），而不是 total_units 容量。
-  return { total: remaining, expiring: 0, earliestExpiry, packages }
+  // 上报真实可用余额（remaining）与限时桶总额（expiring）。
+  const expiring = packages.reduce((sum, pkg) => sum + (pkg.expiry > 0 ? pkg.amount : 0), 0)
+  return { total: remaining, expiring, earliestExpiry, packages }
 }
 
 

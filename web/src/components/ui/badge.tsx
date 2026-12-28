@@ -31,13 +31,13 @@ export function Badge({
   return (
     <span
       className={cn(
-        'tabular inline-flex h-[22px] items-center gap-1.5 rounded-full px-2.5 text-xs font-medium whitespace-nowrap',
+        'tabular inline-flex h-[22px] max-w-full min-w-0 items-center gap-1.5 rounded-full px-2.5 text-xs font-medium whitespace-nowrap',
         tones[tone],
         className,
       )}
       {...p}
     >
-      {dot && <span className={cn('size-1.5 shrink-0 rounded-full', dotColors[tone])} />}
+      {dot && <span className={cn('w-1.5 h-1.5 shrink-0 rounded-full', dotColors[tone])} />}
       {children}
     </span>
   )

@@ -15,7 +15,7 @@ import {
   Volume2,
   X,
 } from 'lucide-react'
-import { useEffect, useRef, useState, type ReactNode } from 'react'
+import { useEffect, useEffectEvent, useRef, useState } from 'react'
 import { auth } from '@/lib/api'
 import { PageHeader } from '@/components/layout/PageHeader'
 import { Badge } from '@/components/ui/badge'
@@ -42,6 +42,7 @@ import {
   type VideoTask,
 } from '@/lib/queries'
 import { toast } from 'sonner'
+import { useCopyFeedback } from '@/lib/useCopyFeedback'
 
 type Tab = 'image' | 'video' | 'audio' | '3d' | 'search' | 'fetch'
 
@@ -94,7 +95,7 @@ function WrapOptionGroup<T extends string>({
   label: string
   value: T
   onChange: (v: T) => void
-  options: readonly { value: T; label: ReactNode; tag?: string }[]
+  options: readonly { value: T; label: string; tag?: string }[]
   mono?: boolean
 }) {
   return (
@@ -116,13 +117,13 @@ function WrapOptionGroup<T extends string>({
               onClick={() => onChange(opt.value)}
               className={cn(
                 'inline-flex min-h-7 max-w-full min-w-0 cursor-pointer items-center gap-1.5 rounded-lg px-2.5 py-1 text-left text-[12.5px] leading-snug font-medium transition-all duration-150 ease-[cubic-bezier(0.22,1,0.36,1)] active:scale-[0.98]',
-                mono && opt.value !== '' ? 'font-mono text-[12px] break-all' : 'break-words',
+                mono && opt.value !== '' ? 'font-mono text-[12px]' : 'break-words',
                 active
                   ? 'bg-white text-[#1D1D1F] shadow-[0_1px_2px_rgba(0,0,0,0.06)] dark:bg-zinc-800 dark:text-[#EDEDEF] dark:shadow-[inset_0_1px_0_0_rgba(255,255,255,0.08)]'
                   : 'text-muted-foreground hover:text-foreground',
               )}
             >
-              <span className="min-w-0">{opt.label}</span>
+              <span className="min-w-0 truncate" title={opt.label}>{opt.label}</span>
               {opt.tag && (
                 <span
                   className={cn(
@@ -155,7 +156,7 @@ export function MediaPage() {
           <Segmented
             value={tab}
             onChange={(v) => setTab(v as Tab)}
-            className="grid h-auto w-full max-w-full grid-cols-3 gap-1 overflow-x-hidden sm:inline-flex sm:h-9 sm:w-auto [scrollbar-width:none] [&_button]:justify-center [&_button]:px-2.5 sm:[&_button]:px-3"
+            className="grid h-auto w-full max-w-full grid-cols-3 gap-1 sm:inline-flex sm:h-auto sm:w-auto sm:flex-wrap [&_button]:justify-center [&_button]:px-2.5 sm:[&_button]:px-3"
             options={[
               { value: 'image', label: '生图' },
               { value: 'video', label: '视频' },
@@ -209,7 +210,7 @@ export function MediaPage() {
 /**
  * 下载/打开媒体直链。
  *
- * ## ⚠️ 为什么不直接 `<a download href={url}>`
+ * ## 注意：为什么不直接 `<a download href={url}>`
  *
  * 上游是**跨域**的 COS 直链，浏览器的 `download` 属性对跨域资源**不生效**
  * （点开只会跳转到新标签页播放/显示）。而 `fetch(url).then(blob)` 又会被 COS 的
@@ -220,17 +221,18 @@ export function MediaPage() {
 /**
  * 图片预览（带失败兜底）。
  *
- * ## ⚠️ 为什么不用 `<img src={直链}>`
+ * ## 注意：为什么不用 `<img src={直链}>`
  *
  * 上游是跨域 COS，浏览器请求会带 `Referer`，被防盗链拦成 403 ——
  * 表现就是**破图标 + 一片空白**（用户实测反馈）。
  * 走 `/admin/media/proxy` 同源代理后浏览器才当成普通资源。
  *
- * ⚠️ 代理也可能失败（签名过期 / 网络）。这时不能留个破图标让人猜，
+ * 注意：代理也可能失败（签名过期 / 网络）。这时不能留个破图标让人猜，
  *    要明确说「预览失败，可以点下载或打开」。
  */
-function mediaFetch(url: string): Promise<Response> {
+function mediaFetch(url: string, signal?: AbortSignal): Promise<Response> {
   return fetch(mediaProxyUrl(url), {
+    signal,
     headers: { authorization: `Bearer ${auth.get()}` },
   })
 }
@@ -246,9 +248,7 @@ function useMediaBlobUrl(url: string): { src: string; loading: boolean; failed: 
     failed: false,
   })
   useEffect(() => {
-    let alive = true
     let objectUrl = ''
-    setState({ src: '', loading: true, failed: false })
     if (url === '') {
       setState({ src: '', loading: false, failed: true })
       return
@@ -257,19 +257,21 @@ function useMediaBlobUrl(url: string): { src: string; loading: boolean; failed: 
       setState({ src: url, loading: false, failed: false })
       return
     }
-    mediaFetch(url)
+    const controller = new AbortController()
+    setState({ src: '', loading: true, failed: false })
+    mediaFetch(url, controller.signal)
       .then(async (res) => {
         if (!res.ok) throw new Error(`HTTP ${res.status}`)
         const blob = await res.blob()
-        if (!alive) return
+        if (controller.signal.aborted) return
         objectUrl = URL.createObjectURL(blob)
         setState({ src: objectUrl, loading: false, failed: false })
       })
       .catch(() => {
-        if (alive) setState({ src: '', loading: false, failed: true })
+        if (!controller.signal.aborted) setState({ src: '', loading: false, failed: true })
       })
     return () => {
-      alive = false
+      controller.abort()
       if (objectUrl !== '') URL.revokeObjectURL(objectUrl)
     }
   }, [url])
@@ -282,7 +284,7 @@ function ImagePreview({ url, index }: { url: string; index: number }) {
   if (failed) {
     return (
       <div className="bg-muted/30 flex aspect-square w-full flex-col items-center justify-center gap-2 p-4 text-center">
-        <AlertTriangle className="text-muted-foreground size-6" />
+        <AlertTriangle className="text-muted-foreground size-4" strokeWidth={1.75} />
         <span className="text-muted-foreground text-xs leading-relaxed">
           预览加载失败
           <br />
@@ -298,7 +300,7 @@ function ImagePreview({ url, index }: { url: string; index: number }) {
   if (loading) {
     return (
       <div className="bg-muted/30 flex aspect-square w-full items-center justify-center">
-        <Loader2 className="text-muted-foreground size-5 animate-spin" />
+        <Loader2 className="text-muted-foreground size-4 animate-spin" strokeWidth={1.75} />
       </div>
     )
   }
@@ -325,7 +327,7 @@ function VideoPreview({ url }: { url: string }) {
   if (loading) {
     return (
       <div className="bg-muted/30 flex aspect-video w-full items-center justify-center">
-        <Loader2 className="text-muted-foreground size-5 animate-spin" />
+        <Loader2 className="text-muted-foreground size-4 animate-spin" strokeWidth={1.75} />
       </div>
     )
   }
@@ -344,7 +346,7 @@ function AuthedImage({ url, alt, className }: { url: string; alt: string; classN
   if (loading) {
     return (
       <div className="flex aspect-video w-full items-center justify-center">
-        <Loader2 className="text-muted-foreground size-4 animate-spin" />
+        <Loader2 className="text-muted-foreground size-4 animate-spin" strokeWidth={1.75} />
       </div>
     )
   }
@@ -373,7 +375,7 @@ function MediaActions({ url, filename }: { url: string; filename: string }) {
       a.href = objectUrl
       a.download = filename
       a.click()
-      // ⚠️ 延迟释放：立刻 revoke 会让部分浏览器下载中断（尤其大文件/视频）
+      // 注意：延迟释放：立刻 revoke 会让部分浏览器下载中断（尤其大文件/视频）
       setTimeout(() => URL.revokeObjectURL(objectUrl), 10_000)
       toast.success('已开始下载')
     } catch (e) {
@@ -455,8 +457,8 @@ function ImagePicker({
       <div className="mb-1.5 flex items-center gap-2">
         <span className="text-muted-foreground text-xs font-medium">{label}</span>
         {value !== '' && (
-          <button className="text-muted-foreground ml-auto cursor-pointer hover:text-foreground" onClick={() => onChange('')} aria-label="移除图片">
-            <X className="size-3.5" />
+          <button type="button" className="text-muted-foreground ml-auto inline-flex size-8 shrink-0 cursor-pointer items-center justify-center hover:text-foreground" onClick={() => onChange('')} aria-label="移除图片">
+            <X className="size-3.5" strokeWidth={1.75} />
           </button>
         )}
       </div>
@@ -466,7 +468,7 @@ function ImagePicker({
           onClick={() => ref.current?.click()}
           disabled={reading}
         >
-          {reading ? <Loader2 className="size-3.5 animate-spin" /> : <Upload className="size-3.5" />}
+          {reading ? <Loader2 className="size-3.5 animate-spin" strokeWidth={1.75} /> : <Upload className="size-3.5" strokeWidth={1.75} />}
           {reading ? '读取中…' : '选择图片'}
         </button>
       ) : (
@@ -540,6 +542,7 @@ function ImageTab() {
               value={prompt}
               onChange={(e) => setPrompt(e.target.value)}
               rows={3}
+              aria-label="图片提示词"
               placeholder={mode === 'text' ? '例如：一只橘猫坐在窗台上，水彩风格' : '描述要改什么，例如：把背景换成星空'}
               className="resize-none text-base sm:text-[13.5px]"
               onKeyDown={(e) => {
@@ -584,7 +587,7 @@ function ImageTab() {
                 options={QUALITIES}
               />
             </div>
-            <div className="ml-auto flex shrink-0 items-center gap-2">
+            <div className="ml-auto flex max-w-full min-w-0 flex-wrap items-center justify-end gap-2">
               {busy && <Badge tone="warning">生成中，约 10–15 秒</Badge>}
               <Button onClick={run} disabled={busy || prompt.trim() === ''}>
                 {busy ? <Loader2 className="animate-spin" strokeWidth={1.75} /> : <Sparkles strokeWidth={1.75} />}
@@ -637,6 +640,45 @@ function ImageTab() {
   )
 }
 
+// 同一任务串行查询，切换标签或任务时同时取消在途请求和下一次调度。
+function useMediaPolling<T>(
+  check: (id: string, signal: AbortSignal) => Promise<T>,
+  interval: number,
+  onResult: (task: T) => boolean,
+) {
+  const [id, poll] = useState<string | null>(null)
+  const finished = useEffectEvent(onResult)
+  useEffect(() => {
+    if (id === null) return
+    const controller = new AbortController()
+    const { signal } = controller
+    let timer: number
+    let retrying = false
+    const tick = async () => {
+      let task: T
+      try {
+        task = await check(id, signal)
+      } catch (error) {
+        if (signal.aborted) return
+        if (!retrying) toast.error('查询任务进度失败，将自动重试', { description: String(error) })
+        retrying = true
+        timer = window.setTimeout(tick, interval)
+        return
+      }
+      if (signal.aborted) return
+      retrying = false
+      if (finished(task)) poll(null)
+      else timer = window.setTimeout(tick, interval)
+    }
+    void tick()
+    return () => {
+      controller.abort()
+      window.clearTimeout(timer)
+    }
+  }, [id, check, interval])
+  return { polling: id !== null, poll }
+}
+
 function VideoTab() {
   const submit = useSubmitVideo()
   const [prompt, setPrompt] = useState('')
@@ -645,54 +687,32 @@ function VideoTab() {
   const [model, setModel] = useState<string>('')
   const [source, setSource] = useState('')
   const [task, setTask] = useState<VideoTask | null>(null)
-  const [polling, setPolling] = useState(false)
-  const timer = useRef<number | null>(null)
+  const { polling, poll } = useMediaPolling(checkVideoTask, 8000, (next) => {
+    setTask(next)
+    if (next.status === 'completed') toast.success('视频生成完成')
+    else if (next.status === 'failed') toast.error('生成失败', { description: next.error?.message ?? '上游未给原因' })
+    else return false
+    return true
+  })
 
-  // 卸载时清掉轮询定时器（切走页面不该继续烧请求）
-  useEffect(() => {
-    return () => {
-      if (timer.current !== null) window.clearTimeout(timer.current)
-    }
-  }, [])
-
-  const poll = (id: string) => {
-    setPolling(true)
-    const tick = async () => {
-      try {
-        const t = await checkVideoTask(id)
-        setTask(t)
-        if (t.status === 'completed' || t.status === 'failed') {
-          setPolling(false)
-          if (t.status === 'completed') toast.success('视频生成完成')
-          else toast.error('生成失败', { description: t.error?.message ?? '上游未给原因' })
-          return
-        }
-      } catch {
-        // 单次查询失败不终止轮询（网络抖动很常见）
-      }
-      timer.current = window.setTimeout(() => void tick(), 8000)
-    }
-    void tick()
-  }
-
-  const run = async () => {
+  const run = () => {
     if (prompt.trim() === '') return
     setTask(null)
-    let r: VideoTask
-    try {
-      r = await submit.mutateAsync({
+    submit.mutate(
+      {
         prompt: prompt.trim(),
         seconds,
         aspect_ratio: aspect,
         ...(model === '' ? {} : { model }),
         ...(source === '' ? {} : { image: source }),
-      })
-    } catch {
-      // 错误提示已由 useAction.onError 弹出 Toast，此处捕获避免触发浏览器 unhandledrejection
-      return
-    }
-    toast.success('已提交，正在生成', { description: '通常 60–120 秒' })
-    poll(r.id)
+      },
+      {
+        onSuccess: (submitted) => {
+          toast.success('已提交，正在生成', { description: '通常 60–120 秒' })
+          poll(submitted.id)
+        },
+      },
+    )
   }
 
   const statusTone = (s: string) =>
@@ -707,6 +727,7 @@ function VideoTab() {
               value={prompt}
               onChange={(e) => setPrompt(e.target.value)}
               rows={3}
+              aria-label="视频提示词"
               placeholder="例如：一只橘色小猫在草地上奔跑，镜头平稳跟随，画面明亮温暖"
               className="resize-none text-base sm:text-[13.5px]"
             />
@@ -743,9 +764,9 @@ function VideoTab() {
                 options={ASPECTS.map((a) => ({ value: a, label: a }))}
               />
             </div>
-            <div className="ml-auto flex shrink-0 items-center gap-2">
+            <div className="ml-auto flex max-w-full min-w-0 flex-wrap items-center justify-end gap-2">
               {polling && <Badge tone="warning">生成中，约 1–2 分钟</Badge>}
-              <Button onClick={() => void run()} disabled={submit.isPending || polling || prompt.trim() === ''}>
+              <Button onClick={run} disabled={submit.isPending || polling || prompt.trim() === ''}>
                 {submit.isPending ? <Loader2 className="animate-spin" strokeWidth={1.75} /> : <Film strokeWidth={1.75} />}
                 生成视频
               </Button>
@@ -772,7 +793,7 @@ function VideoTab() {
               <Badge tone={statusTone(task.status)}>{task.status}</Badge>
               {task.seconds !== undefined && <span className="text-muted-foreground text-xs">{task.seconds} 秒</span>}
               {task.usage?.credit !== undefined && <span className="text-muted-foreground text-xs">消耗 {task.usage.credit} 积分</span>}
-              <code className="text-muted-foreground max-w-full font-mono text-[11px] break-all sm:ml-auto">{task.id}</code>
+              <code className="text-muted-foreground max-w-full min-w-0 truncate font-mono text-[11px] sm:ml-auto" title={task.id}>{task.id}</code>
             </div>
 
             {task.status === 'failed' && (
@@ -814,43 +835,18 @@ function ThreeDTab() {
   const [format, setFormat] = useState<string>('GLB')
   const [enablePbr, setEnablePbr] = useState(true)
   const [task, setTask] = useState<ThreeDTask | null>(null)
-  const [polling, setPolling] = useState(false)
-  const timer = useRef<number | null>(null)
-
-  useEffect(() => {
-    return () => {
-      if (timer.current !== null) window.clearTimeout(timer.current)
-    }
-  }, [])
-
-  const isDoneStatus = (s: string) => s === 'DONE' || s === 'FAIL'
-
-  const poll = (jobId: string) => {
-    if (timer.current !== null) window.clearTimeout(timer.current)
-    setPolling(true)
-    const tick = async () => {
-      try {
-        const t = await checkThreeDTask(jobId)
-        setTask(t)
-        if (isDoneStatus(t.status)) {
-          setPolling(false)
-          if (t.status === 'DONE') toast.success('3D 模型生成完成')
-          else toast.error('3D 生成失败', { description: t.error?.message ?? '上游未给原因' })
-          return
-        }
-      } catch {
-        // 单次轮询抖动不终止，继续等待下一轮
-      }
-      timer.current = window.setTimeout(() => void tick(), 6000)
-    }
-    void tick()
+  const updateTask = (next: ThreeDTask) => {
+    setTask(next)
+    if (next.status === 'DONE') toast.success('3D 模型生成完成')
+    else if (next.status === 'FAIL') toast.error('3D 生成失败', { description: next.error?.message ?? '上游未给原因' })
+    else return false
+    return true
   }
-
+  const { polling, poll } = useMediaPolling(checkThreeDTask, 6000, updateTask)
   const canSubmit = mode === 'text' ? prompt.trim() !== '' : source !== ''
 
-  const run = async () => {
+  const run = () => {
     if (!canSubmit) return
-    if (timer.current !== null) window.clearTimeout(timer.current)
     setTask(null)
     const payload =
       mode === 'text'
@@ -866,23 +862,18 @@ function ThreeDTab() {
             result_format: format,
             enable_pbr: enablePbr,
           }
-    let submitted: ThreeDTask
-    try {
-      submitted = await submit.mutateAsync(payload)
-    } catch {
-      // 错误提示已由 useAction.onError 弹出 Toast，此处捕获避免触发浏览器 unhandledrejection
-      return
-    }
-    setTask(submitted)
-    const jobId = submitted.job_id || submitted.id
-    if (isDoneStatus(submitted.status) || !jobId) {
-      setPolling(false)
-      if (submitted.status === 'DONE') toast.success('3D 模型生成完成')
-      else if (submitted.status === 'FAIL') toast.error('3D 生成失败', { description: submitted.error?.message ?? '上游未给原因' })
-      return
-    }
-    toast.success('3D 任务已提交', { description: '通常 1–3 分钟完成建模与贴图' })
-    poll(jobId)
+    submit.mutate(payload, {
+      onSuccess: (submitted) => {
+        if (updateTask(submitted)) return
+        const jobId = submitted.job_id || submitted.id
+        if (!jobId) {
+          toast.error('3D 任务未返回任务 ID')
+          return
+        }
+        toast.success('3D 任务已提交', { description: '通常 1–3 分钟完成建模与贴图' })
+        poll(jobId)
+      },
+    })
   }
 
   const statusTone = (s: string) =>
@@ -921,6 +912,7 @@ function ThreeDTab() {
             value={prompt}
             onChange={(e) => setPrompt(e.target.value)}
             rows={3}
+            aria-label="3D 模型提示词"
             placeholder="例如：一把带有金属铆钉与木质纹理的复古蒸汽朋克单手剑，精细PBR材质"
             className="resize-none text-base sm:text-[13.5px]"
           />
@@ -951,9 +943,9 @@ function ThreeDTab() {
               options={THREE_D_FORMATS.map((f) => ({ value: f, label: f }))}
             />
           </div>
-          <div className="ml-auto flex shrink-0 items-center gap-2">
+          <div className="ml-auto flex max-w-full min-w-0 flex-wrap items-center justify-end gap-2">
             {polling && <Badge tone="warning">建模中，约 1–3 分钟</Badge>}
-            <Button onClick={() => void run()} disabled={submit.isPending || polling || !canSubmit}>
+            <Button onClick={run} disabled={submit.isPending || polling || !canSubmit}>
               {submit.isPending ? <Loader2 className="animate-spin" strokeWidth={1.75} /> : <Box strokeWidth={1.75} />}
               生成 3D 模型
             </Button>
@@ -982,7 +974,7 @@ function ThreeDTab() {
                 <span className="text-muted-foreground text-xs">消耗 {task.usage.credit} 积分</span>
               )}
               <code
-                className="text-muted-foreground max-w-full font-mono text-[11px] break-all sm:ml-auto"
+                className="text-muted-foreground max-w-full min-w-0 truncate font-mono text-[11px] sm:ml-auto"
                 title={task.job_id || task.id}
               >
                 {task.job_id || task.id}
@@ -1036,7 +1028,7 @@ function ThreeDTab() {
 
             {polling && (
               <div className="text-muted-foreground flex items-center gap-2 text-[13px]">
-                <Loader2 className="size-4 animate-spin" /> 正在构建三维网格与材质贴图，页面会自动刷新状态…
+                <Loader2 className="size-4 animate-spin" strokeWidth={1.75} /> 正在构建三维网格与材质贴图，页面会自动刷新状态…
               </div>
             )}
           </div>
@@ -1071,7 +1063,7 @@ function AudioTab() {
   const [asrFile, setAsrFile] = useState<File | null>(null)
   const [asrFormat, setAsrFormat] = useState<'json' | 'text'>('json')
   const [asrText, setAsrText] = useState<string | null>(null)
-  const [copied, setCopied] = useState(false)
+  const [copied, setCopied] = useCopyFeedback(false)
   const fileInputRef = useRef<HTMLInputElement>(null)
 
   useEffect(() => {
@@ -1083,22 +1075,18 @@ function AudioTab() {
   const effectiveVoice =
     voiceMode === 'custom' && customVoice.trim() !== '' ? customVoice.trim() : TTS_DEFAULT_VOICE_ID
 
-  const runTts = async () => {
+  const runTts = () => {
     const trimmed = ttsText.trim()
     if (trimmed === '') return
-    let out: SpeechSynthesisOutput
-    try {
-      out = await tts.mutateAsync({
-        input: trimmed,
-        voice: effectiveVoice,
-        response_format: ttsFormat,
-      })
-    } catch {
-      return
-    }
-    const nextUrl = URL.createObjectURL(out.blob)
-    setSpeechOut({ ...out, url: nextUrl })
-    toast.success('语音合成完成')
+    tts.mutate(
+      { input: trimmed, voice: effectiveVoice, response_format: ttsFormat },
+      {
+        onSuccess: (out) => {
+          setSpeechOut({ ...out, url: URL.createObjectURL(out.blob) })
+          toast.success('语音合成完成')
+        },
+      },
+    )
   }
 
   const downloadSpeech = () => {
@@ -1142,7 +1130,6 @@ function AudioTab() {
       await navigator.clipboard.writeText(asrText)
       setCopied(true)
       toast.success('已复制识别结果')
-      window.setTimeout(() => setCopied(false), 1800)
     } catch {
       toast.error('复制失败，请手动选中复制')
     }
@@ -1174,6 +1161,7 @@ function AudioTab() {
               value={ttsText}
               onChange={(e) => setTtsText(e.target.value)}
               rows={3}
+              aria-label="待合成语音的文字"
               placeholder="输入要合成语音的文字，例如：你好，欢迎体验混元语音合成服务。"
               className="resize-none text-base sm:text-[13.5px]"
             />
@@ -1198,9 +1186,9 @@ function AudioTab() {
                   ]}
                 />
               </div>
-              <div className="ml-auto flex shrink-0 items-center gap-2">
+              <div className="ml-auto flex max-w-full min-w-0 flex-wrap items-center justify-end gap-2">
                 {tts.isPending && <Badge tone="warning">合成中…</Badge>}
-                <Button onClick={() => void runTts()} disabled={tts.isPending || ttsText.trim() === ''}>
+                <Button onClick={runTts} disabled={tts.isPending || ttsText.trim() === ''}>
                   {tts.isPending ? <Loader2 className="animate-spin" strokeWidth={1.75} /> : <Volume2 strokeWidth={1.75} />}
                   生成语音
                 </Button>
@@ -1211,6 +1199,7 @@ function AudioTab() {
                 <Input
                   value={customVoice}
                   onChange={(e) => setCustomVoice(e.target.value)}
+                  aria-label="自定义音色 ID"
                   placeholder={`输入上游音色 ID（留空回退 ${TTS_DEFAULT_VOICE_ID}）`}
                   className="h-9 font-mono text-base sm:text-[12.5px]"
                 />
@@ -1248,7 +1237,7 @@ function AudioTab() {
               ) : (
                 <div className="flex min-w-0 flex-wrap items-center justify-between gap-2.5">
                   <div className="min-w-0 flex-1">
-                    <div className="line-clamp-2 text-[13px] leading-snug font-medium break-all" title={asrFile.name}>
+                    <div className="line-clamp-2 text-[13px] leading-snug font-medium break-words [overflow-wrap:anywhere]" title={asrFile.name}>
                       {asrFile.name}
                     </div>
                     <div className="text-muted-foreground mt-0.5 font-sans text-xs tabular-nums">
@@ -1294,7 +1283,7 @@ function AudioTab() {
                   { value: 'text', label: '纯文本（text）' },
                 ]}
               />
-              <div className="ml-auto flex shrink-0 items-center gap-2">
+              <div className="ml-auto flex max-w-full min-w-0 flex-wrap items-center justify-end gap-2">
                 {asr.isPending && <Badge tone="warning">识别中…</Badge>}
                 <Button onClick={() => void runAsr()} disabled={asr.isPending || asrFile === null}>
                   {asr.isPending ? <Loader2 className="animate-spin" strokeWidth={1.75} /> : <Mic strokeWidth={1.75} />}
@@ -1332,7 +1321,7 @@ function AudioTab() {
                   <div className="text-muted-foreground flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1 font-sans text-xs tabular-nums">
                     <span>格式 {speechOut.format.toUpperCase()}</span>
                     <span>大小 {fmtBytes(speechOut.byteLength)}</span>
-                    <span className="min-w-0 font-mono break-all" title={effectiveVoice}>
+                    <span className="min-w-0 truncate font-mono" title={effectiveVoice}>
                       音色 {effectiveVoice}
                     </span>
                   </div>
@@ -1407,6 +1396,7 @@ function SearchTab() {
         <Input
           value={q}
           onChange={(e) => setQ(e.target.value)}
+          aria-label="联网检索关键词"
           placeholder="搜索实时信息，例如：今天的上证指数"
           className="h-9 min-w-0 flex-1 text-base sm:text-[13.5px]"
           onKeyDown={(e) => e.key === 'Enter' && run()}
@@ -1438,7 +1428,7 @@ function SearchTab() {
                   <div className="min-w-0 text-[13.5px] leading-snug font-medium break-words [overflow-wrap:anywhere]">
                     {r.title || r.url}
                   </div>
-                  <div className="text-primary mt-0.5 line-clamp-2 text-xs leading-snug break-all">{r.url}</div>
+                  <div className="text-primary mt-0.5 line-clamp-2 text-xs leading-snug break-words [overflow-wrap:anywhere]" title={r.url}>{r.url}</div>
                   <div className="text-muted-foreground mt-1 line-clamp-2 text-xs leading-relaxed break-words">{r.snippet}</div>
                 </>
               )
@@ -1483,6 +1473,7 @@ function FetchTab() {
         <Input
           value={url}
           onChange={(e) => setUrl(e.target.value)}
+          aria-label="待抓取的网页地址"
           placeholder="https://…（抓取正文并转成 Markdown）"
           className="h-9 min-w-0 flex-1 text-base sm:text-[13.5px]"
           onKeyDown={(e) => e.key === 'Enter' && run()}
@@ -1512,7 +1503,7 @@ function FetchTab() {
                   {fetchPage.data.title || fetchPage.data.url}
                 </div>
                 {fetchPage.data.title && (
-                  <div className="text-muted-foreground mt-0.5 text-xs leading-snug break-all">{fetchPage.data.url}</div>
+                  <div className="text-muted-foreground mt-0.5 text-xs leading-snug break-words [overflow-wrap:anywhere]" title={fetchPage.data.url}>{fetchPage.data.url}</div>
                 )}
               </div>
               {safeTargetUrl && (

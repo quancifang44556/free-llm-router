@@ -9,7 +9,7 @@ import {
   RefreshCw,
   RotateCcw,
 } from 'lucide-react'
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useState } from 'react'
 import { toast } from 'sonner'
 import { Button } from '@/components/ui/button'
 import { Card, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
@@ -66,7 +66,7 @@ function fmtRelative(ts: number): string {
 /**
  * 系统自带更新卡片（支持关闭 / 手动更新 / 自动更新、SHA-256 校验、备份与回滚）。
  */
-export function SystemUpdateCard() {
+export function SystemUpdateCard({ actionVariant }: { actionVariant: 'default' | 'outline' }) {
   const statusQ = useUpdateStatus(true)
   const checkMut = useCheckUpdate()
   const saveMut = useSaveUpdateConfig()
@@ -76,42 +76,49 @@ export function SystemUpdateCard() {
   const [notesOpen, setNotesOpen] = useState(false)
   const [busyPrompt, setBusyPrompt] = useState<number | null>(null)
   const [rollbackTarget, setRollbackTarget] = useState<SelfUpdateBackupInfo | null>(null)
-  const [reconnecting, setReconnecting] = useState(false)
-  const pollRef = useRef<number | null>(null)
+  const [reconnect, setReconnect] = useState<{ version?: string } | null>(null)
+  const reconnecting = reconnect !== null
 
   useEffect(() => {
-    return () => {
-      if (pollRef.current !== null) window.clearInterval(pollRef.current)
-    }
-  }, [])
-
-  const startReconnectWatch = (expectedVersion?: string) => {
-    setReconnecting(true)
-    if (pollRef.current !== null) window.clearInterval(pollRef.current)
-    const startedAt = Date.now()
-    pollRef.current = window.setInterval(async () => {
-      if (Date.now() - startedAt > 60_000) {
-        if (pollRef.current !== null) window.clearInterval(pollRef.current)
-        pollRef.current = null
-        setReconnecting(false)
-        toast.info('等待重启超时，请稍后手动刷新页面确认版本')
-        return
-      }
+    if (!reconnect) return
+    const controller = new AbortController()
+    const { signal } = controller
+    const deadline = window.setTimeout(() => {
+      controller.abort()
+      setReconnect(null)
+      toast.info('等待重启超时，请稍后手动刷新页面确认版本')
+    }, 60_000)
+    const tick = async () => {
       try {
-        const res = await fetch('/version', { cache: 'no-store' })
-        if (!res.ok) return
-        const data = (await res.json()) as { version?: string }
-        if (data?.version && (!expectedVersion || data.version === expectedVersion)) {
-          if (pollRef.current !== null) window.clearInterval(pollRef.current)
-          pollRef.current = null
-          toast.success(`已切换至 v${data.version}，即将刷新控制台`)
-          window.setTimeout(() => window.location.reload(), 600)
+        const res = await fetch('/version', { cache: 'no-store', signal })
+        if (res.ok) {
+          const { version } = (await res.json()) as { version?: string }
+          if (signal.aborted) return
+          if (version && (!reconnect.version || version === reconnect.version)) {
+            window.clearTimeout(deadline)
+            toast.success(`已切换至 v${version}，即将刷新控制台`)
+            timer = window.setTimeout(() => window.location.reload(), 600)
+            return
+          }
         }
-      } catch {
-        // 服务重启瞬断，继续轮询
+      } catch (error) {
+        // 重启时连接会短暂中断，其他错误交给用户处理。
+        if (signal.aborted) return
+        if (!(error instanceof TypeError)) {
+          setReconnect(null)
+          toast.error('检查重启版本失败', { description: String(error) })
+          return
+        }
       }
-    }, 1500)
-  }
+      timer = window.setTimeout(tick, 1500)
+    }
+    let timer = window.setTimeout(tick, 1500)
+    return () => {
+      controller.abort()
+      window.clearTimeout(deadline)
+      window.clearTimeout(timer)
+    }
+  }, [reconnect])
 
   const st = statusQ.data
   const canEdit = Boolean(st?.supported && !st.disabledByEnv)
@@ -164,7 +171,7 @@ export function SystemUpdateCard() {
           setBusyPrompt(null)
           if (res.restarting) {
             toast.success('校验通过，正在重启以应用新版本')
-            startReconnectWatch(res.status.latest?.version)
+            setReconnect({ version: res.status.latest?.version })
           }
         },
         onError: (err) => {
@@ -184,7 +191,7 @@ export function SystemUpdateCard() {
         setRollbackTarget(null)
         if (res.restarting) {
           toast.success('已切换至历史备份，正在重启')
-          startReconnectWatch(target.version || undefined)
+          setReconnect({ version: target.version })
         }
       },
       onError: (err) => toast.error(err instanceof Error ? err.message : String(err)),
@@ -232,7 +239,7 @@ export function SystemUpdateCard() {
           <div className="flex flex-wrap items-center gap-2">
             <CardTitle className="text-[15px]">系统更新</CardTitle>
             <span className="inline-flex shrink-0 items-center gap-1.5 rounded-full border border-black/[0.06] bg-black/[0.03] px-2 py-0.5 font-sans text-[11px] font-medium tabular-nums dark:border-white/[0.08] dark:bg-white/[0.05]">
-              <span className={cn('size-1.5 rounded-full', badgeDot)} />
+              <span className={cn('w-1.5 h-1.5 rounded-full', badgeDot)} />
               {badgeLabel}
             </span>
           </div>
@@ -244,7 +251,7 @@ export function SystemUpdateCard() {
         </div>
         <Button
           size="sm"
-          variant="outline"
+          variant={st?.updateAvailable && st.latest && st.canApply ? 'outline' : actionVariant}
           disabled={isBusy || statusQ.isLoading}
           onClick={handleCheck}
           className="w-full shrink-0 sm:w-auto"
@@ -314,7 +321,7 @@ export function SystemUpdateCard() {
                 </div>
                 <div className="text-muted-foreground flex flex-wrap items-center gap-x-2.5 gap-y-0.5 text-xs">
                   {st.latest.assetName && (
-                    <span className="font-mono text-[11.5px] break-all">{st.latest.assetName}</span>
+                    <span className="min-w-0 font-mono text-[11.5px] break-words">{st.latest.assetName}</span>
                   )}
                   {st.latest.assetSize > 0 && (
                     <span className="font-sans tabular-nums">{fmtBytes(st.latest.assetSize)}</span>
@@ -326,7 +333,7 @@ export function SystemUpdateCard() {
                   )}
                 </div>
               </div>
-              <div className="flex shrink-0 flex-wrap items-center gap-2">
+              <div className="flex max-w-full min-w-0 flex-wrap items-center gap-2">
                 <a
                   href={st.latest.htmlUrl}
                   target="_blank"
@@ -340,8 +347,8 @@ export function SystemUpdateCard() {
                   <Button
                     size="sm"
                     disabled={isBusy}
+                    variant={actionVariant}
                     onClick={() => handleApply(false)}
-                    className="bg-[#0071E3] text-white hover:bg-[#0066CC] dark:bg-[#0A84FF] dark:hover:bg-[#1E8FFF]"
                   >
                     <Download className="size-3.5" strokeWidth={1.75} />
                     {applyMut.isPending ? '更新中…' : '立即更新'}
@@ -357,7 +364,7 @@ export function SystemUpdateCard() {
                   onClick={() => setNotesOpen((v) => !v)}
                   className="text-muted-foreground hover:text-foreground inline-flex cursor-pointer items-center gap-1 text-xs font-medium transition-colors"
                 >
-                  {notesOpen ? <ChevronUp className="size-3.5" /> : <ChevronDown className="size-3.5" />}
+                  {notesOpen ? <ChevronUp className="size-3.5" strokeWidth={1.75} /> : <ChevronDown className="size-3.5" strokeWidth={1.75} />}
                   {notesOpen ? '收起更新日志' : '展开更新日志'}
                 </button>
                 {notesOpen && (

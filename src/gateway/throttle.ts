@@ -47,11 +47,43 @@
 let qps = 0
 let jitterMs = 0
 
-/** 每个账号上一次「放行」的时刻。 */
-const lastReleaseAt = new Map<string, number>()
-
-/** 记忆条数上限：超过就整体清空，避免长期运行无限增长（账号池规模有限，清空代价可忽略）。 */
+// 按最近使用顺序保留预约。容量不足时先淘汰无排队的账号，最后才动已有排队的账号。
+interface Reservation {
+  slot: number
+  expires: number
+}
+const lastReleaseAt = new Map<string, Reservation>()
+const queued = new Map<string, Reservation>()
 const MAX_KEYS = 4096
+const SWEEP_MS = 60_000
+let nextSweep = 0
+
+function reserve(key: string, now: number, interval: number, jitter: number): number {
+  // 每个账号间隔不同，预约也可能远在未来，不能按插入顺序推断过期。
+  if (now >= nextSweep) {
+    for (const table of [lastReleaseAt, queued]) {
+      for (const [id, entry] of table) {
+        if (entry.expires <= now) table.delete(id)
+      }
+    }
+    nextSweep = now + SWEEP_MS
+  }
+
+  const last = lastReleaseAt.get(key) ?? queued.get(key)
+  if (last !== undefined) {
+    if (!lastReleaseAt.delete(key)) queued.delete(key)
+  } else if (lastReleaseAt.size + queued.size >= MAX_KEYS) {
+    const table = lastReleaseAt.size > 0 ? lastReleaseAt : queued
+    table.delete(table.keys().next().value!)
+  }
+
+  const earliest = last === undefined ? now : Math.max(now, last.slot + interval)
+  const slot = earliest + jitter
+  const table = earliest > now ? queued : lastReleaseAt
+  // 保留至少一个清理周期，兼顾动态调整 QPS；低频账号必须覆盖完整的最小间隔。
+  table.set(key, { slot, expires: slot + Math.max(SWEEP_MS, interval) })
+  return slot - now
+}
 
 /**
  * 更新限速参数。
@@ -68,6 +100,8 @@ export function resetThrottle(): void {
   qps = 0
   jitterMs = 0
   lastReleaseAt.clear()
+  queued.clear()
+  nextSweep = 0
 }
 
 /** 当前参数（供测试与日志）。 */
@@ -122,7 +156,13 @@ export async function throttleUpstream(
   if (providerId !== 'workbuddy' && providerId !== 'buddy') return
   const effQps = params === undefined ? qps : params.qps
   const effJitter = params === undefined ? jitterMs : params.jitterMs
-  if (effQps <= 0 && effJitter <= 0) return
+  const limited = Number.isFinite(effQps) && effQps > 0
+  const jitter = Number.isFinite(effJitter) && effJitter > 0 ? Math.random() * effJitter : 0
+  if (!limited) {
+    // 仅抖动时没有跨请求排队，不读时钟，也不占账号槽位。
+    if (jitter > 0) await sleep(jitter)
+    return
+  }
 
   /**
    * 🔴 **必须先占位、再 await**（2026-10-21 审查补，并发专项）。
@@ -147,25 +187,6 @@ export async function throttleUpstream(
    * 否则「槽位 + 随机抖动」可能让相邻两个的**实际**放行时刻反而靠近，
    * 等于把整形好的节奏又打散回去。
    */
-  if (lastReleaseAt.size > MAX_KEYS) lastReleaseAt.clear()
-
-  if (effQps > 0) {
-    const minInterval = 1000 / effQps
-    const t = now()
-    const last = lastReleaseAt.get(key)
-    // 预约：不早于「现在」，也不早于「上一个出场 + 最小间隔」
-    const slot = (last === undefined ? t : Math.max(t, last + minInterval))
-      + (effJitter > 0 ? Math.random() * effJitter : 0)
-    lastReleaseAt.set(key, slot)
-    const wait = slot - t
-    if (wait > 0) await sleep(wait)
-    return
-  }
-
-  // 只开抖动、不限速：仍然把抖动预约进 Map，保持键的语义一致
-  const t0 = now()
-  const slot = t0 + (effJitter > 0 ? Math.random() * effJitter : 0)
-  lastReleaseAt.set(key, slot)
-  const wait = slot - t0
+  const wait = reserve(key, now(), 1000 / effQps, jitter)
   if (wait > 0) await sleep(wait)
 }

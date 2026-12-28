@@ -161,63 +161,38 @@ function mergeReasoningContent(dst: Msg, src: Msg): void {
   dst.reasoning_content = typeof prev === 'string' && prev !== '' ? `${prev}\n${rc}` : rc
 }
 
-/**
- * 单个 assistant 的 `tool_calls` 逐项修整：
- * - 剔除**名字为空**的调用（Go 侧记录过它跨 provider 传染，上游报 11133 且不指出字段）；
- * - `function.arguments` 不是字符串时序列化成 JSON 字符串，缺省补 `"{}"`
- *  （上游 Go 结构体把它定死为 string，传对象/数组/数字会 400 `code=11101`）。
- *
- * @returns 修整后的数组；无改动时返回 `undefined`
- */
-function fixToolCalls(calls: unknown[]): unknown[] | undefined {
-  let changed = false
-  const out: unknown[] = []
-  for (const call of calls) {
-    if (!isObj(call)) {
-      changed = true
-      continue
-    }
-    const fn = call.function
-    if (!isObj(fn)) {
-      changed = true
-      continue
-    }
-    const name = fn.name
-    if (typeof name !== 'string' || name === '') {
-      changed = true
-      continue
-    }
-    const args = fn.arguments
-    if (typeof args === 'string') {
-      out.push(call)
-      continue
-    }
-    let text: string
-    if (args === undefined || args === null) {
-      text = '{}'
-    } else {
-      try {
-        text = JSON.stringify(args) ?? '{}'
-      } catch {
-        text = String(args)
-      }
-    }
-    changed = true
-    out.push({ ...call, function: { ...fn, arguments: text } })
+const DROP = Symbol('drop')
+
+/** 按需复制前缀。保持原样或只读检查时，连长数组的浅拷贝也不分配。 */
+function mapChanged(values: unknown[], transform: (value: unknown) => unknown): unknown[] {
+  let out: unknown[] | undefined
+  for (let i = 0; i < values.length; i += 1) {
+    const value = values[i]
+    const next = transform(value)
+    if (!Object.is(next, value)) out ??= values.slice(0, i)
+    if (next !== DROP) out?.push(next)
   }
-  return changed ? out : undefined
+  return out ?? values
 }
 
-/** 提取单条 assistant 消息 `tool_calls` 里的非空字符串调用 ID（保持声明顺序）。 */
-function declaredToolCallIds(raw: unknown): string[] {
-  if (!isObj(raw) || raw.role !== 'assistant' || !Array.isArray(raw.tool_calls)) return []
-  const ids: string[] = []
-  for (const tc of raw.tool_calls as unknown[]) {
-    if (isObj(tc) && typeof tc.id === 'string' && tc.id !== '') {
-      ids.push(tc.id)
+/** 剔除无名调用，补齐上游要求的字符串参数。 */
+function fixToolCall(call: unknown): unknown {
+  if (!isObj(call) || !isObj(call.function)) return DROP
+  const fn = call.function
+  if (typeof fn.name !== 'string' || fn.name === '') return DROP
+  const args = fn.arguments
+  if (typeof args === 'string') return call
+  let text: string
+  if (args === undefined || args === null) {
+    text = '{}'
+  } else {
+    try {
+      text = JSON.stringify(args) ?? '{}'
+    } catch {
+      text = String(args)
     }
   }
-  return ids
+  return { ...call, function: { ...fn, arguments: text } }
 }
 
 /**
@@ -243,89 +218,51 @@ function declaredToolCallIds(raw: unknown): string[] {
 export function reorderEarlyToolResults(messages: unknown[]): unknown[] {
   if (messages.length < 2) return messages
 
-  interface DeclSlot {
-    declIdx: number
-    claimed: boolean
-  }
-  const slotsById = new Map<string, DeclSlot[]>()
+  const slotsById = new Map<string, { indices: number[]; next: number }>()
   for (let i = 0; i < messages.length; i += 1) {
-    for (const id of declaredToolCallIds(messages[i])) {
-      let list = slotsById.get(id)
-      if (list === undefined) {
-        list = []
-        slotsById.set(id, list)
-      }
-      list.push({ declIdx: i, claimed: false })
+    const msg = messages[i]
+    if (!isObj(msg) || msg.role !== 'assistant' || !Array.isArray(msg.tool_calls)) continue
+    for (const call of msg.tool_calls) {
+      if (!isObj(call) || typeof call.id !== 'string' || call.id === '') continue
+      const slots = slotsById.get(call.id)
+      if (slots === undefined) slotsById.set(call.id, { indices: [i], next: 0 })
+      else slots.indices.push(i)
     }
   }
   if (slotsById.size === 0) return messages
 
-  const early = new Array<boolean>(messages.length).fill(false)
+  const early = new Set<number>()
   const group = new Map<number, unknown[]>()
-  let anyEarly = false
-
   for (let i = 0; i < messages.length; i += 1) {
     const raw = messages[i]
-    if (!isObj(raw) || raw.role !== 'tool') continue
-    const id = raw.tool_call_id
-    if (typeof id !== 'string' || id === '') continue
-    const slots = slotsById.get(id)
-    if (slots === undefined) continue
+    if (!isObj(raw) || raw.role !== 'tool' || typeof raw.tool_call_id !== 'string') continue
+    const slots = slotsById.get(raw.tool_call_id)
+    if (slots === undefined || slots.next === slots.indices.length) continue
 
-    // 优先匹配前序（declIdx < i）尚未配对的最近/最早声明槽位 ⇒ 顺序正常，不搬移
-    let matchedPrior = false
-    for (const slot of slots) {
-      if (slot.declIdx >= i) break
-      if (!slot.claimed) {
-        slot.claimed = true
-        matchedPrior = true
-        break
-      }
-    }
-    if (matchedPrior) continue
-
-    // 无前序未配对声明：向后找最近（declIdx > i）尚未认领的声明槽位
-    for (const slot of slots) {
-      if (slot.declIdx > i && !slot.claimed) {
-        slot.claimed = true
-        early[i] = true
-        anyEarly = true
-        let bucket = group.get(slot.declIdx)
-        if (bucket === undefined) {
-          bucket = []
-          group.set(slot.declIdx, bucket)
-        }
-        bucket.push(raw)
-        break
-      }
-    }
+    // 声明按消息序排列，同一条消息不可能又是结果。最早未占槽位必为前序或最近的后序。
+    const declIdx = slots.indices[slots.next++]!
+    if (declIdx < i) continue
+    early.add(i)
+    const bucket = group.get(declIdx)
+    if (bucket === undefined) group.set(declIdx, [raw])
+    else bucket.push(raw)
   }
-
-  if (!anyEarly) return messages
+  if (early.size === 0) return messages
 
   const out: unknown[] = []
-  const pending: unknown[] = []
-  const flush = (): void => {
-    if (pending.length === 0) return
-    out.push(...pending)
-    pending.length = 0
-  }
-
+  let pending: unknown[] | undefined
   for (let i = 0; i < messages.length; i += 1) {
-    if (early[i]) continue
+    if (early.has(i)) continue
     const raw = messages[i]
-    const role = isObj(raw) && typeof raw.role === 'string' ? raw.role : ''
-    // 紧随所属 assistant 的连续正常 tool 结果先出；遇到非 tool 消息时把同批早到结果补在末尾
-    if (pending.length > 0 && role !== 'tool') {
-      flush()
+    // 先出紧随声明的正常结果，再补早到结果。逐项写出避免大批次触及函数参数上限。
+    if (pending !== undefined && (!isObj(raw) || raw.role !== 'tool')) {
+      for (const tool of pending) out.push(tool)
+      pending = undefined
     }
     out.push(raw)
-    const attached = group.get(i)
-    if (attached !== undefined) {
-      pending.push(...attached)
-    }
+    if (pending === undefined) pending = group.get(i)
   }
-  flush()
+  if (pending !== undefined) for (const tool of pending) out.push(tool)
   return out
 }
 
@@ -344,35 +281,41 @@ export function reorderEarlyToolResults(messages: unknown[]): unknown[] {
  */
 export function mergeAdjacentToolCalls(messages: unknown[]): unknown[] {
   if (messages.length < 2) return messages
-  const out: unknown[] = []
-  let changed = false
-  for (const m of messages) {
-    const prev = out.length > 0 ? out[out.length - 1] : undefined
-    if (isObj(m) && m.role === 'assistant' && isObj(prev) && prev.role === 'assistant') {
+  let out: unknown[] | undefined
+  let mergedCalls: unknown[] | undefined
+  let prev = messages[0]
+  for (let i = 1; i < messages.length; i += 1) {
+    const m = messages[i]
+    if (isObj(m) && m.role === 'assistant' && isObj(prev) && prev.role === 'assistant'
+      && Array.isArray(prev.tool_calls) && prev.tool_calls.length > 0) {
       const calls = m.tool_calls
-      const prevCalls = prev.tool_calls
-      // 形态 1
-      if (Array.isArray(calls) && calls.length > 0 && isEmptyContent(m.content)
-        && Array.isArray(prevCalls) && prevCalls.length > 0) {
-        const merged: Msg = { ...prev, tool_calls: [...prevCalls, ...calls] }
+      const addCalls = Array.isArray(calls) && calls.length > 0 && isEmptyContent(m.content)
+      const addText = !('tool_calls' in m) && typeof m.content === 'string' && m.content !== ''
+        && isEmptyContent(prev.content)
+      if (addCalls || addText) {
+        out ??= messages.slice(0, i)
+        // 每批只复制一次调用数组，后续拆分的声明直接追加到本批的副本。
+        let merged = prev
+        if (addCalls) {
+          if (mergedCalls === undefined) {
+            mergedCalls = prev.tool_calls.slice()
+            merged = { ...prev, tool_calls: mergedCalls }
+          }
+          for (const call of calls) mergedCalls.push(call)
+        } else {
+          merged = { ...prev, content: m.content }
+        }
         mergeReasoningContent(merged, m)
+        prev = merged
         out[out.length - 1] = merged
-        changed = true
-        continue
-      }
-      // 形态 2
-      if (!('tool_calls' in m) && typeof m.content === 'string' && m.content !== ''
-        && Array.isArray(prevCalls) && prevCalls.length > 0 && isEmptyContent(prev.content)) {
-        const merged: Msg = { ...prev, content: m.content }
-        mergeReasoningContent(merged, m)
-        out[out.length - 1] = merged
-        changed = true
         continue
       }
     }
-    out.push(m)
+    mergedCalls = undefined
+    prev = m
+    out?.push(m)
   }
-  return changed ? out : messages
+  return out ?? messages
 }
 
 /**
@@ -386,61 +329,39 @@ export function mergeAdjacentToolCalls(messages: unknown[]): unknown[] {
  */
 export function repackToolResultBlocks(messages: unknown[]): unknown[] {
   if (messages.length < 3) return messages
-  const out: unknown[] = []
-  let changed = false
+  let out: unknown[] | undefined
+  const between: unknown[] = []
   let i = 0
   while (i < messages.length) {
-    const m = messages[i]
-    if (!isObj(m) || m.role !== 'assistant' || !Array.isArray(m.tool_calls) || m.tool_calls.length === 0) {
-      out.push(m)
-      i += 1
-      continue
-    }
-    const want = new Set<string>()
-    for (const tc of m.tool_calls as unknown[]) {
-      if (isObj(tc) && typeof tc.id === 'string' && tc.id !== '') want.add(tc.id)
-    }
-    out.push(m)
-    i += 1
-    const results: unknown[] = []
-    const between: unknown[] = []
+    const m = messages[i++]
+    out?.push(m)
+    if (!isObj(m) || m.role !== 'assistant' || !Array.isArray(m.tool_calls) || m.tool_calls.length === 0) continue
+
+    // 只有插队消息之后又出现本批结果时才需要分组，常见的连续结果不建输出数组。
+    const want = toolCallIds(m.tool_calls)
+    between.length = 0
     while (i < messages.length) {
       const mm = messages[i]
-      if (!isObj(mm)) break
-      if (mm.role === 'tool') {
-        const id = mm.tool_call_id
-        if (typeof id === 'string' && want.has(id)) {
-          results.push(mm)
-          i += 1
-          continue
-        }
+      if (!isObj(mm) || mm.role === 'assistant') break
+      if (mm.role === 'tool' && typeof mm.tool_call_id === 'string' && want.has(mm.tool_call_id)) {
+        if (between.length > 0) out ??= messages.slice(0, i - between.length)
+        out?.push(mm)
+      } else {
+        between.push(mm)
       }
-      // 任何 assistant 都结束这一批
-      if (mm.role === 'assistant') break
-      // 非本批结果消息（含 developer/system/user 提示，或夹在批次中间的孤儿 tool 结果）：
-      // 只有在**下一个 assistant 之前还存在属于本批的合法结果**时才算「插队者」（挪到整批之后），
-      // 穿透孤儿结果继续向后扫描，防止孤儿结果把后续同批合法结果拦在 notice 后面（Issue #26）。
-      let hasMoreBatchResults = false
-      for (let k = i + 1; k < messages.length; k += 1) {
-        const nx = messages[k]
-        if (!isObj(nx) || nx.role === 'assistant') break
-        if (nx.role === 'tool' && typeof nx.tool_call_id === 'string' && want.has(nx.tool_call_id)) {
-          hasMoreBatchResults = true
-          break
-        }
-      }
-      if (!hasMoreBatchResults) break
-      between.push(mm)
       i += 1
     }
-    if (results.length > 0) {
-      out.push(...results, ...between)
-      if (between.length > 0) changed = true
-    } else {
-      out.push(...between)
-    }
+    if (out !== undefined) for (const msg of between) out.push(msg)
   }
-  return changed ? out : messages
+  return out ?? messages
+}
+
+function toolCallIds(calls: unknown[]): Set<string> {
+  const ids = new Set<string>()
+  for (const tc of calls) {
+    if (isObj(tc) && typeof tc.id === 'string' && tc.id !== '') ids.add(tc.id)
+  }
+  return ids
 }
 
 /**
@@ -452,90 +373,41 @@ export function repackToolResultBlocks(messages: unknown[]): unknown[] {
  *   只保留第一条，删除后续重复回放；跨轮合法复用同一 ID（如多轮 `call_0`）互不干扰。
  */
 export function cleanupOrphanToolCalls(messages: unknown[]): unknown[] {
-  interface BatchTracker {
-    declared: Set<string>
-    matched: Set<string>
-  }
-  const batchesByAssistantIdx = new Map<number, BatchTracker>()
-  const keptToolIndices = new Set<number>()
-  let sawToolOrCall = false
-  let activeBatch: BatchTracker | undefined
+  let out: unknown[] | undefined
+  let batch: { index: number; calls: unknown[]; pending: Set<string>; matched: Set<string> } | undefined
 
-  for (let idx = 0; idx < messages.length; idx += 1) {
-    const m = messages[idx]
-    if (!isObj(m)) continue
-    if (m.role === 'assistant') {
-      if (Array.isArray(m.tool_calls) && m.tool_calls.length > 0) {
-        sawToolOrCall = true
-        const declared = new Set<string>()
-        for (const tc of m.tool_calls as unknown[]) {
-          if (isObj(tc) && typeof tc.id === 'string' && tc.id !== '') {
-            declared.add(tc.id)
-          }
-        }
-        activeBatch = { declared, matched: new Set<string>() }
-        batchesByAssistantIdx.set(idx, activeBatch)
-      } else {
-        activeBatch = undefined
-      }
-      continue
-    }
-    if (m.role === 'tool') {
-      sawToolOrCall = true
+  // 只保留当前 assistant 的配对状态。下一条 assistant 到来时，本批的声明即可定稿。
+  function finishBatch(end: number): void {
+    if (batch === undefined || batch.matched.size === batch.calls.length) return
+    const { index, calls, matched } = batch
+    const kept = calls.filter((tc) => isObj(tc) && typeof tc.id === 'string' && matched.delete(tc.id))
+    out ??= messages.slice(0, end)
+    const copy: Msg = { ...out[index] as Msg }
+    if (kept.length > 0) copy.tool_calls = kept
+    else delete copy.tool_calls
+    out[index] = copy
+  }
+
+  for (let i = 0; i < messages.length; i += 1) {
+    const m = messages[i]
+    if (isObj(m) && m.role === 'assistant') {
+      finishBatch(i)
+      const calls = m.tool_calls
+      batch = Array.isArray(calls) && calls.length > 0
+        ? { index: out?.length ?? i, calls, pending: toolCallIds(calls), matched: new Set() }
+        : undefined
+    } else if (isObj(m) && m.role === 'tool') {
       const id = m.tool_call_id
-      if (
-        activeBatch !== undefined &&
-        typeof id === 'string' &&
-        id !== '' &&
-        activeBatch.declared.has(id) &&
-        !activeBatch.matched.has(id)
-      ) {
-        activeBatch.matched.add(id)
-        keptToolIndices.add(idx)
-      }
-    }
-  }
-  if (!sawToolOrCall) return messages
-
-  let changed = false
-  const out: unknown[] = []
-  for (let idx = 0; idx < messages.length; idx += 1) {
-    const m = messages[idx]
-    if (!isObj(m)) {
-      out.push(m)
-      continue
-    }
-    if (m.role === 'tool') {
-      if (keptToolIndices.has(idx)) {
-        out.push(m)
-      } else {
-        changed = true
-      }
-      continue
-    }
-    if (m.role === 'assistant' && Array.isArray(m.tool_calls) && m.tool_calls.length > 0) {
-      const batch = batchesByAssistantIdx.get(idx)
-      const matched = batch?.matched ?? new Set<string>()
-      const seenDecl = new Set<string>()
-      const calls = m.tool_calls as unknown[]
-      const kept = calls.filter((tc) => {
-        if (!isObj(tc) || typeof tc.id !== 'string' || !matched.has(tc.id)) return false
-        if (seenDecl.has(tc.id)) return false
-        seenDecl.add(tc.id)
-        return true
-      })
-      if (kept.length !== calls.length) {
-        changed = true
-        const copy: Msg = { ...m }
-        if (kept.length > 0) copy.tool_calls = kept
-        else delete copy.tool_calls
-        out.push(copy)
+      if (batch === undefined || typeof id !== 'string' || !batch.pending.delete(id)) {
+        out ??= messages.slice(0, i)
         continue
       }
+      batch.matched.add(id)
     }
-    out.push(m)
+    out?.push(m)
   }
-  return changed ? out : messages
+  finishBatch(messages.length)
+  return out ?? messages
 }
 
 /** 消息裁剪结果。 */
@@ -686,79 +558,36 @@ export function trimMessagesByLimit(messages: unknown[], limit: number): TrimMes
  * @returns 清理后的消息数组（无改动时返回原数组）
  */
 export function cleanupToolPairing(messages: unknown[]): unknown[] {
-  // ⚡ 性能快判：如果消息历史中完全没有 developer、tool 角色，也没有任何 tool_calls，
-  // 直接原样返回，彻底免除双重扫描与新数组内存分配（长对话省下数毫秒 CPU）。
-  let needsScan = false
-  for (const raw of messages) {
-    if (raw !== null && typeof raw === 'object') {
-      const msg = raw as Record<string, unknown>
-      if (msg.role === 'developer' || msg.role === 'tool' || msg.tool_calls !== undefined) {
-        needsScan = true
-        break
-      }
-    }
-  }
-  if (!needsScan) return messages
+  return normalizePairing(messages, fixToolCall)
+}
 
-  let out: unknown[] = []
-  let changed = false
-
-  for (const raw of messages) {
-    if (!isObj(raw)) {
-      out.push(raw)
-      continue
-    }
-    const msg = raw
-
-    // ⚠️ **处理 `role: 'developer'` 消息**（实测缺陷，用户报两处 11128）。
-    //
-    // OpenAI 的**新**规范引入了 `developer` 角色，而**上游只认**
-    // `system` / `user` / `assistant` / `tool`。
-    // 实测：pi（`pi-coding-agent`）把系统提示词放在
-    // `{role:'developer', content:'You are an expert coding assistant…'}` 里，
-    // 原样转发 ⇒ 上游判定「首条不是 system」⇒ 国际版回
-    // `11128 Illegal API invocation from an unapproved channel`。
-    //
-    // 内容非空时**降级为 `system`**（保住提示词语义），只有空内容（纯元数据，如
-    // `tool-addition` / `tool-removal`）才真正丢弃。
+function normalizePairing(messages: unknown[], normalizeCall: (call: unknown) => unknown): unknown[] {
+  let hasTools = false
+  const fixed = mapChanged(messages, (msg) => {
+    if (!isObj(msg)) return msg
     if (msg.role === 'developer') {
+      // 上游只认 system。纯元数据丢弃，其余保留完整内容，不拼接长文本。
       const content = msg.content
-      const text = typeof content === 'string'
-        ? content
-        : Array.isArray(content)
-          ? content.map((b) => (isObj(b) && typeof b.text === 'string' ? b.text : '')).join('')
-          : ''
-      changed = true
-      if (text.trim() === '') continue // 纯元数据 ⇒ 丢弃
-      out.push({ role: 'system', content: msg.content })
-      continue
+      const hasText = typeof content === 'string'
+        ? content.trim() !== ''
+        : Array.isArray(content) && content.some((b) => isObj(b) && typeof b.text === 'string' && b.text.trim() !== '')
+      return hasText ? { role: 'system', content } : DROP
     }
+    if (msg.role === 'tool') hasTools = true
+    if (msg.role !== 'assistant' || !Array.isArray(msg.tool_calls)) return msg
+    const calls = mapChanged(msg.tool_calls, normalizeCall)
+    if (calls.length > 0) hasTools = true
+    if (calls === msg.tool_calls) return msg
+    const copy = { ...msg }
+    if (calls.length > 0) copy.tool_calls = calls
+    else delete copy.tool_calls
+    return copy
+  })
+  if (!hasTools) return fixed
 
-    if (msg.role === 'assistant' && Array.isArray(msg.tool_calls)) {
-      const fixed = fixToolCalls(msg.tool_calls as unknown[])
-      if (fixed !== undefined) {
-        changed = true
-        const copy: Msg = { ...msg }
-        if (fixed.length > 0) copy.tool_calls = fixed
-        else delete copy.tool_calls
-        out.push(copy)
-        continue
-      }
-    }
-
-    out.push(msg)
-  }
-
-  // ⚠️ 顺序即语义：先将早到的 tool 结果挪回所属声明之后，再合并拆开的声明，再重排插队消息，最后剪孤儿。
-  for (const step of [reorderEarlyToolResults, mergeAdjacentToolCalls, repackToolResultBlocks, cleanupOrphanToolCalls]) {
-    const next = step(out)
-    if (next !== out) {
-      changed = true
-      out = next
-    }
-  }
-
-  return changed ? out : messages
+  // 顺序即语义：早到结果归位 → 合并拆开的声明 → 重排插队消息 → 剪孤儿。
+  const merged = mergeAdjacentToolCalls(reorderEarlyToolResults(fixed))
+  return cleanupOrphanToolCalls(repackToolResultBlocks(merged))
 }
 
 /** 模型裸名（去掉 `provider/` 前缀，小写）。 */
@@ -904,30 +733,20 @@ export function fillDeepseekEffort(body: Record<string, unknown>): boolean {
  */
 export function backfillReasoningContent(messages: unknown[], model: unknown, thinkingEnabled: boolean): unknown[] {
   if (!bareModel(model).startsWith('deepseek')) return messages
-  let hasTrace = false
-  for (const m of messages) {
-    if (!isObj(m)) continue
-    if ((typeof m.reasoning === 'string' && m.reasoning !== '') || 'reasoning_content' in m) {
-      hasTrace = true
-      break
-    }
-  }
-  if (!thinkingEnabled && !hasTrace) return messages
+  if (!thinkingEnabled && !messages.some((m) => isObj(m)
+    && ((typeof m.reasoning === 'string' && m.reasoning !== '') || 'reasoning_content' in m))) return messages
 
-  let changed = false
-  const out = messages.map((m) => {
+  return mapChanged(messages, (m) => {
     if (!isObj(m) || m.role !== 'assistant') return m
     let rc = m.reasoning_content
     const needRc = typeof rc !== 'string'
     if (needRc) rc = typeof m.reasoning === 'string' ? m.reasoning : ''
     const needMirror = !(typeof m.reasoning === 'string' && m.reasoning !== '')
     if (!needRc && !needMirror) return m
-    changed = true
     const item: Msg = { ...m, reasoning_content: rc }
     if (needMirror) item.reasoning = rc !== '' ? rc : ' '
     return item
   })
-  return changed ? out : messages
 }
 
 /**
@@ -938,20 +757,12 @@ export function backfillReasoningContent(messages: unknown[], model: unknown, th
  * 转 Chat 的路径）常常产出只有图片没有文字的 text 段。
  */
 export function padEmptyTextParts(messages: unknown[]): unknown[] {
-  let changed = false
-  const out = messages.map((m) => {
+  return mapChanged(messages, (m) => {
     if (!isObj(m) || !Array.isArray(m.content)) return m
-    let touched = false
-    const parts = m.content.map((part) => {
-      if (!isObj(part) || part.type !== 'text' || typeof part.text !== 'string' || part.text !== '') return part
-      touched = true
-      return { ...part, text: ' ' }
-    })
-    if (!touched) return m
-    changed = true
-    return { ...m, content: parts }
+    const content = mapChanged(m.content, (part) =>
+      isObj(part) && part.type === 'text' && part.text === '' ? { ...part, text: ' ' } : part)
+    return content === m.content ? m : { ...m, content }
   })
-  return changed ? out : messages
 }
 
 /**
@@ -968,16 +779,13 @@ export function mirrorReasoningContent(messages: unknown[], model: unknown): unk
   // 剥离商汤小浣熊 sn- 前缀，使 raccoon/sn-kimi-* / sn-glm-* / sn-minimax-* 也能命中镜像
   const bare = bareModel(model).replace(/^sn-/, '')
   if (bare === '' || !REASONING_MIRROR_PREFIXES.some((prefix) => bare.startsWith(prefix))) return messages
-  let changed = false
-  const out = messages.map((m) => {
+  return mapChanged(messages, (m) => {
     if (!isObj(m) || m.role !== 'assistant') return m
     const rc = m.reasoning_content
     if (typeof rc !== 'string' || rc === '') return m
     if (typeof m.reasoning === 'string' && m.reasoning !== '') return m
-    changed = true
     return { ...m, reasoning: rc }
   })
-  return changed ? out : messages
 }
 
 /**
@@ -1037,10 +845,11 @@ const SCHEMA_VALID_TYPES = new Set(['string', 'number', 'integer', 'boolean', 'a
  *   **严禁递归进去按 Schema 改写**。
  */
 const SCHEMA_NULLABLE_DATA_KEYS = new Set(['default', 'const', 'example'])
-const SCHEMA_DATA_KEYS = new Set(['default', 'const', 'enum', 'example', 'examples'])
 
 /** 自身键是用户属性名/定义名的纯子 Schema 映射容器（容器键本身绝不当 Schema 关键字处理，`615dc75`）。 */
-const SCHEMA_MAP_CONTAINERS = ['properties', 'patternProperties', '$defs', 'definitions', 'dependentSchemas'] as const
+const SCHEMA_MAP_CONTAINERS = [
+  'properties', 'patternProperties', '$defs', 'definitions', 'dependentSchemas', 'dependentRequired', 'dependencies',
+] as const
 
 /** 组合子 Schema 列表关键字（空数组或非数组会被上游拒 11129，`dsh-connect-workbuddy` `#253`）。 */
 const SCHEMA_COMPOSITION_LISTS = ['allOf', 'anyOf', 'oneOf', 'prefixItems'] as const
@@ -1190,32 +999,13 @@ function inferEnumType(values: unknown[]): string {
   return kind
 }
 
-/** 将 draft-4 布尔型 `exclusiveMinimum` / `exclusiveMaximum` 安全转换为现代数值型（`dsh-connect-workbuddy` `#253`）。 */
-function normalizeExclusiveBound(
-  s: Msg,
-  exclusiveKey: 'exclusiveMinimum' | 'exclusiveMaximum',
-  boundKey: 'minimum' | 'maximum',
-  mark: () => void,
-): void {
-  const val = s[exclusiveKey]
-  if (val === false) {
-    delete s[exclusiveKey]
-    mark()
-    return
-  }
-  if (val !== true) return
-  const bound = s[boundKey]
-  if (typeof bound === 'number' && Number.isFinite(bound)) {
-    s[exclusiveKey] = bound
-    delete s[boundKey]
-  } else {
-    delete s[exclusiveKey]
-  }
-  mark()
+function schemaType(name: string): string {
+  const lower = name.trim().toLowerCase()
+  return Object.hasOwn(SCHEMA_TYPE_ALIAS, lower) ? SCHEMA_TYPE_ALIAS[lower]! : lower
 }
 
 /**
- * 递归规整单个 JSON Schema 节点（就地修改副本，合规字段零改动以稳定 prompt cache）。
+ * 递归规整单个 JSON Schema 节点。仅在修改时浅拷贝当前节点，合规分支与数据字面量按引用复用。
  *
  * 覆盖：
  * - 剔除值为 `null` 的非数据关键字，保留 `const: null` / `default: null` / `example: null`（`d6301fe`）；
@@ -1224,14 +1014,18 @@ function normalizeExclusiveBound(
  * - 严格区分 Schema 节点、容器键（`properties` / `dependencies` / `dependentRequired` 等）与数据键
  *   （`default` / `const` / `enum` / `example` / `examples`），绝不篡改用户参数名或数据字面量。
  */
-function normalizeSchema(s: Msg, mark: () => void, depth = 0): void {
-  if (depth > MAX_SCHEMA_DEPTH) return
+function normalizeSchema(original: Msg, depth = 0): Msg {
+  if (depth > MAX_SCHEMA_DEPTH) return original
+  let s = original
+  function edit(): Msg {
+    if (s === original) s = { ...original }
+    return s
+  }
 
   // 1. 剔除值为 null 的非数据关键字（保留 default:null / const:null / example:null）
   for (const k of Object.keys(s)) {
     if (s[k] === null && !SCHEMA_NULLABLE_DATA_KEYS.has(k)) {
-      delete s[k]
-      mark()
+      delete edit()[k]
     }
   }
 
@@ -1241,59 +1035,60 @@ function normalizeSchema(s: Msg, mark: () => void, depth = 0): void {
     if (k in s && typeof s[k] === 'string') {
       const parsed = parseSchemaNumericString(k, s[k])
       if (parsed !== undefined) {
-        s[k] = parsed
-        mark()
+        edit()[k] = parsed
       }
     }
   }
 
   // 3. Draft-4 布尔型开区间边界迁移（必须在数值类型校验前执行）
-  normalizeExclusiveBound(s, 'exclusiveMinimum', 'minimum', mark)
-  normalizeExclusiveBound(s, 'exclusiveMaximum', 'maximum', mark)
+  for (const key of ['exclusiveMinimum', 'exclusiveMaximum'] as const) {
+    if (typeof s[key] !== 'boolean') continue
+    const boundKey = key === 'exclusiveMinimum' ? 'minimum' : 'maximum'
+    const bound = s[boundKey]
+    if (s[key] && typeof bound === 'number' && Number.isFinite(bound)) {
+      edit()[key] = bound
+      delete edit()[boundKey]
+    } else {
+      delete edit()[key]
+    }
+  }
 
   // 4. 剥离无法被上游解析的外部 $ref（保留 #/... 文档内引用）
   if ('$ref' in s) {
     const ref = s.$ref
     if (typeof ref !== 'string' || ref.trim() === '' || !ref.startsWith('#')) {
-      delete s.$ref
-      mark()
+      delete edit().$ref
     }
   }
 
   // 5. 元 Schema 标量/数组关键字类型纠偏
   for (const k of SCHEMA_STRING_KEYWORDS) {
     if (k in s && typeof s[k] !== 'string') {
-      delete s[k]
-      mark()
+      delete edit()[k]
     }
   }
   for (const k of SCHEMA_NUMBER_KEYWORDS) {
     if (k in s && (typeof s[k] !== 'number' || !Number.isFinite(s[k] as number))) {
-      delete s[k]
-      mark()
+      delete edit()[k]
     }
   }
   for (const k of SCHEMA_BOOLEAN_KEYWORDS) {
     if (k in s && typeof s[k] !== 'boolean') {
-      delete s[k]
-      mark()
+      delete edit()[k]
     }
   }
   for (const k of ['enum', 'examples'] as const) {
     if (k in s && !Array.isArray(s[k])) {
-      delete s[k]
-      mark()
+      delete edit()[k]
     }
   }
 
   // 5. pattern 规整：剥离 \uD800–\uDFFF / \\uD800–\\uDFFF / 孤立代理区转义（e5d53ef / abed839），修复 \_（615dc75）
   if (typeof s.pattern === 'string') {
     if (hasIllegalSurrogatePattern(s.pattern)) {
-      delete s.pattern
-      mark()
+      delete edit().pattern
     } else if (s.pattern.includes('\\_')) {
-      s.pattern = s.pattern.replaceAll('\\_', '_')
-      mark()
+      edit().pattern = s.pattern.replaceAll('\\_', '_')
     }
   }
 
@@ -1301,55 +1096,45 @@ function normalizeSchema(s: Msg, mark: () => void, depth = 0): void {
   if ('type' in s) {
     const typ = s.type
     if (typeof typ === 'string') {
-      const lower = typ.trim().toLowerCase()
-      const alias = SCHEMA_TYPE_ALIAS[lower]
-      const next = alias ?? (SCHEMA_VALID_TYPES.has(lower) ? lower : undefined)
-      if (next === undefined) {
-        mark()
-        if ('properties' in s) s.type = 'object'
-        else if ('items' in s) s.type = 'array'
-        else delete s.type
+      const next = schemaType(typ)
+      if (!SCHEMA_VALID_TYPES.has(next)) {
+        if ('properties' in s) edit().type = 'object'
+        else if ('items' in s) edit().type = 'array'
+        else delete edit().type
       } else if (next !== typ) {
-        s.type = next
-        mark()
+        edit().type = next
       }
     } else if (Array.isArray(typ)) {
       const list: string[] = []
       for (const t of typ) {
         if (typeof t !== 'string' || t.trim() === '') continue
-        const lower = t.trim().toLowerCase()
-        const mapped = SCHEMA_TYPE_ALIAS[lower] ?? lower
+        const mapped = schemaType(t)
         if (SCHEMA_VALID_TYPES.has(mapped) && !list.includes(mapped)) {
           list.push(mapped)
         }
       }
       if (list.length === 0) {
-        delete s.type
-        mark()
+        delete edit().type
       } else if (list.length !== typ.length || list.some((t, i) => t !== typ[i])) {
-        s.type = list
-        mark()
+        edit().type = list
       }
     } else {
-      delete s.type
-      mark()
+      delete edit().type
     }
-  } else if (!('properties' in s) && Array.isArray(s.enum) && s.enum.length > 0) {
+  }
+  if (!('type' in s) && !('properties' in s) && Array.isArray(s.enum) && s.enum.length > 0) {
     const inferred = inferEnumType(s.enum)
     if (inferred !== '') {
-      s.type = inferred
-      mark()
+      edit().type = inferred
     }
   }
 
   if (s.type === 'object' || ('properties' in s && s.type === undefined)) {
     if (s.type === undefined) {
-      s.type = 'object'
-      mark()
+      edit().type = 'object'
     }
     if (!isObj(s.properties)) {
-      s.properties = {}
-      mark()
+      edit().properties = {}
     }
   }
 
@@ -1357,177 +1142,106 @@ function normalizeSchema(s: Msg, mark: () => void, depth = 0): void {
   if ('required' in s) {
     const req = s.required
     if (Array.isArray(req)) {
-      const cleaned: string[] = []
+      const names = new Set<string>()
+      let trimmed = false
       for (const x of req) {
         if (typeof x !== 'string') continue
-        const trimmed = x.trim()
-        if (trimmed === '' || cleaned.includes(trimmed)) continue
-        cleaned.push(trimmed)
+        const name = x.trim()
+        if (name !== '') names.add(name)
+        if (name !== x) trimmed = true
       }
-      if (cleaned.length === 0) {
-        delete s.required
-        mark()
-      } else if (cleaned.length !== req.length || cleaned.some((x, i) => x !== req[i])) {
-        s.required = cleaned
-        mark()
-      }
+      if (names.size === 0) delete edit().required
+      else if (trimmed || names.size !== req.length) edit().required = [...names]
     } else if (typeof req === 'string' && req.trim() !== '') {
-      s.required = [req.trim()]
-      mark()
+      edit().required = [req.trim()]
     } else {
-      delete s.required
-      mark()
+      delete edit().required
     }
   }
 
-  // 8. items 规整（解包 tuple 数组，递归子 Schema）
-  if ('items' in s) {
-    const items = s.items
-    if (Array.isArray(items)) {
-      const first = items.find(isObj)
-      s.items = first !== undefined ? { ...first } : { type: 'string' }
-      mark()
-      if (isObj(s.items)) normalizeSchema(s.items, mark, depth + 1)
-    } else if (isObj(items)) {
-      normalizeSchema(items, mark, depth + 1)
-    } else if (typeof items !== 'boolean') {
-      delete s.items
-      mark()
-    }
+  // 8. items 允许布尔值或子 Schema，tuple 取第一个对象。
+  if (Array.isArray(s.items)) {
+    const first = s.items.find(isObj)
+    edit().items = first === undefined ? { type: 'string' } : normalizeSchema(first, depth + 1)
+  } else if ('items' in s && !isObj(s.items) && typeof s.items !== 'boolean') {
+    delete edit().items
+  } else if (isObj(s.items)) {
+    const next = normalizeSchema(s.items, depth + 1)
+    if (next !== s.items) edit().items = next
   }
 
-  // 9. 容器级映射：键名是用户属性名/定义名（绝不当 Schema 关键字改写），仅递归其子 Schema
+  // 9. 映射和依赖容器中的键是用户属性名。只在子节点变更时复制容器。
   for (const key of SCHEMA_MAP_CONTAINERS) {
     if (!(key in s)) continue
     const container = s[key]
     if (!isObj(container)) {
-      if (key === 'properties' && s.type === 'object') s.properties = {}
-      else delete s[key]
-      mark()
+      delete edit()[key]
       continue
     }
-    if (key === 'patternProperties') {
-      let keyFixed = false
-      const rebuilt: Msg = {}
-      for (const [pk, pv] of Object.entries(container)) {
-        let nextKey = pk
-        if (hasIllegalSurrogatePattern(nextKey)) {
-          keyFixed = true
-          continue
-        }
-        if (nextKey.includes('\\_')) {
-          nextKey = nextKey.replaceAll('\\_', '_')
-          keyFixed = true
-        }
-        rebuilt[nextKey] = pv
-      }
-      if (keyFixed) {
-        s.patternProperties = rebuilt
-        mark()
-      }
-    }
-    const target = s[key] as Msg
-    for (const [propName, child] of Object.entries(target)) {
-      if (child === null) {
-        delete target[propName]
-        mark()
-        continue
-      }
-      if (isObj(child)) {
-        normalizeSchema(child, mark, depth + 1)
-      } else if (typeof child !== 'boolean') {
-        delete target[propName]
-        mark()
-      }
-    }
+    const next = normalizeSchemaMap(container, key, depth)
+    if (next !== container) edit()[key] = next
   }
 
-  // 10. 依赖容器：dependentRequired 与 draft-4/7 dependencies（键是用户属性名！）
-  if ('dependentRequired' in s) {
-    const dr = s.dependentRequired
-    if (!isObj(dr)) {
-      delete s.dependentRequired
-      mark()
-    } else {
-      for (const [propName, depList] of Object.entries(dr)) {
-        if (!Array.isArray(depList)) {
-          delete dr[propName]
-          mark()
-          continue
-        }
-        const cleaned = depList.filter((x): x is string => typeof x === 'string' && x.trim() !== '')
-        if (cleaned.length !== depList.length) {
-          dr[propName] = cleaned
-          mark()
-        }
-      }
-    }
-  }
-
-  if ('dependencies' in s) {
-    const deps = s.dependencies
-    if (!isObj(deps)) {
-      delete s.dependencies
-      mark()
-    } else {
-      for (const [propName, depVal] of Object.entries(deps)) {
-        if (depVal === null) {
-          delete deps[propName]
-          mark()
-        } else if (Array.isArray(depVal)) {
-          const cleaned = depVal.filter((x): x is string => typeof x === 'string' && x.trim() !== '')
-          if (cleaned.length !== depVal.length) {
-            deps[propName] = cleaned
-            mark()
-          }
-        } else if (isObj(depVal)) {
-          normalizeSchema(depVal, mark, depth + 1)
-        } else if (typeof depVal !== 'boolean') {
-          delete deps[propName]
-          mark()
-        }
-      }
-    }
-  }
-
-  // 11. 组合子 Schema 列表（allOf / anyOf / oneOf / prefixItems）
+  // 10. 组合子 Schema 列表
   for (const key of SCHEMA_COMPOSITION_LISTS) {
     if (!(key in s)) continue
-    const rawList = s[key]
-    if (!Array.isArray(rawList) || rawList.length === 0) {
-      delete s[key]
-      mark()
+    const raw = s[key]
+    if (!Array.isArray(raw) || raw.length === 0) {
+      delete edit()[key]
       continue
     }
-    const kept = rawList.filter((v) => isObj(v) || typeof v === 'boolean')
-    if (kept.length === 0) {
-      delete s[key]
-      mark()
-      continue
-    }
-    if (kept.length !== rawList.length) {
-      s[key] = kept
-      mark()
-    }
-    for (const v of kept) {
-      if (isObj(v)) normalizeSchema(v, mark, depth + 1)
-    }
+    const kept = mapChanged(raw, (value) => {
+      if (isObj(value)) return normalizeSchema(value, depth + 1)
+      return typeof value === 'boolean' ? value : DROP
+    })
+    if (kept.length === 0) delete edit()[key]
+    else if (kept !== raw) edit()[key] = kept
   }
 
-  // 12. 单子 Schema 关键字（additionalProperties / not / if / then / else / contains / propertyNames）
+  // 11. 单子 Schema 关键字
   for (const key of SCHEMA_SINGLE_SUBSCHEMAS) {
     if (!(key in s)) continue
     const sub = s[key]
     if (typeof sub === 'boolean') continue
-    if (isObj(sub)) {
-      normalizeSchema(sub, mark, depth + 1)
-    } else {
-      delete s[key]
-      mark()
+    if (!isObj(sub)) {
+      delete edit()[key]
+      continue
     }
+    const next = normalizeSchema(sub, depth + 1)
+    if (next !== sub) edit()[key] = next
   }
 
-  void SCHEMA_DATA_KEYS
+  return s
+}
+
+function normalizeSchemaMap(original: Msg, key: string, depth: number): Msg {
+  let map = original
+  if (key === 'patternProperties') {
+    const names = Object.keys(original)
+    if (names.some((n) => n.includes('\\_') || hasIllegalSurrogatePattern(n))) {
+      // fromEntries 也能保留名为 __proto__ 的普通自有属性。
+      map = Object.fromEntries(names.filter((n) => !hasIllegalSurrogatePattern(n))
+        .map((n) => [n.replaceAll('\\_', '_'), original[n]]))
+    }
+  }
+  for (const name of Object.keys(map)) {
+    const value = map[name]
+    let next: unknown
+    if ((key === 'dependentRequired' || key === 'dependencies') && Array.isArray(value)) {
+      next = mapChanged(value, (item) => typeof item === 'string' && item.trim() !== '' ? item : DROP)
+    } else if (key !== 'dependentRequired' && isObj(value)) {
+      next = normalizeSchema(value, depth + 1)
+    } else if (key !== 'dependentRequired' && typeof value === 'boolean') {
+      continue
+    } else {
+      next = DROP
+    }
+    if (next === value) continue
+    if (map === original) map = { ...original }
+    if (next === DROP) delete map[name]
+    else map[name] = next
+  }
+  return map
 }
 
 /**
@@ -1539,17 +1253,9 @@ export function normalizeResponseFormatSchema(body: Record<string, unknown>): bo
   if (!isObj(rf) || rf.type !== 'json_schema') return false
   const js = rf.json_schema
   if (!isObj(js) || !isObj(js.schema)) return false
-  let changed = false
-  const cloned = structuredClone(js.schema) as Msg
-  normalizeSchema(cloned, () => { changed = true }, 0)
-  if (!changed) return false
-  body.response_format = {
-    ...rf,
-    json_schema: {
-      ...js,
-      schema: cloned,
-    },
-  }
+  const schema = normalizeSchema(js.schema)
+  if (schema === js.schema) return false
+  body.response_format = { ...rf, json_schema: { ...js, schema } }
   return true
 }
 
@@ -1558,31 +1264,12 @@ export function normalizeResponseFormatSchema(body: Record<string, unknown>): bo
  */
 export function normalizeToolParameters(params: unknown): Msg {
   if (!isObj(params)) return { type: 'object', properties: {} }
-  let changed = false
-  const mark = (): void => {
-    changed = true
-  }
-  const p = structuredClone(params) as Msg
-  if (typeof p.type === 'string') {
-    const lower = p.type.trim().toLowerCase()
-    const mapped = SCHEMA_TYPE_ALIAS[lower] ?? lower
-    if (mapped !== 'object') {
-      p.type = 'object'
-      mark()
-    } else if (p.type !== 'object') {
-      p.type = 'object'
-      mark()
-    }
-  } else {
-    p.type = 'object'
-    mark()
-  }
-  if (!isObj(p.properties)) {
-    p.properties = {}
-    mark()
-  }
-  normalizeSchema(p, mark, 0)
-  return changed ? p : params
+  if (params.type === 'object' && isObj(params.properties)) return normalizeSchema(params)
+  return normalizeSchema({
+    ...params,
+    type: 'object',
+    properties: isObj(params.properties) ? params.properties : {},
+  })
 }
 
 /** 修一个 function 定义的 `parameters`（返回新对象；无改动返回原对象）。 */
@@ -1602,51 +1289,34 @@ function normalizeFunctionDef(fn: Msg): Msg {
  * @returns 是否改动
  */
 export function normalizeTools(body: Record<string, unknown>): boolean {
-  let changed = false
-  if ('functions' in body && !('tools' in body)) {
-    const funcs = body.functions
-    delete body.functions
-    changed = true
-    if (Array.isArray(funcs)) body.tools = funcs.filter(isObj).map((f) => ({ type: 'function', function: f }))
-  }
-  if (!('tools' in body)) return changed
-  const tools = body.tools
+  const legacy = 'functions' in body && !('tools' in body)
+  if (!legacy && !('tools' in body)) return false
+  const tools = legacy ? body.functions : body.tools
+  if (legacy) delete body.functions
   if (!Array.isArray(tools) || tools.length === 0) {
     delete body.tools
     return true
   }
-  const norm: unknown[] = []
-  for (const t of tools) {
-    if (!isObj(t)) {
-      changed = true
-      continue
-    }
+  const norm = mapChanged(tools, (t) => {
+    if (!isObj(t)) return DROP
+    if (legacy) return { type: 'function', function: normalizeFunctionDef(t) }
     if (!isObj(t.function)) {
-      if (typeof t.name !== 'string' || t.name === '') {
-        changed = true
-        continue
-      }
+      if (typeof t.name !== 'string' || t.name === '') return DROP
       const fn: Msg = {
         name: t.name,
         description: typeof t.description === 'string' ? t.description : '',
-        parameters: t.parameters ?? {},
+        parameters: normalizeToolParameters(t.parameters),
       }
       if ('strict' in t) fn.strict = t.strict
-      norm.push({ type: 'function', function: normalizeFunctionDef(fn) })
-      changed = true
-      continue
+      return { type: 'function', function: fn }
     }
     const fn = normalizeFunctionDef(t.function)
-    if (fn !== t.function || t.type !== 'function') {
-      norm.push({ ...t, type: 'function', function: fn })
-      changed = true
-    } else {
-      norm.push(t)
-    }
-  }
+    return fn === t.function && t.type === 'function' ? t : { ...t, type: 'function', function: fn }
+  })
+  if (norm === tools) return false
   if (norm.length > 0) body.tools = norm
   else delete body.tools
-  return changed
+  return true
 }
 
 // ── 客户端指纹脱敏（移植自 workbuddy2api-hub `sanitize_text` / `sanitize_messages`） ──
@@ -1753,20 +1423,6 @@ export function stripInjectedAssistantHead(text: string): string {
   return out
 }
 
-function stripInjectedHeadFromContent(content: unknown): unknown {
-  if (typeof content === 'string') return stripInjectedAssistantHead(content)
-  if (!Array.isArray(content)) return content
-  let changed = false
-  const out = content.map((part) => {
-    if (!isObj(part) || part.type !== 'text' || typeof part.text !== 'string') return part
-    const next = stripInjectedAssistantHead(part.text)
-    if (next === part.text) return part
-    changed = true
-    return { ...part, text: next }
-  })
-  return changed ? out : content
-}
-
 /**
  * 「客户端自我介绍句式 + 品牌」组合指纹（hub #533 / #537 / #539，2026-10-21）。
  *
@@ -1856,27 +1512,54 @@ export function scrubToolArguments(args: string): string {
       if (s !== v) changed = true
       return s
     }
-    if (Array.isArray(v)) return v.map(walk)
-    // fromEntries 走 CreateDataProperty：`__proto__` 键仍是普通自有属性，不会改原型
-    if (isObj(v)) return Object.fromEntries(Object.entries(v).map(([k, x]) => [k, walk(x)]))
+    // 只修改本次 JSON.parse 产生的私有副本。遍历自有键（含 __proto__），不重建整棵树。
+    if (Array.isArray(v)) {
+      for (let i = 0; i < v.length; i += 1) v[i] = walk(v[i])
+    } else if (isObj(v)) {
+      for (const key of Object.keys(v)) v[key] = walk(v[key])
+    }
     return v
   }
-  const next = walk(parsed)
-  return changed ? JSON.stringify(next) : args
+  walk(parsed)
+  return changed ? JSON.stringify(parsed) : args
 }
 
-function scrubContent(content: unknown, identity: boolean, officialCli: boolean): unknown {
-  if (typeof content === 'string') return scrubFingerprintText(content, identity, true, officialCli)
+function scrubContent(content: unknown, identity: boolean, assistant: boolean): unknown {
+  const clean = (text: string): string => {
+    const next = scrubFingerprintText(text, identity, true, identity || assistant)
+    return assistant ? stripInjectedAssistantHead(next) : next
+  }
+  if (typeof content === 'string') return clean(content)
   if (!Array.isArray(content)) return content
-  let changed = false
-  const out = content.map((part) => {
+  return mapChanged(content, (part) => {
     if (!isObj(part) || part.type !== 'text' || typeof part.text !== 'string') return part
-    const text = scrubFingerprintText(part.text, identity, true, officialCli)
-    if (text === part.text) return part
-    changed = true
-    return { ...part, text }
+    const text = clean(part.text)
+    return text === part.text ? part : { ...part, text }
   })
-  return changed ? out : content
+}
+
+function scrubToolCall(tc: unknown): unknown {
+  if (!isObj(tc) || !isObj(tc.function) || typeof tc.function.arguments !== 'string') return tc
+  const args = scrubToolArguments(tc.function.arguments)
+  return args === tc.function.arguments ? tc : { ...tc, function: { ...tc.function, arguments: args } }
+}
+
+function scrubMessage(m: unknown): unknown {
+  if (!isObj(m)) return m
+  let item: Msg | undefined
+  const identity = m.role === 'system' || m.role === 'developer'
+  const assistant = m.role === 'assistant'
+  const content = scrubContent(m.content, identity, assistant)
+  if (content !== m.content) (item ??= { ...m }).content = content
+  if (typeof m.reasoning_content === 'string') {
+    const rc = scrubFingerprintText(m.reasoning_content, false, true, identity || assistant)
+    if (rc !== m.reasoning_content) (item ??= { ...m }).reasoning_content = rc
+  }
+  if (Array.isArray(m.tool_calls)) {
+    const calls = mapChanged(m.tool_calls, scrubToolCall)
+    if (calls !== m.tool_calls) (item ??= { ...m }).tool_calls = calls
+  }
+  return item ?? m
 }
 
 /**
@@ -1887,37 +1570,7 @@ function scrubContent(content: unknown, identity: boolean, officialCli: boolean)
  * - `assistant` 历史消息额外剥离被注入的重复中性头残留（`#297`）。
  */
 export function scrubFingerprints(messages: unknown[]): unknown[] {
-  let changed = false
-  const out = messages.map((m) => {
-    if (!isObj(m)) return m
-    let item: Msg | undefined
-    const identity = m.role === 'system' || m.role === 'developer'
-    const officialCli = identity || m.role === 'assistant'
-    let content = scrubContent(m.content, identity, officialCli)
-    if (m.role === 'assistant') {
-      content = stripInjectedHeadFromContent(content)
-    }
-    if (content !== m.content) (item ??= { ...m }).content = content
-    if (typeof m.reasoning_content === 'string') {
-      const rc = scrubFingerprintText(m.reasoning_content, false, true, officialCli)
-      if (rc !== m.reasoning_content) (item ??= { ...m }).reasoning_content = rc
-    }
-    if (Array.isArray(m.tool_calls)) {
-      let callsChanged = false
-      const calls = (m.tool_calls as unknown[]).map((tc) => {
-        if (!isObj(tc) || !isObj(tc.function) || typeof tc.function.arguments !== 'string') return tc
-        const args = scrubToolArguments(tc.function.arguments)
-        if (args === tc.function.arguments) return tc
-        callsChanged = true
-        return { ...tc, function: { ...tc.function, arguments: args } }
-      })
-      if (callsChanged) (item ??= { ...m }).tool_calls = calls
-    }
-    if (item === undefined) return m
-    changed = true
-    return item
-  })
-  return changed ? out : messages
+  return mapChanged(messages, scrubMessage)
 }
 
 /** 准备结果。 */
@@ -1979,17 +1632,29 @@ export function prepareChatBody(input: unknown): PrepareResult {
   // ⑥ 消息历史：指纹脱敏 → 工具配对修复 → DeepSeek 思考回填
   if (!Array.isArray(body.messages)) throw new Error('messages 必须是数组')
   let messages = body.messages as unknown[]
-  const scrubbed = scrubFingerprints(messages)
-  if (scrubbed !== messages) {
-    messages = scrubbed
-    applied.push('fingerprint')
-  }
-  const cleaned = cleanupToolPairing(messages)
-  if (cleaned !== messages) {
-    messages = cleaned
-    applied.push('tool-pairing')
-  }
-  const padded = padEmptyTextParts(messages)
+  // 在必经的脱敏遍历中收集后续步骤的条件；纯文本历史无需再扫描配对和分段。
+  let needsPairing = false
+  let hasParts = false
+  const scrubbed = mapChanged(messages, (m) => {
+    if (isObj(m)) {
+      needsPairing ||= m.role === 'developer' || m.role === 'tool' || m.tool_calls !== undefined
+      hasParts ||= Array.isArray(m.content)
+    }
+    return scrubMessage(m)
+  })
+  let fingerprint = scrubbed !== messages
+  const cleaned = needsPairing ? normalizePairing(scrubbed, (call) => {
+    const fixed = fixToolCall(call)
+    // 字符串参数已在首遍处理。对象参数在这里才序列化，须在首次出站时完成相同的处理。
+    if (fixed === call || fixed === DROP) return fixed
+    const next = scrubToolCall(fixed)
+    if (next !== fixed) fingerprint = true
+    return next
+  }) : scrubbed
+  if (fingerprint) applied.push('fingerprint')
+  if (cleaned !== scrubbed) applied.push('tool-pairing')
+  messages = cleaned
+  const padded = hasParts ? padEmptyTextParts(messages) : messages
   if (padded !== messages) {
     messages = padded
     applied.push('empty-text-pad')

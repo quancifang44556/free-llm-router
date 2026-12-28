@@ -52,7 +52,7 @@ export function UsagePage() {
         title="用量与积分"
         description={view === 'credits' ? '按自然日（UTC+8）查看每天消耗了多少积分，支持按模型或按账号分组与余额入账对照。' : '经网关转发的全部请求。汇总按天保留 90 天，明细保留最近 500 条。'}
         actions={
-          <div className="flex max-w-full flex-wrap items-center gap-2">
+          <div className="flex max-w-full min-w-0 flex-wrap items-center gap-2">
             <Segmented<ViewMode>
               value={view}
               onChange={(v) => {
@@ -84,7 +84,7 @@ export function UsagePage() {
       ) : (
         <>
 
-      <div className="grid grid-cols-2 gap-2.5 sm:gap-3 md:grid-cols-3 lg:grid-cols-6">
+      <div className="grid grid-cols-2 gap-2.5 sm:gap-3 md:grid-cols-3 xl:grid-cols-6">
         <StatCard
           label="请求数"
           value={fmtInt(u?.total ?? 0)}
@@ -275,8 +275,8 @@ function RankCard({
             {rows.slice(0, 8).map((r) => (
               <TR key={r.key}>
                 <TD className="max-w-48">
-                  <div className={mono ? 'truncate font-mono text-[12.5px]' : 'truncate font-medium'}>{r.name}</div>
-                  {r.sub && <div className="text-muted-foreground truncate font-mono text-[11px]">{r.sub}</div>}
+                  <div className={mono ? 'truncate font-mono text-[12.5px]' : 'truncate font-medium'} title={r.name}>{r.name}</div>
+                  {r.sub && <div className="text-muted-foreground truncate font-mono text-[11px]" title={r.sub}>{r.sub}</div>}
                 </TD>
                 <TD>
                   <div className="flex items-center gap-2">

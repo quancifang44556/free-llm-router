@@ -155,3 +155,100 @@ test('HTTP GET /admin/credits/daily 端到端返回按模型/按账号汇总（�
     }
   }
 })
+
+test('summarizeCreditDeltas：排除限时积分自然过期清零，不误伤同窗与未到期真实消耗', () => {
+  const sql = memorySql()
+  const dayStart = Date.parse('2026-12-28T00:00:00+08:00')
+  const dayEnd = dayStart + 86_400_000
+  const expiryAt = dayStart + 9 * 3_600_000
+
+  // 1. 跨 earliestExpiry 纯过期清零（ZCode 1 亿赠包过期：108M -> 8M）
+  recordCreditSnapshot(sql, { realm: 'cn', uid: 'z-pure-exp', provider: 'zcode', credits: 108_000_000, expiring: 100_000_000, earliestExpiry: expiryAt, at: dayStart + 8 * 3_600_000 }, 0)
+  recordCreditSnapshot(sql, { realm: 'cn', uid: 'z-pure-exp', provider: 'zcode', credits: 8_000_000, expiring: 0, earliestExpiry: 0, at: dayStart + 10 * 3_600_000 }, 0)
+
+  // 2. 跨 earliestExpiry 既有过期又有真实消费（108M -> 7,995,000，仅计 5,000）
+  recordCreditSnapshot(sql, { realm: 'cn', uid: 'z-mix', provider: 'zcode', credits: 108_000_000, expiring: 100_000_000, earliestExpiry: expiryAt, at: dayStart + 8 * 3_600_000 }, 0)
+  recordCreditSnapshot(sql, { realm: 'cn', uid: 'z-mix', provider: 'zcode', credits: 7_995_000, expiring: 0, earliestExpiry: 0, at: dayStart + 10 * 3_600_000 }, 0)
+
+  // 3. 未到期时的正常临期积分消费（earliestExpiry > curr.at）
+  recordCreditSnapshot(sql, { realm: 'cn', uid: 'b-active', provider: 'buddy', credits: 500, expiring: 200, earliestExpiry: dayStart + 20 * 3_600_000, at: dayStart + 8 * 3_600_000 }, 0)
+  recordCreditSnapshot(sql, { realm: 'cn', uid: 'b-active', provider: 'buddy', credits: 470, expiring: 170, earliestExpiry: dayStart + 20 * 3_600_000, at: dayStart + 10 * 3_600_000 }, 0)
+
+  // 4. 老库历史 ZCode 快照无 earliestExpiry：整百万清零跳过，真实对话消耗保留
+  recordCreditSnapshot(sql, { realm: 'cn', uid: 'z-legacy', provider: 'zcode', credits: 108_000_000, expiring: 0, earliestExpiry: 0, at: dayStart + 1 * 3_600_000 }, 0)
+  recordCreditSnapshot(sql, { realm: 'cn', uid: 'z-legacy', provider: 'zcode', credits: 107_998_903, expiring: 0, earliestExpiry: 0, at: dayStart + 2 * 3_600_000 }, 0)
+  recordCreditSnapshot(sql, { realm: 'cn', uid: 'z-legacy', provider: 'zcode', credits: 7_998_903, expiring: 0, earliestExpiry: 0, at: dayStart + 3 * 3_600_000 }, 0)
+
+  const summary = summarizeCreditDeltas(sql, 'cn', dayStart, dayEnd)
+  const byUid = new Map(summary.accounts.map((a) => [a.uid, a]))
+
+  assert.equal(byUid.get('z-pure-exp')?.burned, 0)
+  assert.equal(byUid.get('z-pure-exp')?.netDelta, 0)
+
+  assert.equal(byUid.get('z-mix')?.burned, 5_000)
+  assert.equal(byUid.get('z-mix')?.netDelta, -5_000)
+
+  assert.equal(byUid.get('b-active')?.burned, 30)
+  assert.equal(byUid.get('b-active')?.netDelta, -30)
+
+  assert.equal(byUid.get('z-legacy')?.burned, 1_097)
+  assert.equal(byUid.get('z-legacy')?.netDelta, -1_097)
+
+  assert.equal(summary.totalBurned, 6_127)
+  assert.equal(summary.totalNetDelta, -6_127)
+})
+
+test('migrate：老库 credit_snapshots 缺 earliest_expiry 列时幂等补齐且不丢数据', () => {
+  const db = new DatabaseSync(':memory:')
+  db.exec(`
+    CREATE TABLE credit_snapshots (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      realm TEXT NOT NULL DEFAULT 'cn',
+      uid TEXT NOT NULL,
+      provider TEXT NOT NULL DEFAULT 'buddy',
+      credits REAL NOT NULL,
+      expiring REAL NOT NULL DEFAULT 0,
+      at INTEGER NOT NULL
+    )
+  `)
+  const at = Date.parse('2026-12-28T01:00:00Z')
+  db.prepare('INSERT INTO credit_snapshots (realm, uid, provider, credits, expiring, at) VALUES (?, ?, ?, ?, ?, ?)').run('cn', 'old-u', 'zcode', 108_000_000, 0, at)
+
+  const sql = new NodeSqlStorage(db) as unknown as SqlStorage
+  migrate(sql)
+  migrate(sql)
+
+  const cols = sql.exec<{ name?: string }>('PRAGMA table_info(credit_snapshots)').toArray().map((c) => c.name)
+  assert.ok(cols.includes('earliest_expiry'))
+  const row = sql.exec<{ credits: number; earliest_expiry: number }>('SELECT credits, earliest_expiry FROM credit_snapshots WHERE uid = ?', 'old-u').toArray()[0]
+  assert.equal(row?.credits, 108_000_000)
+  assert.equal(row?.earliest_expiry, 0)
+  db.close()
+})
+
+test('zcodeProvider.balance：准确汇总带有效期的限时桶 expiring', async () => {
+  const { zcodeProvider } = await import('../src/providers/zcode.ts')
+  const origFetch = globalThis.fetch
+  const futureSec = Math.trunc((Date.now() + 86_400_000) / 1000)
+  globalThis.fetch = (async () =>
+    new Response(
+      JSON.stringify({
+        balances: [
+          { show_name: '限时赠包', unit_type: 'token', available_units: 100_000_000, total_units: 100_000_000, expires_at: futureSec },
+          { show_name: '常驻额度', unit_type: 'token', available_units: 8_000_000, total_units: 8_000_000, expires_at: 0 },
+        ],
+      }),
+      { status: 200, headers: { 'content-type': 'application/json' } },
+    )) as typeof fetch
+  try {
+    const bal = await zcodeProvider.balance!(
+      { provider: 'zcode', uid: 'u-z', accessToken: 'tok', refreshToken: '', expiresAt: 0, extras: {} },
+      new AbortController().signal,
+    )
+    assert.equal(bal.total, 108_000_000)
+    assert.equal(bal.expiring, 100_000_000)
+    assert.equal(bal.earliestExpiry, futureSec * 1000)
+  } finally {
+    globalThis.fetch = origFetch
+  }
+})

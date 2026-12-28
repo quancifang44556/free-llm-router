@@ -65,25 +65,34 @@ test('🔴 剥完前缀后请求体里的 model 必须被改写（否则上游�
 })
 
 test('🔴 临期专享（非严格）只做排序偏好，**不得**把候选池滤空', () => {
-  const src = readFileSync('src/pool/AccountPoolDO.ts', 'utf8')
-  const code = stripComments(src)
+  const poolSrc = stripComments(readFileSync('src/pool/AccountPoolDO.ts', 'utf8'))
+  const stateSrc = stripComments(readFileSync('src/pool/state.ts', 'utf8'))
+  const pickBlock = poolSrc.slice(
+    poolSrc.indexOf('async pick(request: PickRequest)'),
+    poolSrc.indexOf('\n  }\n', poolSrc.indexOf('async pick(request: PickRequest)')),
+  )
+  const blockStart = stateSrc.indexOf('export function candidateBlock(')
+  const candidateBlockSrc = stateSrc.slice(blockStart, stateSrc.indexOf('\n}\n', blockStart))
 
-  // ① expiringOnly 分支里不能再有 `continue`（那是硬过滤）
-  const block = code.slice(code.indexOf('if (request.expiringOnly === true)'))
-  const branch = block.slice(0, block.indexOf('\n      }'))
-  assert.ok(!/continue/.test(branch),
-    '⚠️ expiring/ 不得 continue 掉账号 —— 快照延迟会把整池判成「无临期额度」')
-
-  // ② 严格模式（expiringonly/）**必须**硬过滤 —— 这正是它的语义
-  assert.ok(/if \(request\.expiringStrict === true\) \{[\s\S]{0,600}continue/.test(code),
+  // ① candidateBlock 仅在严格模式 expiringStrict 下返回 'expired'，绝不因 expiringOnly 硬过滤
+  assert.ok(!/expiringOnly/.test(candidateBlockSrc),
+    '⚠️ expiring/ 不得在 candidateBlock 里硬过滤 —— 快照延迟会把整池判成「无临期额度」')
+  assert.ok(/if \(rules\.expiringStrict === true && !\(state\.creditsExpiring > 0 && state\.creditsEarliestExpiry > now\)\) return 'expired'/.test(candidateBlockSrc),
     '⚠️ expiringonly/ 必须硬过滤（用完就停的语义要求）')
 
-  // ③ 严格模式才允许返回「临期额度耗尽」空池
-  assert.ok(/request\.expiringStrict === true && expiringStrictSkipped > 0[\s\S]{0,200}expiringCreditsExhausted: true/.test(code),
-    '⚠️ 只有严格模式才产生 expiringCreditsExhausted')
+  // ② pick() 只把 expiringStrict 传进过滤规则，不传 expiringOnly 做硬过滤
+  assert.ok(/expiringStrict:\s*request\.expiringStrict/.test(pickBlock),
+    '⚠️ pick() 必须只将 expiringStrict 传入 candidateBlock')
+  assert.ok(!/if \(request\.expiringOnly === true\)/.test(pickBlock),
+    '⚠️ expiring/ 不得有独立硬过滤分支')
+
+  // ③ 严格模式返回 expired 计数并仅在此场景产生 expiringCreditsExhausted
+  assert.ok(/if \(blocked === 'expired'\) expired \+= 1/.test(pickBlock) &&
+    /if \(expired > 0\) return \{ expiringCreditsExhausted: true/.test(pickBlock),
+    '⚠️ 只有严格模式（blocked === expired）才产生 expiringCreditsExhausted')
 
   // ④ 排序时必须把两种前缀都算作「需要临期优先排序」
-  assert.ok(/request\.expiringOnly === true \|\| request\.expiringStrict === true/.test(code),
+  assert.ok(/request\.expiringOnly === true \|\| request\.expiringStrict === true/.test(pickBlock),
     '⚠️ 两种前缀都必须触发临期优先排序')
 })
 

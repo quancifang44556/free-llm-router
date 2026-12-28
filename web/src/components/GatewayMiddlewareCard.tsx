@@ -1,4 +1,4 @@
-import { AlertTriangle, Plus, RefreshCw, ShieldAlert, SlidersHorizontal, Trash2 } from 'lucide-react'
+import { AlertTriangle, ArrowLeftRight, Plus, RefreshCw, ShieldAlert, SlidersHorizontal, Trash2 } from 'lucide-react'
 import { useEffect, useId, useMemo, useRef, useState, type FormEvent } from 'react'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
@@ -261,11 +261,15 @@ export function GatewayMiddlewareCard() {
 
   const markTouched = (key: string) => setTouched((prev) => (prev[key] ? prev : { ...prev, [key]: true }))
 
+  useEffect(() => {
+    if (submitted) errSummaryRef.current?.focus()
+  }, [submitted])
+
   const handleSubmit = (e: FormEvent) => {
     e.preventDefault()
     setSubmitted(true)
     if (!parsed || !parsed.config) {
-      requestAnimationFrame(() => errSummaryRef.current?.focus())
+      if (submitted) errSummaryRef.current?.focus()
       return
     }
     save.mutate(parsed.config)
@@ -289,7 +293,7 @@ export function GatewayMiddlewareCard() {
             </div>
           </div>
           {draft && (
-            <div className="flex shrink-0 flex-wrap items-center gap-2 self-end sm:self-auto">
+            <div className="flex max-w-full min-w-0 flex-wrap items-center gap-2 self-end sm:self-auto">
               {dirty && (
                 <Button
                   type="button"
@@ -306,7 +310,7 @@ export function GatewayMiddlewareCard() {
                   还原
                 </Button>
               )}
-              <Button type="submit" size="sm" disabled={!dirty || save.isPending}>
+              <Button variant="outline" type="submit" size="sm" disabled={!dirty || save.isPending}>
                 {save.isPending ? '保存中…' : '保存更改'}
               </Button>
             </div>
@@ -375,7 +379,7 @@ export function GatewayMiddlewareCard() {
             )}
 
             {/* 1. history-trim */}
-            <fieldset className="space-y-3 rounded-xl border border-black/[0.06] bg-black/[0.015] p-3.5 dark:border-white/[0.07] dark:bg-white/[0.02]">
+            <fieldset className="min-w-0 space-y-3 rounded-xl border border-black/[0.06] bg-black/[0.015] p-3.5 dark:border-white/[0.07] dark:bg-white/[0.02]">
               <div className="flex items-center justify-between gap-3">
                 <legend className="text-[13px] font-medium">
                   1. 智能上下文瘦身 <span className="text-muted-foreground font-mono text-[11px]">history-trim</span>
@@ -392,7 +396,7 @@ export function GatewayMiddlewareCard() {
                 折叠历史连续空行、去重重复 system prompt，并按词边界安全截断历史超长 tool result（始终完整保留最近一轮工具结果）。
               </p>
 
-              <div className="grid gap-3 sm:grid-cols-2">
+              <div className="grid min-w-0 gap-3 sm:grid-cols-2">
                 <div>
                   <label htmlFor={`${uid}-max-tool`} className="mb-1 block text-xs font-medium">
                     历史工具结果截断阈值（字符）
@@ -474,7 +478,7 @@ export function GatewayMiddlewareCard() {
             </fieldset>
 
             {/* 2. param-override */}
-            <fieldset className="space-y-3 rounded-xl border border-black/[0.06] bg-black/[0.015] p-3.5 dark:border-white/[0.07] dark:bg-white/[0.02]">
+            <fieldset className="min-w-0 space-y-3 rounded-xl border border-black/[0.06] bg-black/[0.015] p-3.5 dark:border-white/[0.07] dark:bg-white/[0.02]">
               <div className="flex items-center justify-between gap-3">
                 <legend className="text-[13px] font-medium">
                   2. 参数覆写 <span className="text-muted-foreground font-mono text-[11px]">param-override</span>
@@ -497,7 +501,7 @@ export function GatewayMiddlewareCard() {
                   const errText = showError(errKey)
                   return (
                     <div key={idx} className="bg-card space-y-2 rounded-lg border p-3">
-                      <div className="grid gap-2 sm:grid-cols-[minmax(0,1fr)_minmax(0,1fr)_auto] sm:items-end">
+                      <div className="grid min-w-0 gap-2 sm:grid-cols-[minmax(0,1fr)_minmax(0,1fr)_auto] sm:items-end">
                         <div>
                           <label htmlFor={`${uid}-po-p-${idx}`} className="text-muted-foreground mb-1 block text-[11px]">
                             供应商通配（空=*）
@@ -578,7 +582,7 @@ export function GatewayMiddlewareCard() {
                           </Button>
                         </div>
                       </div>
-                      <div className="grid gap-2 sm:grid-cols-2">
+                      <div className="grid min-w-0 gap-2 sm:grid-cols-2">
                         <div>
                           <label htmlFor={`${uid}-po-set-${idx}`} className="text-muted-foreground mb-1 block text-[11px]">
                             set 字段（JSON 对象）
@@ -664,7 +668,7 @@ export function GatewayMiddlewareCard() {
             </fieldset>
 
             {/* 3. system-prompt */}
-            <fieldset className="space-y-3 rounded-xl border border-black/[0.06] bg-black/[0.015] p-3.5 dark:border-white/[0.07] dark:bg-white/[0.02]">
+            <fieldset className="min-w-0 space-y-3 rounded-xl border border-black/[0.06] bg-black/[0.015] p-3.5 dark:border-white/[0.07] dark:bg-white/[0.02]">
               <div className="flex items-center justify-between gap-3">
                 <legend className="text-[13px] font-medium">
                   3. 系统提示词注入 <span className="text-muted-foreground font-mono text-[11px]">system-prompt</span>
@@ -684,7 +688,7 @@ export function GatewayMiddlewareCard() {
                   const errText = showError(errKey)
                   return (
                     <div key={idx} className="bg-card space-y-2 rounded-lg border p-3">
-                      <div className="grid gap-2 sm:grid-cols-[minmax(0,1fr)_minmax(0,1fr)_auto_auto] sm:items-end">
+                      <div className="grid min-w-0 gap-2 sm:grid-cols-[minmax(0,1fr)_minmax(0,1fr)_auto_auto] sm:items-end">
                         <div>
                           <label htmlFor={`${uid}-sp-p-${idx}`} className="text-muted-foreground mb-1 block text-[11px]">
                             供应商通配（空=*）
@@ -841,7 +845,7 @@ export function GatewayMiddlewareCard() {
             </fieldset>
 
             {/* 4. think-tags */}
-            <fieldset className="space-y-3 rounded-xl border border-black/[0.06] bg-black/[0.015] p-3.5 dark:border-white/[0.07] dark:bg-white/[0.02]">
+            <fieldset className="min-w-0 space-y-3 rounded-xl border border-black/[0.06] bg-black/[0.015] p-3.5 dark:border-white/[0.07] dark:bg-white/[0.02]">
               <div className="flex items-center justify-between gap-3">
                 <legend className="text-[13px] font-medium">
                   4. 思考标签双向互转 <span className="text-muted-foreground font-mono text-[11px]">think-tags</span>
@@ -874,7 +878,7 @@ export function GatewayMiddlewareCard() {
                 </p>
               </div>
 
-              <div className="grid gap-2.5 sm:grid-cols-2">
+              <div className="grid min-w-0 gap-2.5 sm:grid-cols-2">
                 <div>
                   <label htmlFor={`${uid}-tt-p`} className="text-muted-foreground mb-1 block text-[11px]">
                     限定供应商（逗号分隔，空=全部）
@@ -913,7 +917,7 @@ export function GatewayMiddlewareCard() {
             </fieldset>
 
             {/* 5. swap-detect */}
-            <fieldset className="space-y-3 rounded-xl border border-black/[0.06] bg-black/[0.015] p-3.5 dark:border-white/[0.07] dark:bg-white/[0.02]">
+            <fieldset className="min-w-0 space-y-3 rounded-xl border border-black/[0.06] bg-black/[0.015] p-3.5 dark:border-white/[0.07] dark:bg-white/[0.02]">
               <div className="flex items-center justify-between gap-3">
                 <legend className="text-[13px] font-medium">
                   5. 「暗中偷换模型」实时监测 <span className="text-muted-foreground font-mono text-[11px]">swap-detect</span>
@@ -928,7 +932,7 @@ export function GatewayMiddlewareCard() {
               </div>
               <p className="text-muted-foreground text-xs leading-relaxed">
                 仅在<strong>单次成功上游响应确认产出后</strong>（排在 <code className="font-mono">11-128</code> 抢救、<code className="font-mono">zero-output</code> 改道与 <code className="font-mono">6004/14003</code> 模型降级链之后）纯观测比对<strong>最终实际派发模型</strong>与上游回包 <code className="font-mono">model</code> 字段，绝不触发换号风暴或绕过冷却/熔断；已内置白名单排除同源零积分别名（如{' '}
-                <code className="font-mono">hy4.1-flash ↔ hy4.1-flash-free</code> 与官方日期快照后缀）。
+                <code className="font-mono">hy4.1-flash <ArrowLeftRight className="inline size-3.5" strokeWidth={1.75} aria-label="双向映射" /> hy4.1-flash-free</code> 与官方日期快照后缀）。
               </p>
 
               <div>
@@ -992,31 +996,34 @@ export function GatewayMiddlewareCard() {
                       <div className="flex flex-wrap gap-1.5">
                         {swapStats.pairs.slice(0, 8).map((p) => (
                           <Badge key={`${p.provider}-${p.requestedModel}-${p.servedModel}`} tone="warning">
-                            {p.provider}: {p.requestedModel} → {p.servedModel} ×{fmtInt(p.count)}
+                            <span className="min-w-0 truncate" title={`${p.provider}: ${p.requestedModel} → ${p.servedModel}`}>
+                              {p.provider}: {p.requestedModel} → {p.servedModel}
+                            </span>
+                            ×{fmtInt(p.count)}
                           </Badge>
                         ))}
                       </div>
                     )}
-                    <div className="max-h-48 overflow-auto rounded-md border">
+                    <div className="max-h-48 max-w-full min-w-0 overflow-auto overscroll-contain rounded-md border">
                       <table className="w-full text-left text-xs">
                         <thead className="bg-muted/40 text-muted-foreground border-b">
                           <tr>
-                            <th className="px-2.5 py-1.5 font-medium">时间</th>
-                            <th className="px-2.5 py-1.5 font-medium">供应商</th>
-                            <th className="px-2.5 py-1.5 font-medium">请求模型 → 实际回包</th>
+                            <th className="px-2.5 py-1.5 font-medium whitespace-nowrap">时间</th>
+                            <th className="px-2.5 py-1.5 font-medium whitespace-nowrap">供应商</th>
+                            <th className="px-2.5 py-1.5 font-medium whitespace-nowrap">请求模型 → 实际回包</th>
                           </tr>
                         </thead>
-                        <tbody className="divide-y font-mono text-[11.5px]">
+                        <tbody className="divide-y text-[11.5px]">
                           {swapStats.recentAlerts.slice(0, 15).map((a) => (
                             <tr key={a.id}>
-                              <td className="text-muted-foreground px-2.5 py-1.5 whitespace-nowrap">
+                              <td className="text-muted-foreground px-2.5 py-1.5 font-sans whitespace-nowrap tabular-nums">
                                 {fmtDateTime(a.at)}
                               </td>
-                              <td className="px-2.5 py-1.5 whitespace-nowrap">{a.provider}</td>
-                              <td className="px-2.5 py-1.5 break-all">
-                                <span>{a.requestedModel}</span>
+                              <td className="max-w-40 truncate px-2.5 py-1.5 whitespace-nowrap" title={a.provider}>{a.provider}</td>
+                              <td className="px-2.5 py-1.5 font-mono whitespace-nowrap">
+                                <span className="inline-block max-w-44 truncate align-middle" title={a.requestedModel}>{a.requestedModel}</span>
                                 <span className="text-warning mx-1.5">→</span>
-                                <span className="text-warning font-medium">{a.servedModel}</span>
+                                <span className="text-warning inline-block max-w-44 truncate align-middle font-medium" title={a.servedModel}>{a.servedModel}</span>
                               </td>
                             </tr>
                           ))}

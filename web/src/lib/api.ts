@@ -47,14 +47,13 @@ export async function api<T>(path: string, init: Init = {}): Promise<T> {
     timedOut = true
     ctrl.abort()
   }, timeoutMs)
-  rest.signal?.addEventListener('abort', () => ctrl.abort(), { once: true })
   try {
     const res = await fetch(path, {
       ...rest,
       method: rest.method ?? (json !== undefined ? 'POST' : 'GET'),
       headers,
       body: json !== undefined ? JSON.stringify(json) : undefined,
-      signal: ctrl.signal,
+      signal: rest.signal ? AbortSignal.any([rest.signal, ctrl.signal]) : ctrl.signal,
     })
     const text = await res.text()
     let data: unknown = text

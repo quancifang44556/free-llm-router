@@ -99,14 +99,14 @@ export function Progress({
 
 export function Empty({ icon, title, children }: { icon?: ReactNode; title: string; children?: ReactNode }) {
   return (
-    <div className="flex flex-col items-center justify-center px-6 py-14 text-center">
+    <div className="flex min-w-0 flex-col items-center justify-center px-6 py-14 text-center">
       {icon && (
-        <div className="text-muted-foreground mb-3 rounded-xl border border-black/[0.06] bg-black/[0.03] p-3 dark:border-white/[0.07] dark:bg-white/[0.04] [&_svg]:size-5">
+        <div className="text-muted-foreground mb-3 rounded-xl border border-black/[0.06] bg-black/[0.03] p-3 dark:border-white/[0.07] dark:bg-white/[0.04] [&_svg]:size-4">
           {icon}
         </div>
       )}
       <div className="text-[14px] font-medium">{title}</div>
-      {children && <div className="text-muted-foreground mt-1 max-w-sm text-[13px] leading-relaxed">{children}</div>}
+      {children && <div className="text-muted-foreground mt-1 max-w-[min(100%,24rem)] min-w-0 text-[13px] leading-relaxed break-words">{children}</div>}
     </div>
   )
 }

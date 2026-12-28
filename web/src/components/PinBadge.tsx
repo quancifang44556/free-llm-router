@@ -20,7 +20,7 @@ export const PIN_META: Record<PinMode, { label: string; short: string; hint: str
 export function PinBadge({ mode, className }: { mode: PinMode; className?: string }) {
   return (
     <Badge tone="info" className={cn('h-[18px] gap-1 px-1.5 text-[11px]', className)} title={PIN_META[mode].hint}>
-      <Pin className="size-3" strokeWidth={2.5} />
+      <Pin className="size-3.5" strokeWidth={1.75} />
       {PIN_META[mode].short}
     </Badge>
   )

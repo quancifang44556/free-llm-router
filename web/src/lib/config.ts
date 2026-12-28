@@ -346,7 +346,7 @@ export function useAggregateOverview(enabled = true) {
 /**
  * 防封（风控规避）配置。**全部即时生效**，改完不用重启。
  *
- * ⚠️ `0` 在五个数值字段上的语义**各不相同**（不限制 / 关闭 / 关闭 / 不限速 / 不抖动），
+ * 注意：`0` 在五个数值字段上的语义**各不相同**（不限制 / 关闭 / 关闭 / 不限速 / 不抖动），
  * 所以 UI 既不能把 0 当「没填」显示成空，也不能用 `|| 默认值` 兜底 ——
  * 那是本项目反复吃过亏的 `parseInt(x) || 默认值` 同型缺陷。
  */
@@ -505,10 +505,10 @@ export interface ProbeResponse {
 /**
  * 探测账号当前是否真的可用。
  *
- * ⚠️ **会真实打一次上游**（`max_tokens: 32`，消耗极少配额），
+ * 注意：**会真实打一次上游**（`max_tokens: 32`，消耗极少配额），
  * 故只在用户主动点击时调用，绝不定时轮询。
  *
- * ⚠️ 这个功能此前**只存在于压缩产物里**、源码没有（P1：产物领先于源码）。
+ * 注意：这个功能此前**只存在于压缩产物里**、源码没有（P1：产物领先于源码）。
  * 一旦有人重建面板它就会消失，所以这里把它补回源码。
  */
 export function useProbeAccount() {
@@ -637,7 +637,7 @@ export function useSetProviderDisabled() {
  *
  * ## 语义：`null` = 删除该覆盖，回到「沿用全局」
  *
- * ⚠️ 不能用「填一个看起来像默认值的数字」来代替删除 ——
+ * 注意：不能用「填一个看起来像默认值的数字」来代替删除 ——
  * 全局默认将来一改，它就静默偏离了。
  */
 export type SafetyOverride = Partial<{
@@ -682,7 +682,7 @@ export function useSaveAccountSafety() {
     Error,
     { uid: string; realm: string; patch: Record<string, unknown> }
   >({
-    // ⚠️ `patch` 里只放**用户真正改过的**字段（或 `null` 表示恢复默认）。
+    // 注意：`patch` 里只放**用户真正改过的**字段（或 `null` 表示恢复默认）。
     // 整体提交会把未改动的字段也固化成当前值，从此全局默认变化影响不到它。
     mutationFn: (v) =>
       api<AccountSafetyResponse>('/admin/accounts/safety', {

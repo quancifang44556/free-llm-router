@@ -16,8 +16,9 @@ import {
   X,
   type LucideIcon,
 } from 'lucide-react'
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { toast } from 'sonner'
+import { useCopyFeedback } from '@/lib/useCopyFeedback'
 import { NAV_ITEMS } from '@/components/layout/nav'
 import { Badge } from '@/components/ui/badge'
 import { Kbd } from '@/components/ui/misc'
@@ -73,41 +74,31 @@ function matchQuery(haystack: string, rawQuery: string): boolean {
 }
 
 export function CommandPalette({
-  open,
   onOpenChange,
   currentView,
   onNavigate,
 }: {
-  open: boolean
   onOpenChange: (open: boolean) => void
   currentView: View
   onNavigate: (view: View) => void
 }) {
   const [query, setQuery] = useState('')
   const [activeIndex, setActiveIndex] = useState(0)
-  const [copiedId, setCopiedId] = useState<string | null>(null)
+  const [copiedId, setCopiedId] = useCopyFeedback<string | null>(null, 1500)
   const inputRef = useRef<HTMLInputElement>(null)
   const listRef = useRef<HTMLDivElement>(null)
 
   const qc = useQueryClient()
   const { theme, setTheme } = useTheme()
-  const catalog = useModelCatalog(open)
+  const catalog = useModelCatalog()
   const { cache: probeCache } = useProbeCache()
   const routing = useRoutingConfig()
-  const saveRouting = useSaveRouting()
+  const { mutate: saveRouting } = useSaveRouting()
 
-  useEffect(() => {
-    if (open) {
-      setQuery('')
-      setActiveIndex(0)
-      requestAnimationFrame(() => inputRef.current?.focus())
-    }
-  }, [open])
-
-  const closeAndRun = (fn: () => void) => {
+  const closeAndRun = useCallback((fn: () => void) => {
     onOpenChange(false)
     fn()
-  }
+  }, [onOpenChange])
 
   const items = useMemo<PaletteItem[]>(() => {
     const out: PaletteItem[] = []
@@ -153,7 +144,7 @@ export function CommandPalette({
 
     // 3. 快捷动作
     const switchRoute = (strategy: Strategy) => {
-      saveRouting.mutate(routing.data ? { ...routing.data, strategy } : { strategy })
+      saveRouting(routing.data ? { ...routing.data, strategy } : { strategy })
     }
 
     const actions: { id: string; title: string; subtitle: string; keywords: string; icon: LucideIcon; active?: boolean; run: () => void }[] = [
@@ -266,7 +257,7 @@ export function CommandPalette({
     }
 
     return out
-  }, [query, catalog.data, probeCache, currentView, theme, routing.data, onNavigate, qc, setTheme])
+  }, [query, catalog.data, probeCache, currentView, theme, routing.data, onNavigate, qc, setTheme, closeAndRun, saveRouting])
 
   useEffect(() => {
     setActiveIndex(0)
@@ -284,7 +275,6 @@ export function CommandPalette({
       await navigator.clipboard.writeText(item.copyText)
       setCopiedId(item.id)
       toast.success('已复制模型 ID', { description: item.copyText })
-      setTimeout(() => setCopiedId((prev) => (prev === item.id ? null : prev)), 1500)
     } catch {
       toast.error('复制失败，请手动选择复制')
     }
@@ -307,10 +297,14 @@ export function CommandPalette({
   const groups: ('页面导航' | '模型试聊与目录' | '快捷动作')[] = ['页面导航', '模型试聊与目录', '快捷动作']
 
   return (
-    <D.Root open={open} onOpenChange={onOpenChange}>
+    <D.Root open onOpenChange={onOpenChange}>
       <D.Portal>
         <D.Overlay className="fixed inset-0 z-50 bg-black/35 backdrop-blur-[3px] transition-opacity duration-150" />
         <D.Content
+          onOpenAutoFocus={(event) => {
+            event.preventDefault()
+            inputRef.current?.focus()
+          }}
           onKeyDown={handleInputKeyDown}
           className="glass-surface fixed top-[max(0.75rem,env(safe-area-inset-top))] left-1/2 z-50 flex max-h-[calc(100dvh-1.5rem-env(safe-area-inset-top)-env(safe-area-inset-bottom))] w-[calc(100vw-1.25rem)] max-w-[580px] min-w-0 -translate-x-1/2 flex-col overflow-hidden rounded-2xl border border-black/[0.08] bg-white/88 shadow-[0_24px_60px_rgba(0,0,0,0.2)] outline-none sm:top-[10dvh] sm:max-h-[78dvh] sm:w-[calc(100vw-2rem)] dark:border-white/[0.1] dark:bg-[#141418]/90 dark:shadow-[0_28px_70px_rgba(0,0,0,0.7),inset_0_1px_0_0_rgba(255,255,255,0.09)]"
         >
@@ -354,10 +348,10 @@ export function CommandPalette({
                     <button
                       type="button"
                       onClick={() => closeAndRun(() => navigateToPlayground(query.trim()))}
-                      className="inline-flex max-w-full min-w-0 cursor-pointer items-center gap-1.5 rounded-lg bg-[#0071E3] px-3 py-2 text-left text-xs font-medium text-white shadow-xs hover:bg-[#0077ED] dark:bg-[#0A84FF]"
+                      className="inline-flex max-w-full min-w-0 cursor-pointer items-center gap-1.5 rounded-lg bg-[#0071E3] px-3 py-2 text-left text-xs font-medium text-white shadow-xs hover:bg-[#0077ED]"
                     >
                       <MessagesSquare className="size-3.5 shrink-0" strokeWidth={1.75} />
-                      <span className="min-w-0 break-all">直接用模型「{query.trim()}」打开对话试炼场</span>
+                      <span className="min-w-0 truncate" title={query.trim()}>直接用模型「{query.trim()}」打开对话试炼场</span>
                     </button>
                   </div>
                 )}
@@ -404,10 +398,11 @@ export function CommandPalette({
                             <div className="min-w-0 flex-1">
                               <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1">
                                 <span
+                                  title={item.title}
                                   className={cn(
                                     'leading-snug font-medium',
                                     isModel
-                                      ? 'font-mono text-[12.5px] break-all sm:text-[13px]'
+                                      ? 'min-w-0 truncate font-mono text-[12.5px] sm:text-[13px]'
                                       : 'text-[13.5px] break-words',
                                   )}
                                 >
@@ -420,7 +415,7 @@ export function CommandPalette({
                                 )}
                               </div>
                               {item.subtitle && (
-                                <div className="text-muted-foreground mt-0.5 text-xs leading-relaxed break-words sm:truncate">
+                                <div className="text-muted-foreground mt-0.5 text-xs leading-relaxed break-words sm:truncate" title={item.subtitle}>
                                   {item.subtitle}
                                 </div>
                               )}
@@ -435,9 +430,9 @@ export function CommandPalette({
                                 className="text-muted-foreground hover:text-foreground mt-0.5 inline-flex h-7 shrink-0 cursor-pointer items-center gap-1 rounded-md border border-black/[0.07] bg-white/80 px-2 text-[11px] transition-colors hover:bg-white sm:mt-0 dark:border-white/[0.1] dark:bg-white/[0.06] dark:hover:bg-white/[0.12]"
                               >
                                 {copiedId === item.id ? (
-                                  <Check className="size-3 text-[#30D158]" strokeWidth={2} />
+                                  <Check className="size-3.5 text-[#30D158]" strokeWidth={1.75} />
                                 ) : (
-                                  <Copy className="size-3" strokeWidth={1.75} />
+                                  <Copy className="size-3.5" strokeWidth={1.75} />
                                 )}
                                 <span className="hidden sm:inline">复制</span>
                               </button>

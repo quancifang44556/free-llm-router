@@ -434,15 +434,19 @@ export function createAccountState(input: {
 function normalizeSamples(raw: unknown): BalanceSample[] {
   if (!Array.isArray(raw)) return []
   const out: BalanceSample[] = []
+  let ordered = true
+  let previous = -Infinity
   for (const item of raw) {
     if (item === null || typeof item !== 'object' || Array.isArray(item)) continue
     const s = item as Record<string, unknown>
     if (typeof s.at !== 'number' || !Number.isFinite(s.at)) continue
     if (typeof s.credits !== 'number' || !Number.isFinite(s.credits)) continue
+    if (s.at < previous) ordered = false
+    previous = s.at
     out.push({ at: s.at, credits: s.credits })
   }
   // 升序：判定依赖「窗口内首/尾」，顺序不可信就必须先排好。
-  out.sort((a, b) => a.at - b.at)
+  if (!ordered) out.sort((a, b) => a.at - b.at)
   return out.length > BURN_SAMPLE_LIMIT ? out.slice(-BURN_SAMPLE_LIMIT) : out
 }
 
@@ -487,7 +491,7 @@ export function normalizeAccountState(raw: unknown): AccountState | undefined {
     coolKind: str('coolKind', base.coolKind) as AccountState['coolKind'],
     softStreak: num('softStreak', base.softStreak),
     modelCooldowns: obj('modelCooldowns', base.modelCooldowns),
-    modelConfirm: obj('modelConfirm', (base as Partial<AccountState>).modelConfirm ?? {}),
+    modelConfirm: obj('modelConfirm', base.modelConfirm),
     breakerUntil: num('breakerUntil', base.breakerUntil),
     // ⚠️ 必须显式列出：`normalizeAccountState` 是**逐字段重建**对象的，
     // 没列出的字段不会从 `base` 继承 —— 老记录读出来就是 `undefined`。
@@ -616,10 +620,14 @@ export function hardCooldownActive(state: AccountState, now: number): boolean {
  * 因此天然「取最远者」，无需显式比较三个截止时间的长短。
  */
 export function healthy(state: AccountState, now: number): boolean {
+  return accountHealthy(state, now, false)
+}
+
+function accountHealthy(state: AccountState, now: number, free: boolean): boolean {
   if (state.disabled) return false
   if (state.needsRelogin === true) return false
   if (isActive(state.refreshBackoffUntil ?? 0, now)) return false
-  if (isActive(state.until, now)) return false
+  if (!(free && state.coolKind === 'hard') && isActive(state.until, now)) return false
   if (isActive(state.breakerUntil, now)) return false
   if (isActive(state.degradeUntil, now)) return false
   // 上游账号级限制（11140）：区别于上面三个「我们自己怀疑它不行」的维度 ——
@@ -640,17 +648,7 @@ export function healthyForFreeModel(
   model: string,
   modelCooldownEnabled = true,
 ): boolean {
-  if (state.disabled) return false
-  if (state.needsRelogin === true) return false
-  if (isActive(state.refreshBackoffUntil ?? 0, now)) return false
-  if (state.coolKind !== 'hard' && isActive(state.until, now)) return false
-  if (isActive(state.breakerUntil, now)) return false
-  if (isActive(state.degradeUntil, now)) return false
-  if (isActive(state.restrictedUntil, now)) return false
-  if (!modelCooldownEnabled || model === '') return true
-  const mc = state.modelCooldowns[model]
-  if (mc === undefined || mc.auditOnly) return true
-  return !isActive(mc.until, now)
+  return accountHealthy(state, now, true) && (!modelCooldownEnabled || modelAvailable(state, now, model))
 }
 
 /**
@@ -660,7 +658,10 @@ export function healthyForFreeModel(
  * 这正是「6004 不该罚整个账号」的实现。
  */
 export function healthyForModel(state: AccountState, now: number, model: string): boolean {
-  if (!healthy(state, now)) return false
+  return healthy(state, now) && modelAvailable(state, now, model)
+}
+
+function modelAvailable(state: AccountState, now: number, model: string): boolean {
   if (model === '') return true
   const mc = state.modelCooldowns[model]
   if (mc === undefined) return true
@@ -688,30 +689,37 @@ export function modelExempt(state: AccountState, now: number): boolean {
    * 用户按「换个模型」去处理，实际要等 2 小时或点解冻。
    * 手抄一份判据 = 等着下次加维度时再漏一次。
    */
-  if (!healthy(state, now)) return false
-  for (const mc of Object.values(state.modelCooldowns)) {
-    if (!mc.auditOnly && mc.until > 0) return true
+  return healthy(state, now) && isActive(modelCooldownUntil(state), now)
+}
+
+/** 最晚的非审计模型冷却截止时间。过期判断不需要先修改持久化快照。 */
+export function modelCooldownUntil(state: AccountState): number {
+  let until = 0
+  for (const model in state.modelCooldowns) {
+    const mc = state.modelCooldowns[model]!
+    if (!mc.auditOnly && mc.until > until) until = mc.until
   }
-  return false
+  return until
 }
 
 /**
  * 清理已过期的模型冷却与陈旧成本账本（惰性剪枝）。
  *
- * ⚠️ 必须**在每次读取前**调用，否则过期条目会一直留在表里，
- * 让 `modelExempt` 误报「有模型在冷却」。
+ * 仅在输出副本或需要更新命中次数时调用。只读选号、统计直接比较截止时间。
  */
 export function pruneExpired(state: AccountState, now: number, costTtlMs: number): boolean {
   let changed = false
 
-  for (const [model, mc] of Object.entries(state.modelCooldowns)) {
+  for (const model in state.modelCooldowns) {
+    const mc = state.modelCooldowns[model]!
     if (mc.until > 0 && now >= mc.until) {
       delete state.modelCooldowns[model]
       changed = true
     }
   }
 
-  for (const [model, cost] of Object.entries(state.modelCosts)) {
+  for (const model in state.modelCosts) {
+    const cost = state.modelCosts[model]!
     if (cost.lastSeen <= 0 || now - cost.lastSeen > costTtlMs) {
       delete state.modelCosts[model]
       changed = true
@@ -1006,6 +1014,24 @@ export interface PickAccountOptions {
   modelCooldownEnabled?: boolean
 }
 
+/** 选号和指定账号诊断共用的拦截顺序。请求级规则只在循环外解析一次。 */
+export function candidateBlock(
+  state: AccountState,
+  rules: { now: number; model: string; free: boolean; expiringStrict?: boolean; permanentLocks?: Readonly<Record<string, boolean>> },
+  modelCooldownEnabled: boolean,
+): 'unhealthy' | 'expired' | 'locked' | undefined {
+  const { now, model, free } = rules
+  if (!accountHealthy(state, now, free) || (modelCooldownEnabled && !modelAvailable(state, now, model))) {
+    return 'unhealthy'
+  }
+  if (free) return undefined
+  if (rules.expiringStrict === true && !(state.creditsExpiring > 0 && state.creditsEarliestExpiry > now)) return 'expired'
+  if (rules.permanentLocks?.[state.provider ?? 'buddy'] === true && state.credits > 0 && state.creditsExpiring === 0) {
+    return 'locked'
+  }
+  return undefined
+}
+
 /**
  * 纯函数选号候选过滤（供无存储环境的单测直接验证免费模型保留线豁免、`needsRelogin` 与四维惩罚正交性）。
  */
@@ -1016,31 +1042,18 @@ export function pickAccount(
   const wantProvider = options.provider ?? ''
   const model = options.model ?? ''
   const now = options.now
-  const excludeSet = new Set(options.exclude ?? [])
-  const permLocks = options.permanentLocks ?? {}
+  const excludeSet = options.exclude?.length ? new Set(options.exclude) : undefined
   const modelCooldownOn = options.modelCooldownEnabled !== false
   const free =
     typeof options.isFreeModel === 'boolean'
       ? options.isFreeModel
       : isConfirmedZeroCostModel(wantProvider || 'buddy', model)
 
+  const rules = { now, model, free, expiringStrict: options.expiringStrict, permanentLocks: options.permanentLocks }
   for (const state of accounts) {
     const prov = state.provider ?? 'buddy'
     if (wantProvider !== '' && prov !== wantProvider) continue
-    if (excludeSet.has(state.uid)) continue
-    const usable = free
-      ? healthyForFreeModel(state, now, model, modelCooldownOn)
-      : modelCooldownOn
-        ? healthyForModel(state, now, model)
-        : healthy(state, now)
-    if (!usable) continue
-    if (!free && options.expiringStrict === true) {
-      if (!(state.creditsExpiring > 0 && state.creditsEarliestExpiry > now)) continue
-    }
-    if (!free && permLocks[prov] === true && state.credits > 0 && state.creditsExpiring === 0) {
-      continue
-    }
-    return state
+    if (!excludeSet?.has(state.uid) && candidateBlock(state, rules, modelCooldownOn) === undefined) return state
   }
   return undefined
 }
@@ -1326,9 +1339,6 @@ export function stepRestrictionGate(
   }
 
   gate.hits[uid] = now
-  for (const [u, t] of Object.entries(gate.hits)) {
-    if (now - t > RESTRICTION_WAVE_WINDOW_MS) delete gate.hits[u]
-  }
 
   if (Object.keys(gate.hits).length >= threshold) {
     const nextStreak = gate.streak + 1

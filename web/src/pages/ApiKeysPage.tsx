@@ -1,6 +1,7 @@
 import { Check, Copy, Eraser, KeyRound, MoreHorizontal, Pencil, Plus, Power, RotateCcw, ShieldCheck, Terminal, Trash2 } from 'lucide-react'
-import { useEffect, useRef, useState } from 'react'
+import { useState } from 'react'
 import { toast } from 'sonner'
+import { useCopyFeedback } from '@/lib/useCopyFeedback'
 import { PageHeader } from '@/components/layout/PageHeader'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
@@ -25,25 +26,16 @@ export function ApiKeysPage() {
   const [confirm, setConfirm] = useState<ApiKey | null>(null)
   const [rotate, setRotate] = useState<ApiKey | null>(null)
   const [secret, setSecret] = useState('')
-  const [copiedId, setCopiedId] = useState('')
-  const copyTimerRef = useRef<number | null>(null)
+  const [copiedId, markCopied] = useCopyFeedback('')
 
-  useEffect(() => {
-    return () => {
-      if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current)
+  const copyWithFeedback = async (id: string, text: string, okMsg: string) => {
+    try {
+      await navigator.clipboard.writeText(text)
+      markCopied(id)
+      toast.success(okMsg)
+    } catch {
+      toast.error('复制失败，请手动选择复制')
     }
-  }, [])
-
-  const copyWithFeedback = (id: string, text: string, okMsg: string) => {
-    navigator.clipboard?.writeText(text).then(
-      () => {
-        setCopiedId(id)
-        if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current)
-        copyTimerRef.current = window.setTimeout(() => setCopiedId(''), 1800)
-        toast.success(okMsg)
-      },
-      () => toast.error('复制失败，请手动选择复制'),
-    )
   }
 
   const chatEndpoint = `${location.origin}/v1/chat/completions`
@@ -56,7 +48,7 @@ export function ApiKeysPage() {
         description="给不同客户端签发子密钥。子密钥只能调用 /v1/*，不能登录控制台。"
         actions={
           <Button onClick={() => setCreating(true)}>
-            <Plus /> 新建密钥
+            <Plus strokeWidth={1.75} /> 新建密钥
           </Button>
         }
       />
@@ -75,9 +67,9 @@ export function ApiKeysPage() {
               className="inline-flex max-w-full min-w-0 cursor-pointer items-center gap-1.5 rounded-md bg-zinc-100 px-2 py-0.5 text-left font-mono text-[11px] text-foreground/90 transition-colors hover:bg-zinc-200/75 active:scale-[0.98] dark:bg-white/[0.05] dark:hover:bg-white/[0.09]"
               title="点击复制 OpenAI 兼容端点"
             >
-              <span className="min-w-0 break-all">{chatEndpoint}</span>
+              <span className="min-w-0 break-words [overflow-wrap:anywhere]">{chatEndpoint}</span>
               {copiedId === 'ep-chat' ? (
-                <Check className="size-3.5 shrink-0 text-[#30D158]" strokeWidth={2} />
+                <Check className="size-3.5 shrink-0 text-[#30D158]" strokeWidth={1.75} />
               ) : (
                 <Copy className="text-muted-foreground size-3.5 shrink-0" strokeWidth={1.75} />
               )}
@@ -88,9 +80,9 @@ export function ApiKeysPage() {
               className="inline-flex max-w-full min-w-0 cursor-pointer items-center gap-1.5 rounded-md bg-zinc-100 px-2 py-0.5 text-left font-mono text-[11px] text-foreground/90 transition-colors hover:bg-zinc-200/75 active:scale-[0.98] dark:bg-white/[0.05] dark:hover:bg-white/[0.09]"
               title="点击复制 Anthropic 兼容端点"
             >
-              <span className="min-w-0 break-all">{messagesEndpoint}</span>
+              <span className="min-w-0 break-words [overflow-wrap:anywhere]">{messagesEndpoint}</span>
               {copiedId === 'ep-msg' ? (
-                <Check className="size-3.5 shrink-0 text-[#30D158]" strokeWidth={2} />
+                <Check className="size-3.5 shrink-0 text-[#30D158]" strokeWidth={1.75} />
               ) : (
                 <Copy className="text-muted-foreground size-3.5 shrink-0" strokeWidth={1.75} />
               )}
@@ -105,7 +97,7 @@ export function ApiKeysPage() {
             ))}
           </div>
         ) : !keys.data?.length ? (
-          <Empty icon={<KeyRound />} title="还没有子密钥">
+          <Empty icon={<KeyRound strokeWidth={1.75} />} title="还没有子密钥">
             客户端也可以直接用主密钥，但单独签发子密钥能限额、限模型，泄露时单独吊销。
           </Empty>
         ) : (
@@ -140,11 +132,11 @@ export function ApiKeysPage() {
                         type="button"
                         onClick={() => copyWithFeedback(`key-${k.id}`, k.prefix, '已复制密钥前缀（完整明文仅创建或重置时展示一次）')}
                         title="子密钥仅存 SHA-256 哈希；点击复制密钥前缀便于核对客户端配置"
-                        className="mt-1 inline-flex cursor-pointer items-center gap-1.5 rounded-md bg-zinc-100 px-2 py-0.5 font-mono text-[11px] text-muted-foreground transition-colors hover:bg-zinc-200/75 hover:text-foreground active:scale-[0.98] dark:bg-white/[0.05] dark:hover:bg-white/[0.09]"
+                        className="mt-1 inline-flex max-w-48 min-w-0 cursor-pointer items-center gap-1.5 rounded-md bg-zinc-100 px-2 py-0.5 font-mono text-[11px] text-muted-foreground transition-colors hover:bg-zinc-200/75 hover:text-foreground active:scale-[0.98] dark:bg-white/[0.05] dark:hover:bg-white/[0.09]"
                       >
-                        <span>{k.prefix}••••</span>
+                        <span className="min-w-0 truncate" title={k.prefix}>{k.prefix}••••</span>
                         {copiedId === `key-${k.id}` ? (
-                          <Check className="size-3.5 shrink-0 text-[#30D158]" strokeWidth={2} />
+                          <Check className="size-3.5 shrink-0 text-[#30D158]" strokeWidth={1.75} />
                         ) : (
                           <Copy className="size-3.5 shrink-0 opacity-75" strokeWidth={1.75} />
                         )}
@@ -165,7 +157,7 @@ export function ApiKeysPage() {
                     </TD>
                     <TD className="text-muted-foreground hidden md:table-cell">
                       <div className="flex items-center gap-1.5">
-                        <ShieldCheck className="size-3.5 shrink-0" />
+                        <ShieldCheck className="size-3.5 shrink-0" strokeWidth={1.75} />
                         {limits.length > 1 ? limits.slice(0, -1).join(' · ') : '不限模型与来源'}
                       </div>
                       <div className="mt-0.5 pl-5 text-[11.5px]">{limits[limits.length - 1]}</div>
@@ -179,26 +171,26 @@ export function ApiKeysPage() {
                     <TD>
                       <Menu>
                         <MenuTrigger asChild>
-                          <Button variant="ghost" size="icon-sm" aria-label="更多操作">
-                            <MoreHorizontal />
+                          <Button variant="ghost" size="icon-sm" aria-label={`更多操作：${k.name}`} title="更多操作">
+                            <MoreHorizontal strokeWidth={1.75} />
                           </Button>
                         </MenuTrigger>
                         <MenuContent>
                           <MenuItem onSelect={() => setEditing(k)}>
-                            <Pencil /> 编辑名称与限额
+                            <Pencil strokeWidth={1.75} /> 编辑名称与限额
                           </MenuItem>
                           <MenuItem onSelect={() => resetUsage.mutate(k)}>
-                            <Eraser /> 清零窗口用量
+                            <Eraser strokeWidth={1.75} /> 清零窗口用量
                           </MenuItem>
                           <MenuItem onSelect={() => toggle.mutate(k)}>
-                            <Power /> {k.enabled ? '停用' : '启用'}
+                            <Power strokeWidth={1.75} /> {k.enabled ? '停用' : '启用'}
                           </MenuItem>
                           <MenuSeparator />
                           <MenuItem onSelect={() => setRotate(k)}>
-                            <RotateCcw /> 重新生成密钥
+                            <RotateCcw strokeWidth={1.75} /> 重新生成密钥
                           </MenuItem>
                           <MenuItem danger onSelect={() => setConfirm(k)}>
-                            <Trash2 /> 吊销并删除
+                            <Trash2 strokeWidth={1.75} /> 吊销并删除
                           </MenuItem>
                         </MenuContent>
                       </Menu>
@@ -283,7 +275,7 @@ function Quota({ used, max, unit, compact }: { used: number; max: number; unit: 
 }
 
 function SecretDialog({ secret, onClose }: { secret: string; onClose: () => void }) {
-  const [copied, setCopied] = useState(false)
+  const [copied, setCopied] = useCopyFeedback(false)
   return (
     <Dialog
       open={!!secret}
@@ -293,20 +285,22 @@ function SecretDialog({ secret, onClose }: { secret: string; onClose: () => void
       footer={<Button onClick={onClose}>我已保存</Button>}
     >
       <div className="bg-muted flex min-w-0 flex-wrap items-center gap-2 rounded-lg border px-3 py-2.5">
-        <code className="min-w-0 flex-1 font-mono text-[12.5px] break-all">{secret}</code>
+        <code className="min-w-0 flex-1 truncate font-mono text-[12.5px] select-all" title={secret}>{secret}</code>
         <Button
           variant="outline"
           size="sm"
           className="shrink-0"
-          onClick={() =>
-            navigator.clipboard.writeText(secret).then(() => {
+          onClick={async () => {
+            try {
+              await navigator.clipboard.writeText(secret)
               setCopied(true)
               toast.success('已复制完整密钥')
-              window.setTimeout(() => setCopied(false), 1800)
-            })
-          }
+            } catch {
+              toast.error('复制失败，请手动选择复制')
+            }
+          }}
         >
-          {copied ? <Check className="text-[#30D158]" strokeWidth={2} /> : <Copy strokeWidth={1.75} />}
+          {copied ? <Check className="text-[#30D158]" strokeWidth={1.75} /> : <Copy strokeWidth={1.75} />}
           {copied ? '已复制' : '复制'}
         </Button>
       </div>

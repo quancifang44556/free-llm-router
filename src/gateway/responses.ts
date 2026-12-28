@@ -46,12 +46,11 @@
 import { BodyTooLargeError, readJsonCapped } from './body.js'
 import {
   aggregateSse,
-  detectErrorFrame,
   findErrorFrameInRaw,
   isEmptyAssistantTurn,
-  parseSseLine,
   type AggregatedCompletion,
 } from './stream.js'
+import { cancelAfterError, SseParser, StreamReader, type ChatFrame } from './sse-core.js'
 import { handleChatCompletions } from './server.js'
 import { buildWebToolContext, detectServerWebTools, lastUserTextFromResponses } from './web-tools.js'
 import { subkeyOf } from './authz.js'
@@ -1207,7 +1206,6 @@ export function toResponsesSse(
   const toolMeta = precomputedToolMeta ?? buildResponsesToolMeta(request.tools)
   let sequence = 0
 
-  let buffer = ''
   const items: Item[] = []
   let msgItem: Item | undefined
   let reasonItem: Item | undefined
@@ -1605,72 +1603,49 @@ export function toResponsesSse(
     return out
   }
 
-  const decoder = new TextDecoder()
-  return upstreamBody.pipeThrough(
-    new TransformStream<Uint8Array, Uint8Array>({
-      start(controller) {
-        controller.enqueue(encoder.encode(emit('response.created', { response: snapshot('in_progress') })))
-        controller.enqueue(encoder.encode(emit('response.in_progress', { response: snapshot('in_progress') })))
-      },
-      transform(chunk, controller) {
-        buffer += decoder.decode(chunk, { stream: true })
-        let nl = buffer.indexOf('\n')
-        while (nl >= 0) {
-          const line = buffer.slice(0, nl)
-          buffer = buffer.slice(nl + 1)
-          nl = buffer.indexOf('\n')
-          if (failed) continue
-
-          const trimmed = line.trim()
-          if (trimmed.startsWith(':')) {
-            // 透传 SSE 注释心跳（如续写层 `: keepalive`），不占 sequence_number，防止 Codex 空闲断连
-            controller.enqueue(encoder.encode(`${trimmed}\n\n`))
-            continue
-          }
-
-          const frame = parseSseLine(line)
-          if (frame.kind === 'done') continue
-          if (frame.kind !== 'chunk' || frame.data === undefined) continue
-
-          let parsed: Record<string, unknown>
-          try {
-            const obj = JSON.parse(frame.data) as unknown
-            if (!isObject(obj)) continue
-            parsed = obj
-          } catch {
-            continue
-          }
-          const errMsg = detectErrorFrame(parsed)
-          if (errMsg !== undefined) {
-            failed = true
-            controller.enqueue(
-              encoder.encode(
-                emit('response.failed', {
-                  response: snapshot('failed', { code: 'upstream_error', message: errMsg }),
-                }),
-              ),
-            )
-            continue
-          }
-          if (isObject(parsed.usage)) usage = parsed.usage
-          const choices = Array.isArray(parsed.choices) ? parsed.choices : []
-          for (const c of choices) {
-            if (!isObject(c)) continue
-            const fr = c.finish_reason
-            if (typeof fr === 'string' && fr !== '') finishReason = fr
-            const delta = isObject(c.delta) ? c.delta : undefined
-            if (delta === undefined) continue
+  let parser: SseParser
+  let cancelled = false
+  let reader: StreamReader
+  return new ReadableStream<Uint8Array>({
+    start(controller) {
+      // 注释只用于保活，不占用 Responses 事件序号。
+      parser = new SseParser((line) => controller.enqueue(encoder.encode(`${line}\n\n`)))
+      controller.enqueue(encoder.encode(emit('response.created', { response: snapshot('in_progress') })))
+      controller.enqueue(encoder.encode(emit('response.in_progress', { response: snapshot('in_progress') })))
+      reader = new StreamReader(upstreamBody)
+    },
+    async pull(controller) {
+      const handleFrame = (frame: ChatFrame): void => {
+        if (frame.kind === 'done') return
+        if (frame.kind === 'error') {
+          failed = true
+          controller.enqueue(encoder.encode(emit('response.failed', {
+            response: snapshot('failed', { code: 'upstream_error', message: frame.error }),
+          })))
+          return
+        }
+        const parsed = frame.chunk
+        if (isObject(parsed.usage)) usage = parsed.usage
+        if (!Array.isArray(parsed.choices)) return
+        for (const c of parsed.choices) {
+          if (!isObject(c)) continue
+          const fr = c.finish_reason
+          if (typeof fr === 'string' && fr !== '') finishReason = fr
+          if (isObject(c.delta)) {
             sawAny = true
-            for (const ev of applyDelta(delta)) controller.enqueue(encoder.encode(ev))
+            for (const ev of applyDelta(c.delta)) controller.enqueue(encoder.encode(ev))
           }
         }
-      },
-      flush(controller) {
-        if (failed) return
-        const out: string[] = []
-        out.push(...closeReasoning())
-        out.push(...closeMessage())
-        out.push(...closeCalls())
+      }
+
+      // 半帧、纯 usage 等不会产生下游事件，须继续读到有输出或终态。
+      while (await reader.readFrames(parser, handleFrame)) {
+        const capacity = controller.desiredSize
+        if (capacity === null || capacity <= 0) return
+      }
+      if (cancelled) return
+      if (!failed) {
+        const out = [...closeReasoning(), ...closeMessage(), ...closeCalls()]
         if (items.length === 0) {
           out.push(...openMessage())
           if (msgItem !== undefined && !sawAny) {
@@ -1681,9 +1656,14 @@ export function toResponsesSse(
         const status = statusOf(finishReason)
         out.push(emit(`response.${status}`, { response: snapshot(status) }))
         for (const ev of out) controller.enqueue(encoder.encode(ev))
-      },
-    }),
-  )
+      }
+      controller.close()
+    },
+    cancel(reason) {
+      cancelled = true
+      return reader.cancel(reason)
+    },
+  })
 }
 
 // ─────────────────────────── 入口 ───────────────────────────
@@ -1807,30 +1787,26 @@ export async function handleResponses(
     }
   }
 
-  const reader = inner.response.body.getReader()
+  const reader = new StreamReader(inner.response.body)
   const decoder = new TextDecoder()
   let raw = ''
   try {
     for (;;) {
-      const { done, value } = await reader.read()
-      if (done) break
-      raw += decoder.decode(value, { stream: true })
+      const result = await reader.read()
+      if (result.done) break
+      raw += decoder.decode(result.value, { stream: true })
     }
     raw += decoder.decode()
-  } finally {
-    try {
-      reader.releaseLock()
-    } catch {
-      /* 忽略 */
-    }
+  } catch (error) {
+    await cancelAfterError(reader, error)
+    throw error
   }
-
-  const aggregated = aggregateSse(raw, { model, now: Date.now() })
 
   const upstreamError = findErrorFrameInRaw(raw)
   if (upstreamError !== undefined) {
     return { response: errorJson(upstreamError, 502) }
   }
+  const aggregated = aggregateSse(raw, { model, now: Date.now() })
   if (isEmptyAssistantTurn(aggregated.choices[0])) {
     const snippet = raw.trim().slice(0, 200)
     return {

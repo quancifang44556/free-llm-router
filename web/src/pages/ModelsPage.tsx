@@ -16,7 +16,7 @@ import {
   Trash2,
   X,
 } from 'lucide-react'
-import { Fragment, useMemo, useRef, useState } from 'react'
+import { Fragment, useCallback, useMemo, useRef, useState } from 'react'
 import { toast } from 'sonner'
 import { AggregateOrderCard } from '@/components/AggregateOrderCard'
 import { PageHeader } from '@/components/layout/PageHeader'
@@ -99,7 +99,7 @@ export function ModelsPage() {
     for (const p of providers.data?.providers ?? []) m.set(p.id, p.name)
     return m
   }, [providers.data])
-  const nameOf = (id: string) => names.get(id) ?? id
+  const nameOf = useCallback((id: string) => names.get(id) ?? id, [names])
 
   const providerRank = useMemo(() => {
     const m = new Map<string, number>([
@@ -110,7 +110,7 @@ export function ModelsPage() {
     return m
   }, [providers.data])
 
-  const all = catalog.data?.models ?? []
+  const all = useMemo(() => catalog.data?.models ?? [], [catalog.data])
   const providerUnitRates = useMemo(
     () => buildProviderUnitRates(all, costEst.data?.models),
     [all, costEst.data],
@@ -148,8 +148,7 @@ export function ModelsPage() {
       if (b.total !== a.total) return b.total - a.total
       return a.name.localeCompare(b.name)
     })
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [all, names, providerRank, price, q, cache])
+  }, [all, nameOf, providerRank, price, q, cache])
 
   const rows = useMemo(() => {
     const kw = q.trim().toLowerCase()
@@ -163,8 +162,7 @@ export function ModelsPage() {
         nameOf(m.owned_by).toLowerCase().includes(kw)
       )
     })
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [all, owner, price, q, cache, names])
+  }, [all, owner, price, q, cache, nameOf])
 
   const grouped = useMemo(() => {
     if (viewMode !== 'grouped' || owner !== '') return null
@@ -189,8 +187,7 @@ export function ModelsPage() {
         items,
         freeCount: items.filter((m) => isFreeModel(m, cache[m.id])).length,
       }))
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [viewMode, owner, rows, providerRank, names, cache])
+  }, [viewMode, owner, rows, providerRank, nameOf, cache])
 
   const showOwnerCol = !grouped
   const totalCols = showOwnerCol ? 5 : 4
@@ -258,7 +255,7 @@ export function ModelsPage() {
     return { p, agg, est, busy }
   }
 
-  /** 手机端 (<640px) 紧凑双层行：上方完整显示长模型 ID 与渠道名，下方展示资费预估与顺手连体操作组。 */
+  /** 手机端 (<640px) 紧凑双层行：上方显示模型 ID 与渠道名，下方展示资费预估与顺手连体操作组。 */
   const renderMobileModelItem = (m: GatewayModel) => {
     const { p, agg, est, busy } = getModelRowMeta(m)
     return (
@@ -272,7 +269,7 @@ export function ModelsPage() {
           onClick={() => copyText(m.id, `已复制 ${m.id}`)}
           title="点击复制模型 ID"
         >
-          <div className="font-mono text-[12.5px] leading-snug font-medium break-all group-hover:underline">
+          <div className="min-w-0 truncate font-mono text-[12.5px] leading-snug font-medium group-hover:underline" title={m.id}>
             {m.id}
           </div>
           {m.name && m.name !== m.id && (
@@ -284,7 +281,7 @@ export function ModelsPage() {
           <div className="flex min-w-0 flex-wrap items-center gap-1.5">
             {showOwnerCol && (
               <span className="inline-flex max-w-[150px] items-center gap-1 rounded-md border border-black/[0.06] bg-black/[0.03] px-1.5 py-0.5 text-[11px] font-medium text-foreground/85 dark:border-white/[0.08] dark:bg-white/[0.05]">
-                <span className="truncate">{nameOf(m.owned_by)}</span>
+                <span className="min-w-0 truncate" title={nameOf(m.owned_by)}>{nameOf(m.owned_by)}</span>
               </span>
             )}
             {p ? (
@@ -367,19 +364,19 @@ export function ModelsPage() {
     )
   }
 
-  /** 平板/桌面端 (>=640px) 高密度表格行：保证长模型 ID 完整可读，窄平板模式同步附带渠道标签。 */
+  /** 平板/桌面端 (>=640px) 高密度表格行：长模型 ID 悬停可查看全文，窄平板模式同步附带渠道标签。 */
   const renderModelRow = (m: GatewayModel) => {
     const { p, agg, est, busy } = getModelRowMeta(m)
     return (
       <TR key={m.id}>
-        <TD className="min-w-[220px]">
+        <TD className="min-w-[220px] max-w-sm">
           <button
             type="button"
             className="group block max-w-full min-w-0 cursor-pointer text-left"
             onClick={() => copyText(m.id, `已复制 ${m.id}`)}
             title="点击复制模型 ID"
           >
-            <div className="font-mono text-[12.5px] leading-snug font-medium break-all group-hover:underline">
+            <div className="min-w-0 truncate font-mono text-[12.5px] leading-snug font-medium group-hover:underline" title={m.id}>
               {m.id}
             </div>
             {((m.name && m.name !== m.id) || showOwnerCol) && (
@@ -389,13 +386,13 @@ export function ModelsPage() {
                     {nameOf(m.owned_by)}
                   </span>
                 )}
-                {m.name && m.name !== m.id && <span className="break-words">{m.name}</span>}
+                {m.name && m.name !== m.id && <span className="min-w-0 whitespace-normal break-words">{m.name}</span>}
               </div>
             )}
           </button>
         </TD>
         {showOwnerCol && (
-          <TD className="text-muted-foreground hidden whitespace-nowrap md:table-cell">{nameOf(m.owned_by)}</TD>
+          <TD className="text-muted-foreground hidden max-w-48 truncate whitespace-nowrap md:table-cell" title={nameOf(m.owned_by)}>{nameOf(m.owned_by)}</TD>
         )}
         <TD className="whitespace-nowrap">
           <div className="flex flex-wrap items-center gap-1">
@@ -441,7 +438,7 @@ export function ModelsPage() {
               {est.sublabel && (
                 <span className="text-muted-foreground inline-flex items-center gap-1 rounded bg-black/[0.04] px-1.5 py-0.5 text-[10px] dark:bg-white/[0.06]">
                   {est.source === 'measured' && (
-                    <span className="size-1.5 rounded-full bg-[#30D158]" aria-hidden />
+                    <span className="w-1.5 h-1.5 rounded-full bg-[#30D158]" aria-hidden />
                   )}
                   {est.sublabel}
                 </span>
@@ -736,7 +733,7 @@ export function ModelsPage() {
                                 onClick={() => setOrderOpen(true)}
                                 className="text-foreground/85 hover:text-foreground inline-flex h-7 shrink-0 cursor-pointer items-center gap-1 rounded-md border border-black/[0.08] bg-white px-2 text-xs font-medium shadow-xs transition-all duration-150 hover:bg-black/[0.02] active:scale-[0.98] dark:border-white/[0.1] dark:bg-zinc-900 dark:hover:bg-white/[0.06]"
                               >
-                                <ArrowUpDown className="size-3" strokeWidth={1.75} />
+                                <ArrowUpDown className="size-3.5" strokeWidth={1.75} />
                                 <span>排序</span>
                               </button>
                             )}
@@ -784,7 +781,7 @@ export function ModelsPage() {
                       return (
                         <Fragment key={`mgrp:${g.id}`}>
                           <tr className="border-b border-black/[0.06] bg-black/[0.025] dark:border-white/[0.07] dark:bg-white/[0.03]">
-                            <td colSpan={totalCols} className="px-4 py-2 align-middle">
+                            <td colSpan={totalCols} className="px-4 py-2 align-middle whitespace-nowrap">
                               <div className="flex flex-wrap items-center justify-between gap-2">
                                 <button
                                   type="button"
@@ -798,7 +795,7 @@ export function ModelsPage() {
                                     <ChevronDown className="text-muted-foreground size-4 shrink-0" strokeWidth={1.75} />
                                   )}
                                   <OwnerIcon id={g.id} name={g.name} />
-                                  <span className="truncate text-[13px] font-semibold group-hover/mgrp:underline">{g.name}</span>
+                                  <span className="max-w-56 truncate text-[13px] font-semibold group-hover/mgrp:underline" title={g.name}>{g.name}</span>
                                   <span className="rounded-full border border-black/[0.06] bg-white/80 px-2 py-0.5 font-sans text-[11px] font-medium tabular-nums dark:border-white/[0.08] dark:bg-white/[0.06]">
                                     {fmtInt(g.items.length)} 个模型
                                   </span>
@@ -815,7 +812,7 @@ export function ModelsPage() {
                                       onClick={() => setOrderOpen(true)}
                                       className="text-foreground/85 hover:text-foreground inline-flex shrink-0 cursor-pointer items-center gap-1 rounded-md border border-black/[0.08] bg-white px-2 py-1 text-xs font-medium shadow-xs transition-all duration-150 hover:bg-black/[0.02] active:scale-[0.98] dark:border-white/[0.1] dark:bg-zinc-900 dark:hover:bg-white/[0.06]"
                                     >
-                                      <ArrowUpDown className="size-3" strokeWidth={1.75} />
+                                      <ArrowUpDown className="size-3.5" strokeWidth={1.75} />
                                       <span>自定义排序</span>
                                     </button>
                                   )}

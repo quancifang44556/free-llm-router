@@ -172,7 +172,7 @@ function TaskCard({
         </Badge>
       </div>
       <h3 className="mt-3 text-[15px] font-semibold tracking-[-0.01em]">{title}</h3>
-      <div className="text-muted-foreground mt-2 flex-1 space-y-2 text-[12.5px] leading-relaxed">{children}</div>
+      <div className="text-muted-foreground mt-2 min-w-0 flex-1 space-y-2 text-[12.5px] leading-relaxed">{children}</div>
       <div className="mt-4 flex flex-wrap items-center gap-2 border-t border-black/[0.05] pt-3.5 dark:border-white/[0.06]">{actions}</div>
     </Card>
   )
@@ -779,7 +779,7 @@ function ResultTable({
   onRefreshRaccoon: () => void
   refreshingRaccoon: boolean
 }) {
-  const rows = rowsOf(last, nameOf)
+  const rows = useMemo(() => rowsOf(last, nameOf), [last, nameOf])
   if (!rows.length) {
     return (
       <Empty icon={<ListChecks strokeWidth={1.75} />} title="没有可处理的账号">
@@ -883,7 +883,7 @@ function ResultTable({
                 <TD className="whitespace-nowrap">
                   <span className="inline-flex items-center gap-2">
                     <ProviderAvatar id={r.provider} name={providerName(r.provider)} size="sm" />
-                    <span className="text-[13px]">{providerName(r.provider)}</span>
+                    <span className="max-w-44 min-w-0 truncate text-[13px]" title={providerName(r.provider)}>{providerName(r.provider)}</span>
                     {r.realm === 'global' && (
                       <Badge tone="outline" className="h-[18px] px-1.5 text-[10.5px]">
                         国际
@@ -893,11 +893,11 @@ function ResultTable({
                 </TD>
                 <TD
                   className={cn(
-                    'min-w-[220px] text-[12.5px] leading-relaxed whitespace-normal break-words [overflow-wrap:anywhere]',
+                    'min-w-[220px] max-w-lg text-[12.5px] leading-relaxed whitespace-nowrap',
                     r.status === 'fail' ? 'text-danger' : 'text-muted-foreground',
                   )}
                 >
-                  <div>{r.detail}</div>
+                  <div className="min-w-0 whitespace-normal break-words [overflow-wrap:anywhere]">{r.detail}</div>
                   {r.provider === 'raccoon' && r.status === 'manual' && (
                     <div className="mt-2 flex flex-wrap items-center gap-1.5">
                       <a
@@ -906,7 +906,7 @@ function ResultTable({
                         rel="noreferrer"
                         className="border-input bg-card text-foreground hover:bg-muted inline-flex h-7 items-center gap-1 rounded-md border px-2.5 text-xs font-medium whitespace-nowrap shadow-xs transition-all active:scale-[0.98]"
                       >
-                        <ExternalLink className="size-3 shrink-0" strokeWidth={1.75} />
+                        <ExternalLink className="size-3.5 shrink-0" strokeWidth={1.75} />
                         <span>打开官网领取</span>
                       </a>
                       <button
@@ -915,7 +915,7 @@ function ResultTable({
                         disabled={refreshingRaccoon}
                         className="border-input bg-card text-foreground hover:bg-muted inline-flex h-7 cursor-pointer items-center gap-1 rounded-md border px-2.5 text-xs font-medium whitespace-nowrap shadow-xs transition-all active:scale-[0.98] disabled:cursor-not-allowed disabled:opacity-50"
                       >
-                        <RefreshCw className={cn('size-3 shrink-0', refreshingRaccoon && 'animate-spin')} strokeWidth={1.75} />
+                        <RefreshCw className={cn('size-3.5 shrink-0', refreshingRaccoon && 'animate-spin')} strokeWidth={1.75} />
                         <span>{refreshingRaccoon ? '刷新中…' : '我已领取，刷新状态'}</span>
                       </button>
                     </div>
@@ -938,8 +938,8 @@ function TaskProgress() {
   )
   const [uid, setUid] = useState('')
   useEffect(() => {
-    if ((!uid || !buddy.some((b) => b.uid === uid)) && buddy.length) {
-      setUid(buddy[0]!.uid)
+    if (!buddy.some((b) => b.uid === uid)) {
+      setUid(buddy[0]?.uid ?? '')
     }
   }, [uid, buddy])
   const status = useTaskStatus(uid)
@@ -960,7 +960,7 @@ function TaskProgress() {
           </CardDescription>
         </div>
         <div className="flex w-full min-w-0 items-center gap-2 sm:w-auto">
-          <Select aria-label="选择 Buddy 账号" value={uid} onChange={(e) => setUid(e.target.value)} className="min-w-0 flex-1 text-base sm:w-52 sm:flex-none sm:text-[13px]" disabled={!buddy.length}>
+          <Select aria-label="选择 Buddy 账号" title={uid} value={uid} onChange={(e) => setUid(e.target.value)} className="min-w-0 flex-1 truncate text-base sm:w-52 sm:flex-none sm:text-[13px]" disabled={!buddy.length}>
             {!buddy.length && <option value="">没有可用的国内版 Buddy 账号</option>}
             {buddy.map((a) => (
               <option key={a.uid} value={a.uid}>
@@ -968,7 +968,7 @@ function TaskProgress() {
               </option>
             ))}
           </Select>
-          <Button variant="outline" size="icon" aria-label="刷新进度" disabled={!uid || status.isFetching} onClick={() => status.refetch()}>
+          <Button variant="outline" size="icon" aria-label="刷新进度" title="刷新进度" disabled={!uid || status.isFetching} onClick={() => status.refetch()}>
             <RefreshCw className={cn(status.isFetching && 'animate-spin')} strokeWidth={1.75} />
           </Button>
         </div>

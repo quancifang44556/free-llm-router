@@ -91,7 +91,7 @@ export function CreditsDailyPanel() {
   const accountMax = d ? Math.max(0, ...d.byAccount.map((r) => Math.max(r.credits, r.snapshotBurned ?? 0))) : 0
 
   return (
-    <div className="space-y-4">
+    <div className="min-w-0 space-y-4">
       {/* 日期与分组控制栏 */}
       <Card className="p-3.5 sm:p-4">
         <div className="flex min-w-0 flex-wrap items-center justify-between gap-3">
@@ -104,7 +104,7 @@ export function CreditsDailyPanel() {
               }}
               options={QUICK_DATES.map((q) => ({ value: q.value as 'today' | 'yesterday', label: q.label }))}
             />
-            <div className="flex items-center gap-1">
+            <div className="flex min-w-0 items-center gap-1">
               <Button
                 variant="outline"
                 size="icon-sm"
@@ -114,7 +114,7 @@ export function CreditsDailyPanel() {
               >
                 <ChevronLeft className="size-4" strokeWidth={1.75} />
               </Button>
-              <div className="relative flex items-center">
+              <div className="relative flex min-w-0 items-center">
                 <Calendar className="text-muted-foreground pointer-events-none absolute left-2.5 size-3.5" strokeWidth={1.75} />
                 <Input
                   type="date"
@@ -144,7 +144,6 @@ export function CreditsDailyPanel() {
           <div className="text-muted-foreground flex flex-wrap items-center gap-2 text-xs">
             <span>时区 UTC+8（北京时间）· 数据近 1 分钟自动刷新</span>
             <Button
-              variant="ghost"
               size="sm"
               onClick={() => void data.refetch()}
               disabled={data.isFetching}
@@ -158,7 +157,7 @@ export function CreditsDailyPanel() {
       </Card>
 
       {/* 4 张核心指标卡 */}
-      <div className="grid grid-cols-2 gap-2.5 sm:gap-3 lg:grid-cols-4">
+      <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2 sm:gap-3 lg:grid-cols-4">
         <StatCard
           label={`当日实测扣费${isToday ? '（今日至今）' : ''}`}
           value={d ? fmtCredits(loggedTotal) : '--'}
@@ -170,7 +169,7 @@ export function CreditsDailyPanel() {
         <StatCard
           label="余额快照观测消耗"
           value={d ? fmtCredits(d.deltas.totalBurned) : '--'}
-          sub="余额下降段累计（含网关外消耗）"
+          sub="余额下降段累计（已排除过期清零）"
           icon={Flame}
           tone="warning"
           loading={!d}
@@ -343,7 +342,7 @@ export function CreditsDailyPanel() {
             <code className="font-mono text-[11px]">credits</code>）实时累加，精确到模型且<strong>不会被签到加分抵消</strong>，自本功能上线后产生的请求开始记录并保留 30 天；部分不回传该字段的渠道此处为 0 属正常。
           </p>
           <p className="mt-1">
-            「快照消耗 / 入账」来自系统每小时整点（及手动/签到后）查询的真实账户余额差分，覆盖你在其它客户端产生的消耗；若同一采样间隔内同时发生聊天扣分与签到入账，余额净变化会互相抵消，因此「入账」代表观测到的余额上升段合计，不等同于签到任务面值总额。
+            「快照消耗 / 入账」来自系统每小时整点（及手动/签到后）查询的真实账户余额差分，覆盖你在其它客户端产生的消耗；跨到期时间的限时积分包自然过期清零不计入消耗。若同一采样间隔内同时发生聊天扣分与签到入账，余额净变化会互相抵消，因此「入账」代表观测到的余额上升段合计，不等同于签到任务面值总额。
           </p>
         </div>
       </Card>

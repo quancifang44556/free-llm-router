@@ -257,7 +257,7 @@ export function ZcodeClaimSection({ accounts }: { accounts: Account[] }) {
             onClick={() => void fetchPlans()}
           >
             {loading ? (
-              <Loader2 className="size-3.5 animate-spin" />
+              <Loader2 className="size-3.5 animate-spin" strokeWidth={1.75} />
             ) : (
               <RefreshCw className="size-3.5" strokeWidth={1.75} />
             )}
@@ -316,18 +316,19 @@ export function ZcodeClaimSection({ accounts }: { accounts: Account[] }) {
                           <div className="text-[13px] font-medium break-words">
                             {plan.campaignTitle || plan.name || plan.planId}
                           </div>
-                          <div className="text-muted-foreground mt-0.5 font-mono text-[11px] break-all" title={plan.planId}>
+                          <div className="text-muted-foreground mt-0.5 truncate font-mono text-[11px]" title={plan.planId}>
                             {plan.planId}
                           </div>
                         </div>
                         <Button
+                          variant="outline"
                           size="sm"
                           className="h-7 shrink-0 px-2.5 text-xs"
                           disabled={!!claimingPlanId}
                           onClick={() => handleClaim(plan)}
                         >
                           {busy ? (
-                            <Loader2 className="size-3.5 animate-spin" />
+                            <Loader2 className="size-3.5 animate-spin" strokeWidth={1.75} />
                           ) : (
                             <ShieldCheck className="size-3.5" strokeWidth={1.75} />
                           )}
@@ -340,7 +341,7 @@ export function ZcodeClaimSection({ accounts }: { accounts: Account[] }) {
                             <Badge
                               key={`${plan.planId}-g-${i}`}
                               tone="info"
-                              className="max-w-full font-sans text-[11px] break-words whitespace-normal tabular-nums"
+                              className="h-auto min-h-[22px] max-w-full font-sans text-[11px] break-words whitespace-normal tabular-nums"
                             >
                               {g.formatted}
                             </Badge>
@@ -393,7 +394,7 @@ export function ZcodeClaimSection({ accounts }: { accounts: Account[] }) {
                               <Badge
                                 key={`${ap.userPlanId || ap.planId}-ag-${i}`}
                                 tone="info"
-                                className="max-w-full font-sans text-[11px] break-words whitespace-normal tabular-nums"
+                                className="h-auto min-h-[22px] max-w-full font-sans text-[11px] break-words whitespace-normal tabular-nums"
                               >
                                 {g.formatted || `${g.name} · ${g.units} Token`}
                               </Badge>

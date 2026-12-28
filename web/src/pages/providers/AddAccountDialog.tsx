@@ -97,7 +97,7 @@ export function ImportForm({ provider: fixed, providers, onDone }: { provider?: 
         {err && <div className="text-danger mt-1.5 text-xs break-words">{err}</div>}
       </div>
       <div className="flex justify-end">
-        <Button onClick={submit} disabled={!text.trim() || imp.isPending}>
+        <Button variant={fixed ? 'outline' : 'default'} onClick={submit} disabled={!text.trim() || imp.isPending}>
           {imp.isPending ? '导入中…' : '导入'}
         </Button>
       </div>
@@ -153,7 +153,7 @@ export function AddAccountDialog({
                 <span className="block truncate text-[13.5px] font-medium">{p.name}</span>
                 <span className="text-muted-foreground block truncate text-xs">{loginKindLabel(p.id)}</span>
               </span>
-              <ChevronRight className="text-muted-foreground/50 group-hover:text-muted-foreground size-4 shrink-0" />
+              <ChevronRight className="text-muted-foreground/50 group-hover:text-muted-foreground size-4 shrink-0" strokeWidth={1.75} />
             </button>
           ))}
         </div>

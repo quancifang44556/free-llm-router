@@ -146,12 +146,12 @@ export function keyPrefix(plaintext: string): string {
   return plaintext.slice(0, 9)
 }
 
+const keyEncoder = new TextEncoder()
+
 /** 计算密钥哈希（SHA-256 → base64url）。 */
 export async function hashApiKey(plaintext: string): Promise<string> {
-  const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(plaintext))
-  const bytes = new Uint8Array(digest)
-  let binary = ''
-  for (const b of bytes) binary += String.fromCharCode(b)
+  const digest = await crypto.subtle.digest('SHA-256', keyEncoder.encode(plaintext))
+  const binary = String.fromCharCode(...new Uint8Array(digest))
   return btoa(binary).replaceAll('+', '-').replaceAll('/', '_').replaceAll('=', '')
 }
 
@@ -172,8 +172,17 @@ export function normalizeApiKeyLimits(raw: unknown): ApiKeyLimits {
     const n = typeof v === 'number' ? v : Number(v)
     return Number.isFinite(n) && n >= 0 ? Math.floor(n) : fallback
   }
-  const strList = (v: unknown): string[] =>
-    Array.isArray(v) ? v.filter((x): x is string => typeof x === 'string' && x.trim() !== '').map((x) => x.trim()) : []
+  const strList = (v: unknown): string[] => {
+    const list: string[] = []
+    if (Array.isArray(v)) {
+      for (const item of v) {
+        if (typeof item !== 'string') continue
+        const text = item.trim()
+        if (text !== '') list.push(text)
+      }
+    }
+    return list
+  }
   return {
     maxRequests: num(o.maxRequests, d.maxRequests),
     maxTokens: num(o.maxTokens, d.maxTokens),
@@ -217,6 +226,7 @@ export function normalizeApiKeyRecord(raw: unknown): ApiKeyRecord | undefined {
  * 实际放行的是 8 网段」—— 静默的安全偏差。故直接判非法。
  */
 function parseIpv4(value: string): number | undefined {
+  if (value.length < 7 || value.length > 15) return undefined
   const parts = value.split('.')
   if (parts.length !== 4) return undefined
   let out = 0
@@ -235,34 +245,38 @@ function parseIpv4(value: string): number | undefined {
 
 /** 把 IPv6 解析成 16 字节数组。非法返回 `undefined`。 */
 function parseIpv6(value: string): Uint8Array | undefined {
-  // 只支持标准写法（含 `::` 压缩）。不支持嵌入 IPv4 的 `::ffff:1.2.3.4` 之外的怪写法，
-  // 那种会在这里被判非法 —— 宁可拒绝也不要误判成「匹配」。
+  // 不接受内嵌 IPv4。保留合法的接口区域标识，但不能借 % 忽略任意后缀。
   const zone = value.indexOf('%')
+  if (zone >= 0 && !/^[A-Za-z0-9_.~-]+$/.test(value.slice(zone + 1))) return undefined
   const v = zone >= 0 ? value.slice(0, zone) : value
-  const halves = v.split('::')
-  if (halves.length > 2) return undefined
-  const head = (halves[0] ?? '') === '' ? [] : (halves[0] ?? '').split(':')
-  const tailRaw = halves.length === 2 ? (halves[1] ?? '') : undefined
-  const tail = tailRaw === undefined || tailRaw === '' ? [] : tailRaw.split(':')
-  const bad = (xs: string[]): boolean => xs.some((g) => !/^[0-9a-fA-F]{1,4}$/.test(g))
-  if (bad(head) || bad(tail)) return undefined
-  const fill = 8 - head.length - tail.length
-  if (halves.length === 1 && head.length !== 8) return undefined
-  if (fill < 0) return undefined
-  const groups = [...head, ...Array.from({ length: fill }, () => '0'), ...tail]
-  if (groups.length !== 8) return undefined
+  if (v.length > 39) return undefined
+  const split = v.indexOf('::')
+  const head = split < 0 ? v : v.slice(0, split)
+  const tail = split < 0 ? '' : v.slice(split + 2)
+  const left = head === '' ? [] : head.split(':')
+  const right = tail === '' ? [] : tail.split(':')
+  const groups = left.length + right.length
+  // :: 至少压缩一组。多次 :: 或三冒号会留下空组，由下方的十六进制校验拒绝。
+  if (split < 0 ? groups !== 8 : groups >= 8) return undefined
   const out = new Uint8Array(16)
-  for (let i = 0; i < 8; i += 1) {
-    const n = parseInt(groups[i] ?? '0', 16)
-    out[i * 2] = (n >> 8) & 0xff
-    out[i * 2 + 1] = n & 0xff
+  for (let i = 0; i < groups; i += 1) {
+    const group = i < left.length ? left[i]! : right[i - left.length]!
+    if (!/^[0-9a-fA-F]{1,4}$/.test(group)) return undefined
+    const n = Number.parseInt(group, 16)
+    const offset = 2 * (i < left.length ? i : i + 8 - groups)
+    out[offset] = n >>> 8
+    out[offset + 1] = n & 0xff
   }
   return out
 }
 
+function parseIp(value: string): number | Uint8Array | undefined {
+  return value.includes(':') ? parseIpv6(value) : parseIpv4(value)
+}
+
 /** 判断字符串是否是可解析的 IP。 */
 export function isIpLiteral(value: string): boolean {
-  return parseIpv4(value) !== undefined || parseIpv6(value) !== undefined
+  return parseIp(value) !== undefined
 }
 
 /**
@@ -276,39 +290,36 @@ export function isIpLiteral(value: string): boolean {
  * 跨族匹配是最常见的 CIDR 实现缺陷来源。
  */
 export function ipMatchesRule(ip: string, rule: string): boolean {
+  const address = parseIp(ip)
+  return address !== undefined && matchesAddress(address, rule)
+}
+
+function matchesAddress(address: number | Uint8Array, rule: string): boolean {
   const slash = rule.indexOf('/')
-  const base = slash >= 0 ? rule.slice(0, slash) : rule
-  const bitsRaw = slash >= 0 ? Number(rule.slice(slash + 1)) : undefined
-
-  const ip4 = parseIpv4(ip)
-  const base4 = parseIpv4(base)
-  if (ip4 !== undefined && base4 !== undefined) {
-    const bits = bitsRaw === undefined ? 32 : bitsRaw
-    if (!Number.isInteger(bits) || bits < 0 || bits > 32) return false
-    if (bits === 0) return true
-    // ⚠️ JS 的 `<<` 在 32 位处会回绕（`1 << 32` === 1），故 bits===32 必须单独走全等。
-    const mask = bits === 32 ? 0xffffffff : (0xffffffff << (32 - bits)) >>> 0
-    return ((ip4 & mask) >>> 0) === ((base4 & mask) >>> 0)
+  const base = slash < 0 ? rule : rule.slice(0, slash)
+  let bits = typeof address === 'number' ? 32 : 128
+  if (slash >= 0) {
+    const prefix = rule.slice(slash + 1)
+    // Number('')、空白、指数和十六进制都不能变成合法网段。
+    if (!/^(0|[1-9]\d{0,2})$/.test(prefix)) return false
+    const n = Number(prefix)
+    if (n > bits) return false
+    bits = n
   }
 
-  const ip6 = parseIpv6(ip)
-  const base6 = parseIpv6(base)
-  if (ip6 !== undefined && base6 !== undefined) {
-    const bits = bitsRaw === undefined ? 128 : bitsRaw
-    if (!Number.isInteger(bits) || bits < 0 || bits > 128) return false
-    let remaining = bits
-    for (let i = 0; i < 16 && remaining > 0; i += 1) {
-      const take = Math.min(8, remaining)
-      const mask = take === 8 ? 0xff : (0xff << (8 - take)) & 0xff
-      const a = ip6[i] ?? 0
-      const b = base6[i] ?? 0
-      if ((a & mask) !== (b & mask)) return false
-      remaining -= take
-    }
-    return true
+  if (typeof address === 'number') {
+    const network = parseIpv4(base)
+    // JS 位移 32 位会回绕。即使 /0 也要先验证地址和协议族。
+    return network !== undefined && (bits === 0 || (address >>> (32 - bits)) === (network >>> (32 - bits)))
   }
-
-  return false
+  const network = parseIpv6(base)
+  if (network === undefined) return false
+  const whole = bits >>> 3
+  for (let i = 0; i < whole; i += 1) {
+    if (address[i] !== network[i]) return false
+  }
+  const partial = bits & 7
+  return partial === 0 || ((address[whole]! ^ network[whole]!) >>> (8 - partial)) === 0
 }
 
 /**
@@ -319,8 +330,12 @@ export function ipMatchesRule(ip: string, rule: string): boolean {
  */
 export function ipAllowed(ip: string, rules: string[]): boolean {
   if (rules.length === 0) return true
-  if (ip === '') return false
-  return rules.some((r) => ipMatchesRule(ip, r))
+  const address = parseIp(ip)
+  if (address === undefined) return false
+  for (const rule of rules) {
+    if (matchesAddress(address, rule)) return true
+  }
+  return false
 }
 
 /**
@@ -331,8 +346,12 @@ export function ipAllowed(ip: string, rules: string[]): boolean {
  */
 export function modelAllowed(model: string, rules: string[]): boolean {
   if (rules.length === 0) return true
-  const bare = model.includes('/') ? model.slice(model.indexOf('/') + 1) : model
-  return rules.some((r) => r === model || r === bare)
+  const slash = model.indexOf('/')
+  const bare = slash < 0 ? model : model.slice(slash + 1)
+  for (const rule of rules) {
+    if (rule === model || rule === bare) return true
+  }
+  return false
 }
 
 /** 配额判定结果。 */
@@ -344,8 +363,7 @@ export type QuotaVerdict =
 export function isWindowExpired(usage: ApiKeyUsage, limits: ApiKeyLimits, now: number): boolean {
   // ⚠️ `windowHours === 0` = **永不重置**（累计额度）。这是合法配置，
   // 不能用 `if (!windowHours) return ...` 之类的 falsy 判断吃掉它。
-  if (limits.windowHours <= 0) return usage.windowStart === 0
-  if (usage.windowStart === 0) return false
+  if (limits.windowHours <= 0 || usage.windowStart === 0) return false
   return now - usage.windowStart >= limits.windowHours * 60 * 60 * 1000
 }
 

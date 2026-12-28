@@ -28,7 +28,7 @@ export function Sidebar({ view, onNavigate, onLogout }: { view: View; onNavigate
     <div className="flex h-full min-w-0 flex-col select-none">
       <div className="flex h-14 shrink-0 items-center gap-2.5 border-b border-black/[0.05] pl-4 pr-12 lg:pr-4 dark:border-white/[0.06]">
         <div className="flex size-8 shrink-0 items-center justify-center rounded-xl bg-[#0071E3] text-white shadow-[0_2px_6px_rgba(0,113,227,0.28),inset_0_1px_0_rgba(255,255,255,0.22)] dark:bg-[#0A84FF]">
-          <Route className="size-4" strokeWidth={2} />
+          <Route className="size-4" strokeWidth={1.75} />
         </div>
         <div className="min-w-0 leading-tight">
           <div className="truncate text-[13.5px] font-semibold tracking-[-0.01em]">free-llm-router</div>
@@ -63,13 +63,13 @@ export function Sidebar({ view, onNavigate, onLogout }: { view: View; onNavigate
                     aria-current={active ? 'page' : undefined}
                     className={cn(
                       'flex h-9.5 w-full min-w-0 cursor-pointer items-center gap-2.5 rounded-lg px-2.5 text-[13.5px] lg:h-8.5 lg:text-[13px]',
-                      'transition-[background-color,color,transform] duration-150 ease-[cubic-bezier(0.22,1,0.36,1)] active:scale-[0.99] motion-reduce:active:scale-100',
+                      'transition-[background-color,color,transform] duration-150 ease-[cubic-bezier(0.22,1,0.36,1)] active:scale-[0.98] motion-reduce:active:scale-100',
                       active
                         ? 'bg-[#0071E3]/[0.09] text-[#0071E3] font-medium dark:bg-[#0A84FF]/[0.15] dark:text-[#409CFF]'
                         : 'text-muted-foreground hover:bg-black/[0.04] hover:text-foreground dark:hover:bg-white/[0.05]',
                     )}
                   >
-                    <it.icon className="size-[15px] shrink-0" strokeWidth={active ? 2 : 1.75} />
+                    <it.icon className="size-[15px] shrink-0" strokeWidth={1.75} />
                     <span className="truncate">{it.label}</span>
                     {it.view === 'providers' && issueCount > 0 && (
                       <span className="ml-auto shrink-0 rounded-full bg-[#FF9F0A]/15 px-1.5 font-sans text-[11px] font-medium text-[#B25E00] tabular-nums dark:bg-[#FF9F0A]/18 dark:text-[#FF9F0A]">
@@ -88,11 +88,11 @@ export function Sidebar({ view, onNavigate, onLogout }: { view: View; onNavigate
         <div className="min-w-0 rounded-xl border border-black/[0.06] bg-white p-2.5 shadow-[0_1px_2px_rgba(0,0,0,0.02)] dark:border-white/[0.07] dark:bg-[#121215] dark:shadow-[inset_0_1px_0_0_rgba(255,255,255,0.05)]">
           <div className="flex min-w-0 items-center justify-between gap-2 text-[12px]">
             <span className="flex min-w-0 items-center gap-2 font-medium">
-              <span className="relative flex size-2 shrink-0">
+              <span className="relative flex size-1.5 shrink-0">
                 {c && c.healthy > 0 && (
                   <span className="absolute inline-flex size-full animate-ping rounded-full bg-[#30D158] opacity-45 motion-reduce:hidden" />
                 )}
-                <span className={cn('relative inline-flex size-2 rounded-full', statusDot)} />
+                <span className={cn('relative inline-flex w-1.5 h-1.5 rounded-full', statusDot)} />
               </span>
               <span className="truncate">网关运行中</span>
             </span>

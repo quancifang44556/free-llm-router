@@ -25,6 +25,7 @@ import {
   rankCandidates,
 } from '../src/gateway/aggregate.js'
 import { requestHasImage } from '../src/gateway/payload.js'
+import { parseSseLine } from '../src/gateway/stream.js'
 import {
   canonicalDisplayName,
   canonicalKeyFor,
@@ -1435,12 +1436,24 @@ test('🔴 SSE `data:` 前缀必须容忍**无空格**形态（否则扫不到�
   // ⇒ **教训：SSE 一律走 `parseSseLine`，不要手写 `data:` 前缀判断。**
   const server = readFileSync('src/gateway/server.ts', 'utf8')
   const stream = readFileSync('src/gateway/stream.ts', 'utf8')
+  const sseCore = readFileSync('src/gateway/sse-core.ts', 'utf8')
 
-  // ① parseSseLine 本身必须容忍无空格（这是前提）
-  assert.ok(/if \(!trimmed\.startsWith\('data:'\)\)/.test(stream),
-    "⚠️ parseSseLine 必须用 startsWith('data:')（不带空格）")
-  assert.ok(/trimmed\.slice\(5\)\.trim\(\)/.test(stream),
-    '⚠️ parseSseLine 应用 slice(5) 去掉 data: 并 trim')
+  // ① parseSseLine 统一由 sse-core.ts 提供并经 stream.ts 复用，且必须容忍无空格（这是前提）
+  assert.ok(/export \{[^}]*\bparseSseLine\b[^}]*\} from '\.\/sse-core\.js'/.test(stream),
+    '⚠️ stream.ts 必须直接重导出 sse-core.ts 的 parseSseLine')
+  assert.ok(/if \(line\.startsWith\('data:'\)\)\s*return fieldValue\(line,\s*5\)/.test(sseCore),
+    "⚠️ sse-core.ts 的 dataField 必须用 startsWith('data:')（不带空格）并用 fieldValue(line, 5) 剥离前缀")
+  assert.deepEqual(
+    parseSseLine('data:{"error":{"message":"benefit not found"}}'),
+    { kind: 'chunk', data: '{"error":{"message":"benefit not found"}}' },
+    '⚠️ parseSseLine 必须容忍无空格 data:{...} 形态',
+  )
+  assert.deepEqual(parseSseLine('data:[DONE]'), { kind: 'done' }, '⚠️ parseSseLine 必须容忍无空格 data:[DONE]')
+  assert.deepEqual(
+    parseSseLine('data: {"ok":true}'),
+    { kind: 'chunk', data: '{"ok":true}' },
+    '⚠️ parseSseLine 必须同时兼容标准 data: {...} 形态',
+  )
 
   // ② server.ts 里**不得**再手写 `startsWith('data: ')`（剥注释后判）
   const code = stripComments(server)

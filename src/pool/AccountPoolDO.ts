@@ -55,8 +55,7 @@ import {
   DEFAULT_CEILING_PCT,
   DEFAULT_PACE_WINDOW_HOURS,
   isRoutingStrategy,
-  rankAccountsByCeiling,
-  rankAccountsByPace,
+  selectScheduledAccount,
   sanitizeCeilingPct,
   sanitizePaceWindowHours,
   type RoutingStrategy,
@@ -69,15 +68,13 @@ import {
   type SafetyOverride,
   createAccountState,
   extractPaidStatusFromSummary,
-  filterCandidatesByPaidTier,
+  candidateBlock,
   hardCooldownActive,
   healthy,
-  healthyForFreeModel,
-  healthyForModel,
   isActive,
   isConfirmedZeroCostModel,
   isExclusiveProModel,
-  modelExempt,
+  modelCooldownUntil,
   normalizeAccountState,
   normalizeModelForTierCheck,
   normalizeRestrictionGate,
@@ -91,6 +88,7 @@ import {
   stepRestrictionGate,
 } from './state.js'
 import {
+  accountTableVersion,
   deleteAccount,
   deleteSession,
   listAccounts,
@@ -103,7 +101,7 @@ import {
   readCredentialUpdatedAt,
   readLoginSession,
   readSession,
-  writeAccount,
+  writeAccount as persistAccount,
   writeCredential,
   writeLoginSession,
   writeSession,
@@ -539,14 +537,16 @@ function unavailableReason(
       : isActive(state.until, now)
         ? state.until
         : 0
+  const backoff = state.refreshBackoffUntil ?? 0
   const cool = Math.max(
     accountCoolUntil,
+    isActive(backoff, now) ? backoff : 0,
     isActive(state.breakerUntil, now) ? state.breakerUntil : 0,
     isActive(state.degradeUntil, now) ? state.degradeUntil : 0,
     isActive(state.restrictedUntil, now) ? state.restrictedUntil : 0,
   )
   if (cool > 0) return `冷却中，${minutesLeft(cool, now)}后恢复`
-  if (model !== '') {
+  if (!opts.permLocked && model !== '') {
     const mc = state.modelCooldowns[model]
     if (mc !== undefined && !mc.auditOnly && isActive(mc.until, now)) {
       return `模型 ${model} 在它上面限流中，${minutesLeft(mc.until, now)}后恢复`
@@ -689,9 +689,138 @@ export interface SafetyConfig {
  */
 const LAST_USED_AT_RESOLUTION_MS = 60_000
 
+// Node 同一运行时下各分片共用 SQLite。仅共享写入版本，账号快照始终属于各自的 DO。
+const accountVersions = new WeakMap<Env, Map<string, number>>()
+
+interface PoolStats {
+  at: number
+  validUntil: number
+  disabled: number
+  cooling: number
+  healthy: number
+  exempt: number
+  scale: number
+  modelCooldownEnabled: boolean
+}
+
+/** 在同一统计时刻撤销旧记录、加入新记录。已删除的最早截止时间最多引发一次提前重算。 */
+function countAccount(stats: PoolStats, state: AccountState, delta: 1 | -1): void {
+  if (state.disabled) {
+    stats.disabled += delta
+    return
+  }
+  // 限制波次分母只扣除停用、账号冷却、熔断和降权，受限账号本身仍计入。
+  const until = Math.max(state.until, state.breakerUntil, state.degradeUntil)
+  if (isActive(until, stats.at)) stats.validUntil = Math.min(stats.validUntil, until)
+  else stats.scale += delta
+
+  if (!healthy(state, stats.at)) {
+    stats.cooling += delta
+    const end = Math.max(until, state.restrictedUntil, state.refreshBackoffUntil ?? 0)
+    if (isActive(end, stats.at)) stats.validUntil = Math.min(stats.validUntil, end)
+    return
+  }
+  if (state.safetyOverride?.modelCooldownEnabled ?? stats.modelCooldownEnabled) {
+    const end = modelCooldownUntil(state)
+    if (isActive(end, stats.at)) {
+      stats.exempt += delta
+      stats.validUntil = Math.min(stats.validUntil, end)
+      return
+    }
+  }
+  stats.healthy += delta
+}
+
+/**
+ * 每个 DO 仅持有本分片的一份归一化快照，供应商桶只存引用。
+ * 读者不得修改快照，写入成功后整体替换单条；不按请求、模型或时间累积缓存。
+ */
+class AccountIndex {
+  readonly byUid = new Map<string, AccountState>()
+  readonly byProvider = new Map<string, Map<string, AccountState>>()
+  private summary?: PoolStats
+  private readonly reordered = new Set<string>()
+  skippedRows = 0
+
+  constructor(public version: number, public sqlVersion: number) {}
+
+  set(state: AccountState): void {
+    const old = this.byUid.get(state.uid)
+    if (old !== undefined && this.summary) countAccount(this.summary, old, -1)
+    this.byUid.set(state.uid, state)
+    if (old !== undefined && old.provider !== state.provider) {
+      this.removeProviderEntry(old)
+      this.reordered.add(state.provider)
+    }
+    let bucket = this.byProvider.get(state.provider)
+    if (!bucket) {
+      bucket = new Map()
+      this.byProvider.set(state.provider, bucket)
+    }
+    bucket.set(state.uid, state)
+    if (this.summary) countAccount(this.summary, state, 1)
+  }
+
+  candidates(provider: string): Iterable<AccountState> {
+    if (provider === '') return this.byUid.values()
+    const bucket = this.byProvider.get(provider)
+    if (!bucket) return []
+    // 供应商迁移不改变 SQLite 行序。批量迁移后按原顺序重建一次，保持抽签区间不变。
+    if (this.reordered.delete(provider)) {
+      bucket.clear()
+      for (const state of this.byUid.values()) {
+        if (state.provider === provider) bucket.set(state.uid, state)
+      }
+    }
+    return bucket.values()
+  }
+
+  delete(uid: string): void {
+    const old = this.byUid.get(uid)
+    if (old === undefined) return
+    if (this.summary) countAccount(this.summary, old, -1)
+    this.byUid.delete(uid)
+    this.removeProviderEntry(old)
+  }
+
+  private removeProviderEntry(state: AccountState): void {
+    const bucket = this.byProvider.get(state.provider)!
+    bucket.delete(state.uid)
+    if (bucket.size === 0) {
+      this.byProvider.delete(state.provider)
+      this.reordered.delete(state.provider)
+    }
+  }
+
+  stats(now: number, modelCooldownEnabled = this.summary?.modelCooldownEnabled ?? true): PoolStats {
+    const current = this.summary
+    if (current && current.modelCooldownEnabled === modelCooldownEnabled &&
+        now >= current.at && now < current.validUntil) return current
+    const summary: PoolStats = {
+      at: now, validUntil: Infinity, modelCooldownEnabled,
+      healthy: 0, disabled: 0, cooling: 0, exempt: 0, scale: 0,
+    }
+    for (const state of this.byUid.values()) countAccount(summary, state, 1)
+    this.summary = summary
+    return summary
+  }
+}
+
+function prunedCopy(state: AccountState, now: number): AccountState {
+  const copy = structuredClone(state)
+  pruneExpired(copy, now, MODEL_COST_TTL_MS)
+  return copy
+}
+
 export class AccountPoolDO extends DurableObject<Env> {
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env)
+    let versions = accountVersions.get(env)
+    if (!versions) {
+      versions = new Map()
+      accountVersions.set(env, versions)
+    }
+    this.versions = versions
     // 建表必须完成后再放行任何请求，否则首次调用会撞上不存在的表。
     ctx.blockConcurrencyWhile(async () => {
       migrate(ctx.storage.sql)
@@ -720,41 +849,97 @@ export class AccountPoolDO extends DurableObject<Env> {
     return typeof name === 'string' && name !== '' ? name : 'cn'
   }
 
+  private readonly versions: Map<string, number>
+  private accountIndex?: AccountIndex
+
+  private cachedAccounts(realm: string): AccountIndex | undefined {
+    const index = this.accountIndex
+    if (realm !== this.realm || !index) return undefined
+    if (
+      index.version !== this.versions.get(realm) ||
+      index.sqlVersion !== accountTableVersion(this.ctx.storage.sql, realm)
+    ) {
+      this.accountIndex = undefined
+    }
+    return this.accountIndex
+  }
+
+  private accounts(realm: string): AccountIndex {
+    const cached = this.cachedAccounts(realm)
+    if (cached) return cached
+    const sqlVersion = accountTableVersion(this.ctx.storage.sql, realm)
+    const rows = listAccounts(this.ctx.storage.sql, realm)
+    const index = new AccountIndex(this.versions.get(realm) ?? 0, sqlVersion)
+    for (const raw of rows) {
+      const state = normalizeAccountState(JSON.parse(raw))
+      if (state !== undefined) index.set(state)
+      else index.skippedRows += 1
+    }
+    // 非本分片仍由所属 DO 管理。无有效 uid 的历史行照旧计入 total、跳过选号，不缓存残缺索引。
+    if (realm === this.realm && rows.length === index.byUid.size) {
+      this.versions.set(realm, index.version)
+      this.accountIndex = index
+    }
+    return index
+  }
+
+  /** 仅在 SQL 成功后通知已预热的分片。其他实例下次访问时重新加载，本实例只更新一行。 */
+  private accountChanged(realm: string, uid: string, prevSqlVersion: number, raw?: string): void {
+    const version = this.versions.get(realm)
+    const nextSqlVersion = accountTableVersion(this.ctx.storage.sql, realm)
+    if (version === undefined) return
+    const current = this.accountIndex
+    const index =
+      realm === this.realm &&
+      current !== undefined &&
+      current.version === version &&
+      current.sqlVersion === prevSqlVersion
+        ? current
+        : undefined
+    this.versions.set(realm, version + 1)
+    if (!index) {
+      if (realm === this.realm) this.accountIndex = undefined
+      return
+    }
+    if (raw === undefined) {
+      index.delete(uid)
+    } else {
+      // 以实际落盘的 JSON 隔离 RPC 入参、返回对象及嵌套引用。
+      const state = normalizeAccountState(JSON.parse(raw))
+      if (state === undefined) {
+        this.accountIndex = undefined
+        return
+      }
+      index.set(state)
+    }
+    index.version = version + 1
+    index.sqlVersion = nextSqlVersion
+  }
+
+  private writeAccount(state: AccountState, now: number): void {
+    const raw = JSON.stringify(state)
+    const prevSqlVersion = accountTableVersion(this.ctx.storage.sql, state.realm)
+    persistAccount(this.ctx.storage.sql, state.uid, state.realm, raw, now)
+    this.accountChanged(state.realm, state.uid, prevSqlVersion, raw)
+  }
+
   /** 写入 / 覆盖一个账号的完整状态。 */
   async upsertAccount(state: AccountState, now: number): Promise<void> {
-    writeAccount(this.ctx.storage.sql, state.uid, state.realm, JSON.stringify(state), now)
+    this.writeAccount(state, now)
   }
 
-  /** 读取一个账号。 */
   async getAccount(uid: string): Promise<AccountState | undefined> {
-    const raw = readAccount(this.ctx.storage.sql, uid, this.realm)
-    return raw === undefined ? undefined : normalizeAccountState(JSON.parse(raw))
+    return this.readState(uid)
   }
 
-  /**
-   * 读账号 + **归一**（`JSON.parse` + `normalizeAccountState`），供所有「读-改-写」路径共用。
-   *
-   * ## 为什么必须抽出来（2026-10-21 审查，写路径口径分叉）
-   *
-   * `noteSuccess` / `revive` / `noteCheckinDone` / `disable` 这四条写路径当时是裸的
-   * `JSON.parse(raw) as AccountState`，**没过 `normalizeAccountState`**，而
-   * `applyFailure` / `updateBalance` / `setAccountDisabled` / `clearCooldowns` /
-   * `pick` / `listAccounts` 全都过了。后果是**新增字段会在这四条路径上静默丢失**：
-   *
-   * - `normalizeAccountState` 是**逐字段重建**对象的，裸 `JSON.parse` 则是原样返回 ——
-   *   升级前落盘的记录缺 `provider` / `samples` / `restrictedUntil` 时，
-   *   这四条路径把对象**整体写回**，缺的字段就永远是 `undefined`；
-   * - 而 `undefined` 在算术里是 `NaN`、在布尔语境里是 falsy，故障会出现在
-   *   **很远的地方**（`Math.max(undefined, x)` → 写库读回 0，见 `state.ts` 的注释），
-   *   排查极难。
-   *
-   * ## 为什么返回 `undefined` 而不是抛错
-   *
-   * 调用方原有的语义都是「账号不存在 ⇒ 什么都不做」（`if (raw === undefined) return`），
-   * 归一失败（缺 `uid` 等）同理属于「这条记录不可用」，保持一致即可。
-   */
-  private readState(uid: string): AccountState | undefined {
-    const raw = readAccount(this.ctx.storage.sql, uid, this.realm)
+  /** 所有读改写操作都在独立副本上进行，SQL 写入失败不会污染索引。单条冷读无需预热整个池。 */
+  private readState(uid: string, realm = this.realm): AccountState | undefined {
+    const index = this.cachedAccounts(realm)
+    if (index) {
+      const state = index.byUid.get(uid)
+      return state === undefined ? undefined : structuredClone(state)
+    }
+    const raw = readAccount(this.ctx.storage.sql, uid, realm)
     return raw === undefined ? undefined : normalizeAccountState(JSON.parse(raw))
   }
 
@@ -773,14 +958,12 @@ export class AccountPoolDO extends DurableObject<Env> {
    * 幂等：跑第二次时已经是 `buddy`，不再命中。
    */
   private async migrateBuddyIds(realm: string, now: number): Promise<number> {
-    const raws = listAccounts(this.ctx.storage.sql, realm)
+    const bucket = this.accounts(realm).byProvider.get('workbuddy')
+    if (!bucket) return 0
     let migrated = 0
-    for (const raw of raws) {
-      const state = normalizeAccountState(JSON.parse(raw))
-      if (state === undefined || state.provider !== 'workbuddy') continue
-
+    for (const uid of bucket.keys()) {
       // 读凭据看 domain —— 国际版凭据的 domain 含 workbuddy.ai
-      const stored = readCredential(this.ctx.storage.sql, state.uid)
+      const stored = readCredential(this.ctx.storage.sql, uid)
       let domain = ''
       if (stored !== undefined) {
         try {
@@ -795,8 +978,11 @@ export class AccountPoolDO extends DurableObject<Env> {
 
       // 是国际账号就保留 workbuddy；否则迁到 buddy
       if (domain.includes('workbuddy.ai')) continue
+      // 解密期间可能已更新或删除，不能用迁移前的旧快照覆盖。
+      const state = this.readState(uid, realm)
+      if (state?.provider !== 'workbuddy') continue
       state.provider = 'buddy'
-      writeAccount(this.ctx.storage.sql, state.uid, state.realm, JSON.stringify(state), now)
+      this.writeAccount(state, now)
       migrated += 1
     }
     return migrated
@@ -809,30 +995,22 @@ export class AccountPoolDO extends DurableObject<Env> {
     // 是所有读路径的必经之处，天然覆盖「老数据第一次被访问」。
     const migrated = await this.ctx.storage.get<boolean>('buddyIdMigrated')
     if (migrated !== true) {
-      await this.migrateBuddyIds(realm, now).catch(() => 0)
+      await this.migrateBuddyIds(realm, now)
       await this.ctx.storage.put('buddyIdMigrated', true)
     }
 
-    const raws = listAccounts(this.ctx.storage.sql, realm)
     const out: AccountState[] = []
-    for (const raw of raws) {
-      const state = normalizeAccountState(JSON.parse(raw))
-      // ⚠️ 解析失败（数据损坏）时跳过该条，而不是让整个列表 500
-      if (state === undefined) continue
-      // 供应商不匹配的直接跳过（不同家的凭据/协议完全不同）
-      if (pruneExpired(state, now, MODEL_COST_TTL_MS)) {
-        // 剪枝结果不回写：过期条目不影响判定，回写反而多一次 SQLite 往返。
-        // 下次真实状态变更时会一并落盘。
-      }
-      out.push(state)
-    }
+    for (const state of this.accounts(realm).byUid.values()) out.push(prunedCopy(state, now))
     return out
   }
 
   /** 删除账号（连带其会话绑定与凭据内存缓存）。 */
   async removeAccount(uid: string): Promise<void> {
-    this.credentialCache.delete(uid)
+    const prevSqlVersion = accountTableVersion(this.ctx.storage.sql, this.realm)
     deleteAccount(this.ctx.storage.sql, uid, this.realm)
+    this.accountChanged(this.realm, uid, prevSqlVersion)
+    this.recentlyPicked.delete(uid)
+    this.credentialCache.delete(uid)
     this.ctx.storage.sql.exec('DELETE FROM sessions WHERE uid = ?', uid)
     // ⚠️ 连带清掉指向它的「指定账号」：否则「只用它」会让该供应商永远报
     // 「指定的账号不存在」，而用户已经不记得设过指定了。
@@ -847,331 +1025,88 @@ export class AccountPoolDO extends DurableObject<Env> {
     if (changed) await this.ctx.storage.put(ACCOUNT_PINS_KEY, pins)
   }
 
-  /**
-   * 选号。
-   *
-   * 严格照 Go 侧 `pick.go` 的**顺序**（顺序即语义，不可调换）：
-   * 1. 健康过滤（含模型级）
-   * 2. 排除已尝试
-   * 3. 在途过滤（**本实现暂不做租约**，见下方注记）
-   * 4. 权重计算 → 加权随机
-   *
-   * ⚠️ **有意未实现**：Go 侧的 `costTier` 三层硬分层与「积分保底拦截」依赖
-   * 实测扣费账本（`modelCosts`）。第一版账号数少（1–3 个），分层收益低于
-   * 实现复杂度，故只保留**积分保底**所需的账本字段，不做分层选号。
-   * 这是**刻意**的范围裁剪，不是遗漏（AGENTS.md §3.2）。
-   */
+  /** 指定账号和会话优先命中；普通候选按付费档、近期使用情况、路由策略依次比较。 */
   async pick(request: PickRequest): Promise<PickResult | undefined> {
     const { realm, model, exclude, now } = request
-    const wantProvider = request.provider ?? ''
-    const excludeSet = new Set(exclude)
-
-    // ⚠️ IP 级拦截激活期内**直接放弃**，连一个号都不试。
-    // 理由见 WAF_IP_WINDOW_MS 的注释：继续轮转只会把一次请求放大成 N 次撞墙。
     if (await this.wafGateActive(now)) return undefined
 
-    const raws = listAccounts(this.ctx.storage.sql, realm)
-    // ── 永久积分锁（per-provider）──
-    //
-    // ⚠️ 锁的语义是「**只剩永久额度**的账号不参与选号」，不是「provider 停用」。
-    // 有临期额度的账号照常可选 —— 这正是锁的意义：让临期额度先烧，永久的不动。
-    //
-    // ⚠️ 锁定且**全部**候选都被滤掉时，**不许静默回落**到「无可用账号」之外的行为
-    //（参考实现的纪律：回落会绕过锁、照样烧永久积分，使锁形同虚设）。
-    const permLocks = await this.getPermanentLocks()
-    let permLockSkipped = 0
-    let expiringOnlySkipped = 0
-    let expiringStrictSkipped = 0
-    // ⚠️ 在读账号**之前**取（`getSafetyConfig` 有缓存，代价可忽略），
-    // 避免循环里每条账号都 await 一次。
-    //
-    // ⚠️ 这只是**全局默认值**。循环内每个账号还要看它自己的 `safetyOverride`
-    //（用户 2026-10-22 要求按账号配）—— 故下面用 `resolveSafetyFor` 合并，
-    // 不要再用这个变量直接判断。
-    const globalSafety = await this.getSafetyConfig()
+    const provider = request.provider ?? ''
+    const requestPin = request.pinned?.trim()
+    const pin: AccountPin | undefined = requestPin
+      ? { uid: requestPin, mode: 'only' }
+      : provider === '' ? undefined : (await this.getPins())[provider]
+    const free = typeof request.isFreeModel === 'boolean'
+      ? request.isFreeModel
+      : isConfirmedZeroCostModel(provider || 'buddy', model)
+    const permanentLocks = await this.getPermanentLocks()
+    const safety = await this.getSafetyConfig()
+    const requiresPaid = typeof request.requiresPaid === 'boolean'
+      ? request.requiresPaid
+      : (provider === '' || provider === 'buddy' || provider === 'workbuddy') &&
+        isExclusiveProModel(model, await this.getExclusiveModels())
+    // 重启后须读回持久化策略。所有 await 在访问账号之前结束，筛选和轮转记账之间不让出执行权。
+    const config = await this.routingConfig()
+    const index = this.accounts(realm)
+    const excluded = exclude.length > 0 ? new Set(exclude) : undefined
+    const rules = { now, model, free, permanentLocks, expiringStrict: request.expiringStrict }
+    const block = (state: AccountState) => candidateBlock(
+      state, rules, state.safetyOverride?.modelCooldownEnabled ?? safety.modelCooldownEnabled,
+    )
 
-    // ── 指定账号 ──
-    //
-    // 请求级（`X-FLR-Account`，恒为「只用它」）优先于面板里给该供应商设的指定。
-    // ⚠️ 面板指定按 provider 存，`wantProvider` 为空（不限供应商）时不适用。
-    const requestPin = (request.pinned ?? '').trim()
-    const configPin = wantProvider === '' ? undefined : (await this.getPins())[wantProvider]
-    const pin: AccountPin | undefined =
-      requestPin !== '' ? { uid: requestPin, mode: 'only' } : configPin
-    /** 指定账号不在候选里的原因（找到该账号才会被赋值）。 */
-    let pinReason: string | undefined
-    let pinLabel = ''
-    const effectiveIsFreeModel =
-      typeof request.isFreeModel === 'boolean'
-        ? request.isFreeModel
-        : isConfirmedZeroCostModel(wantProvider || 'buddy', model)
-
-    let candidates: AccountState[] = []
-    for (const raw of raws) {
-      const state = normalizeAccountState(JSON.parse(raw))
-      // ⚠️ 解析失败（数据损坏）时跳过该条，而不是让整个列表 500
-      if (state === undefined) continue
-      const isPin = pin !== undefined && state.uid === pin.uid
-      // 供应商不匹配的直接跳过（不同家的凭据/协议完全不同）
-      if (wantProvider !== '' && (state.provider ?? 'buddy') !== wantProvider) {
-        if (isPin) {
-          pinLabel = state.nickname
-          pinReason = `它属于供应商「${state.provider ?? 'buddy'}」，不是这次请求的「${wantProvider}」`
-        }
-        continue
-      }
-      if (isPin) pinLabel = state.nickname
-      if (excludeSet.has(state.uid)) {
-        if (isPin) {
-          pinReason = unavailableReason(state, now, model, {
-            excluded: true,
-            permLocked: false,
-            isFreeModel: effectiveIsFreeModel,
-          })
-        }
-        continue
-      }
-      pruneExpired(state, now, MODEL_COST_TTL_MS)
-      // ⚠️ 模型冷却关闭时，**已存在的**旧冷却条目也必须一并忽略
-      //（用户关开关那一刻，池里已经挂着 5 小时的条目；只挡新写入不够）。
-      // 判据：`modelCooldownEnabled ? healthyForModel(...) : healthy(...)` ——
-      // 即「账号级 5 维照旧，模型级 1 维跳过」；免费模型额外豁免 `hard` 余额耗尽锁（PR #20）。
-      const acctSafety = resolveSafetyFor(globalSafety, state.safetyOverride)
-      const usable = effectiveIsFreeModel
-        ? healthyForFreeModel(state, now, model, acctSafety.modelCooldownEnabled)
-        : acctSafety.modelCooldownEnabled
-          ? healthyForModel(state, now, model)
-          : healthy(state, now)
-      if (!usable) {
-        if (isPin) {
-          pinReason = unavailableReason(state, now, model, {
-            excluded: false,
-            permLocked: false,
-            isFreeModel: effectiveIsFreeModel,
-          })
-        }
-        continue
-      }
-
-      if (request.expiringOnly === true) {
-        const hasExpiring = state.creditsExpiring > 0 && state.creditsEarliestExpiry > now
-        if (!hasExpiring) expiringOnlySkipped += 1
-      }
-
-      if (request.expiringStrict === true) {
-        const hasExpiring =
-          effectiveIsFreeModel || (state.creditsExpiring > 0 && state.creditsEarliestExpiry > now)
-        if (!hasExpiring) {
-          expiringStrictSkipped += 1
-          if (isPin) pinReason = '该账号已无即将过期的积分（严格临期模式）'
-          continue
-        }
-      }
-
-      // ── 永久积分锁过滤（确认零倍率免费模型不扣积分，自动豁免保留线） ──
-      if (
-        !effectiveIsFreeModel &&
-        permLocks[state.provider ?? 'buddy'] === true &&
-        state.credits > 0 &&
-        state.creditsExpiring === 0
-      ) {
-        permLockSkipped += 1
-        if (isPin) {
-          pinReason = unavailableReason(state, now, model, {
-            excluded: false,
-            permLocked: true,
-            isFreeModel: false,
-          })
-        }
-        continue
-      }
-
-      candidates.push(state)
-    }
-
-    // ── 指定账号命中 / 不可用 ──
-    //
-    // ⚠️ 放在「候选为空」判断**之前**：「只用它」时即便别的号全挂了，
-    // 只要它可用就该用它；它不可用时也要报**它**的原因，而不是笼统的「无可用账号」。
-    // 只在候选**内**命中 —— 指定不绕过任何健康检查（冷却中的号不会被强行使用）。
+    // 直接按 uid 查找，既不遍历其他供应商，也能区分「不属于该供应商」与「不存在」。
     if (pin !== undefined) {
-      const hit = candidates.find((s) => s.uid === pin.uid)
-      if (hit !== undefined) {
-        this.notePicked(hit.uid, now)
-        return { uid: hit.uid, state: hit }
+      const state = index.byUid.get(pin.uid)
+      let reason: string
+      if (!state) {
+        reason = '账号不存在（可能已被删除，或不在这个分片）'
+      } else if (provider !== '' && state.provider !== provider) {
+        reason = `它属于供应商「${state.provider}」，不是这次请求的「${provider}」`
+      } else {
+        const tried = excluded?.has(state.uid) === true
+        const blocked = tried ? undefined : block(state)
+        if (!tried && !blocked) return this.picked(state, now)
+        reason = blocked === 'expired'
+          ? '该账号已无即将过期的积分（严格临期模式）'
+          : unavailableReason(state, now, model, {
+              excluded: tried, permLocked: blocked === 'locked', isFreeModel: free,
+            })
       }
       if (pin.mode === 'only') {
         const unavailable: PinnedUnavailable = {
-          pinnedUnavailable: true,
-          pinnedUid: pin.uid,
-          pinnedLabel: pinLabel,
-          pinnedReason: pinReason ?? '账号不存在（可能已被删除，或不在这个分片）',
+          pinnedUnavailable: true, pinnedUid: pin.uid,
+          pinnedLabel: state?.nickname ?? '', pinnedReason: reason,
         }
-        // ⚠️ 同 lockedByPermanent：独立判别类型，经 PickResult 的可选字段透出
         return unavailable as unknown as PickResult
       }
-      // prefer：自然回落到下面的常规选号
+    }
+    if (request.preferred) {
+      const state = index.byUid.get(request.preferred)
+      if (state && (provider === '' || state.provider === provider) &&
+          !excluded?.has(state.uid) && !block(state)) return this.picked(state, now)
     }
 
-    if (candidates.length === 0) {
-      // ⚠️ `expiringOnly` **不产生独立的空池分支**：它只影响排序（软降级），
-      // 不会把候选滤空 —— 见「临期专享保护」那段的事故说明。
-      //
-      // ⚠️ 但 `expiringStrict`（`expiringonly/` 前缀）**必须**报明确的空池原因：
-      // 用户显式选了「用完就停」，此时静默返回 undefined 会让上层报
-      // 「没有可用账号」，与真实原因（临期额度用完）完全不同。
-      if (request.expiringStrict === true && expiringStrictSkipped > 0) {
-        return { expiringCreditsExhausted: true, lockedSkipped: expiringStrictSkipped } as PickResult
-      }
-      // 唯一的「硬拦截」另一来源是永久积分锁（用户显式打开的开关）。
-      if (permLockSkipped > 0) {
-        return { lockedByPermanent: true, lockedSkipped: permLockSkipped } as PickResult
-      }
-      return undefined
-    }
-
-    // 权重：积分越多越优先（温和偏好，不是硬门槛）。
-    // ⚠️ 刻意**不**用 `Math.random()` 之外的全局状态：DO 单线程，无需防并发。
-    // ⚠️ **会话粘性**：把 `preferred` 提到候选集最前，**直接返回**。
-    //
-    // 为什么直接返回而不是「加权倾斜」：加权仍会**随机落到别的账号**，
-    // 那样 prompt cache 照样不命中 —— 粘性就失去意义了。
-    // 而「优先账号挂了怎么办」已由上游的候选过滤解决：
-    // 它不可用时压根不在 `candidates` 里，自然回落到其余候选。
-    const preferred = request.preferred ?? ''
-    if (preferred !== '') {
-      const hit = candidates.find((s) => s.uid === preferred)
-      if (hit !== undefined) {
-        this.notePicked(hit.uid, now)
-        return { uid: hit.uid, state: hit }
-      }
-    }
-
-    // ── Pro 专属模型（accessMode = exclusive）事前过滤 ──
-    // ⚠️ 必须放在 `pin` 与 `preferred`（会话粘性）命中之后：
-    //   ① `isPaid === undefined`（未观测过付费状态）一律放行；
-    //   ② 若全部可用候选均为 `isPaid === false`，兜底原样放行（宁撞一次 11158 也不空池报错）；
-    //   ③ 既有粘性绑定已在上方提前返回，绝不硬拦，靠 11158 模型冷却自动换号。
-    const effectiveRequiresPaid =
-      typeof request.requiresPaid === 'boolean'
-        ? request.requiresPaid
-        : (wantProvider === '' || wantProvider === 'buddy' || wantProvider === 'workbuddy') &&
-          isExclusiveProModel(model, await this.getExclusiveModels())
-    candidates = filterCandidatesByPaidTier(candidates, {
-      requiresPaid: effectiveRequiresPaid,
-    }).pool
-
-    // ⚠️ **防惊群：并发请求要摊到不同账号**（实测踩到的严重缺陷）。
-    //
-    // ## 为什么必须做（用户报「思考 78 秒又断了」）
-    //
-    // 上游对**同一账号的并发流**不友好：后来者会把先前的流**踢掉**，
-    // 表现为「长回答中途突然停止、没有任何输出」。
-    //
-    // 实测对照（3 个相同 prompt 并发）：
-    // - 加粘性前/未摊开 ⇒ **1 个被切断**；
-    // - 强制落到不同账号 ⇒ **3/3 全部完整**。
-    //
-    // ⇒ 纯加权随机不够：它**每次都独立掷骰**，完全可能连中同一个账号。
-    //
-    // ## 做法：优先选「最近没被选中」的账号
-    //
-    // 在 `pick()` 时给账号打一个时间戳，下次选号**优先排除**
-    // 「{@link SPREAD_WINDOW_MS} 内刚被选中过」的账号。
-    // 若排除后一个都不剩，**就回落到全部候选**（绝不因此报「无可用账号」）。
-    //
-    // ⚠️ **刻意放在 `preferred` 之后**：显式声明了会话的客户端
-    //（`user` / `conversation_id`）**优先保 prompt cache**，不参与摊开。
-    // 只有「没声明会话」的请求才摊 —— 它们本来就没有缓存可命中。
-    const fresh = candidates.filter((s) => now - this.notePickedAt(s.uid) >= SPREAD_WINDOW_MS)
-    const pool = fresh.length > 0 ? fresh : candidates
-
-    // ⚠️ 必须 await 读取（缓存未命中就读 storage）：此前只读内存缓存，
-    // DO 重启 / Node 进程重启后缓存为空就静默回落到轮询，面板上选的策略形同虚设。
-    const routingCfg = await this.routingConfig()
-    const strategy = routingCfg.strategy
-    // `expiring/` 与 `expiringonly/` 前缀始终强制走临期优先排序，不受全局策略覆盖。
-    const forceExpiryPrefix = request.expiringOnly === true || request.expiringStrict === true
-
-    if (!forceExpiryPrefix && strategy === 'random') {
-      const weights = pool.map((s) => 1 + Math.max(0, s.credits) / 100)
-      const total = weights.reduce((a, b) => a + b, 0)
-      let roll = Math.random() * total
-      for (let i = 0; i < pool.length; i += 1) {
-        roll -= weights[i] ?? 0
-        if (roll <= 0) {
-          const pickedFallback = pool[i]
-          if (pickedFallback !== undefined) {
-            this.notePicked(pickedFallback.uid, now)
-            return { uid: pickedFallback.uid, state: pickedFallback }
-          }
-        }
-      }
-    } else if (!forceExpiryPrefix && strategy === 'pace') {
-      const sorted = rankAccountsByPace(
-        pool,
-        now,
-        (uid) => this.notePickedAt(uid),
-        routingCfg.paceWindowHours,
-      )
-      const chosen = sorted[0]
-      if (chosen !== undefined) {
-        this.notePicked(chosen.uid, now)
-        return { uid: chosen.uid, state: chosen }
-      }
-    } else if (!forceExpiryPrefix && strategy === 'ceiling') {
-      const sorted = rankAccountsByCeiling(
-        pool,
-        (uid) => this.notePickedAt(uid),
-        routingCfg.ceilingPct,
-      )
-      const chosen = sorted[0]
-      if (chosen !== undefined) {
-        this.notePicked(chosen.uid, now)
-        return { uid: chosen.uid, state: chosen }
-      }
-    } else {
-      // ⚠️ 真实 Round-Robin 轮换与负载均衡：
-      // 优先选择「最久没有被调用过的健康账号」（notePickedAt 升序排序），
-      // 当调用时间戳相同时（如均为 0），按 uid 字符串稳定排序，
-      // 确保请求严格在池中多个账号之间均匀交替轮转，
-      // 单账号 RPM 严格压低至 1/N，避免单个账号连续承载高频流量导致上游频次瞬间超限。
-      // `expiry`（临期优先）：
-      // 真正有快过期积分（creditsExpiring > 0 且未过期）的号排在第一梯队，按最早到期时刻升序排序（先烧快过期的积分）；
-      // 到期时刻相近时，临期额度多的优先消耗；
-      // 一个账号的临期额度消耗完（creditsExpiring <= 0），自动掉入第二梯队，让位给其他有临期额度的号；
-      // 没有快过期积分的账号视为最晚（Number.POSITIVE_INFINITY），彼此之间按最久未用轮换。
-      // `roundrobin`：只按最久未用轮换。
-      //
-      // ⚠️ `expiringOnly`（`expiring/` 前缀）**强制走临期优先排序**（即使全局策略是 roundrobin / pace / ceiling），
-      // 但仍**不排除**无临期额度的账号 —— 见上面「软降级」那段说明。
-      const useExpiryRanking = strategy === 'expiry' || forceExpiryPrefix
-      const hasExpiring = (s: AccountState): boolean =>
-        s.creditsExpiring > 0 && s.creditsEarliestExpiry > now
-      const expiryOf = (s: AccountState): number =>
-        useExpiryRanking && hasExpiring(s) ? s.creditsEarliestExpiry : Number.POSITIVE_INFINITY
-      const sorted = [...pool].sort((a, b) => {
-        const ea = expiryOf(a)
-        const eb = expiryOf(b)
-        if (ea !== eb) return ea < eb ? -1 : 1
-        if (hasExpiring(a) && hasExpiring(b) && a.creditsExpiring !== b.creditsExpiring) {
-          return b.creditsExpiring - a.creditsExpiring
-        }
-        const diff = this.notePickedAt(a.uid) - this.notePickedAt(b.uid)
-        return diff !== 0 ? diff : a.uid.localeCompare(b.uid)
-      })
-      const chosen = sorted[0]
-      if (chosen !== undefined) {
-        this.notePicked(chosen.uid, now)
-        return { uid: chosen.uid, state: chosen }
-      }
-    }
-
-    // 浮点误差兜底：取最后一个候选（而不是返回 undefined —— 那会被上层误判为「无可用账号」）。
-    const last = pool[pool.length - 1]
-    if (last === undefined) return undefined
-    this.notePicked(last.uid, now)
-    return { uid: last.uid, state: last }
+    let locked = 0
+    let expired = 0
+    const strategy = request.expiringOnly === true || request.expiringStrict === true ? 'expiry' : config.strategy
+    const chosen = selectScheduledAccount(
+      index.candidates(provider),
+      { strategy, now, paceWindowHours: config.paceWindowHours, ceilingPct: config.ceilingPct },
+      (uid) => this.recentlyPicked.get(uid) ?? 0,
+      (state, lastPicked) => {
+        if (excluded?.has(state.uid)) return undefined
+        const blocked = block(state)
+        if (blocked === 'expired') expired += 1
+        if (blocked === 'locked') locked += 1
+        if (blocked) return undefined
+        // 付费档优先于防惊群。全为免费号或全在摊开窗口内时，仍在最佳可用档内派发。
+        const freeTier = requiresPaid && state.isPaid === false ? 2 : 0
+        return freeTier + (now - lastPicked < SPREAD_WINDOW_MS ? 1 : 0)
+      },
+    )
+    if (chosen) return this.picked(chosen, now)
+    if (expired > 0) return { expiringCreditsExhausted: true, lockedSkipped: expired } as PickResult
+    if (locked > 0) return { lockedByPermanent: true, lockedSkipped: locked } as PickResult
+    return undefined
   }
 
   /**
@@ -1230,14 +1165,10 @@ export class AccountPoolDO extends DurableObject<Env> {
    */
   private recentlyPicked = new Map<string, number>()
 
-  /** 读某账号最近被选中的时刻（从未选中过返回 0 ⇒ 视为「很久没用」）。 */
-  private notePickedAt(uid: string): number {
-    return this.recentlyPicked.get(uid) ?? 0
-  }
-
-  /** 记录该账号刚被选中。 */
-  private notePicked(uid: string, now: number): void {
-    this.recentlyPicked.set(uid, now)
+  private picked(state: AccountState, now: number): PickResult {
+    const result = prunedCopy(state, now)
+    this.recentlyPicked.set(state.uid, now)
+    return { uid: state.uid, state: result }
   }
 
   /**
@@ -1285,9 +1216,7 @@ export class AccountPoolDO extends DurableObject<Env> {
     uid: string,
     patch: Record<string, unknown>,
   ): Promise<{ override: SafetyOverride; rejected: string[] } | undefined> {
-    const raw = readAccount(this.ctx.storage.sql, uid, this.realm)
-    if (raw === undefined) return undefined
-    const state = normalizeAccountState(JSON.parse(raw))
+    const state = this.readState(uid)
     if (state === undefined) return undefined
 
     const next: SafetyOverride = { ...(state.safetyOverride ?? {}) }
@@ -1325,7 +1254,7 @@ export class AccountPoolDO extends DurableObject<Env> {
     if (Object.keys(next).length === 0) delete state.safetyOverride
     else state.safetyOverride = next
 
-    writeAccount(this.ctx.storage.sql, state.uid, state.realm, JSON.stringify(state), Date.now())
+    this.writeAccount(state, Date.now())
     return { override: next, rejected }
   }
 
@@ -1682,62 +1611,10 @@ export class AccountPoolDO extends DurableObject<Env> {
     cooling: number
     modelExempt: number
   }> {
-    const raws = listAccounts(this.ctx.storage.sql, realm)
-    let healthyCount = 0
-    let disabled = 0
-    let cooling = 0
-    let exempt = 0
-    /**
-     * ⚠️ 开关关闭时，`modelExempt` 必须恒为 0
-     *（2026-10-22，我自己在这个功能的第一次实现里漏掉的一致性）。
-     *
-     * ## 缺陷
-     * 我只改了 `pick()`（放行）与 `applyFailure`（不写入），**没改 `counts()`**。
-     * 于是关掉开关后，池里那些**旧**冷却条目仍然让面板显示「模型限流」，
-     * 而 `pick()` 已经能把请求派给这个账号 ——
-     * 用户看到「模型限流」会以为不可用、去点「清除冷却」，而其实早就能用了。
-     *
-     * 这就是本项目最反复的那一类：改动落在**一个消费点**上，
-     * 其余读同一个状态的地方全部漂掉。
-     *
-     * ⚠️ 注意 `pick()` 那边是「不看冷却条目」而不是「删掉条目」：
-     * 保留条目是有意的（用户随时可以重新打开开关，那时不该从零开始学），
-     * 所以这里也必须**按开关解释状态**，而不是依赖条目已被清空。
-     */
-    const globalSafety = await this.getSafetyConfig()
-
-    for (const raw of raws) {
-      const state = normalizeAccountState(JSON.parse(raw))
-      // ⚠️ 解析失败（数据损坏）时跳过该条，而不是让整个列表 500
-      if (state === undefined) continue
-      // 供应商不匹配的直接跳过（不同家的凭据/协议完全不同）
-      pruneExpired(state, now, MODEL_COST_TTL_MS)
-      if (state.disabled) {
-        disabled += 1
-        continue
-      }
-      // ⚠️ 判定顺序有语义：**先判模型级限流**，再判整体健康。
-      //
-      // 根因（线上实测踩到）：`healthy()` 只看账号级的四个维度
-      // （until / breakerUntil / degradeUntil / disabled），**不看** modelCooldowns。
-      // 而 `modelExempt()` 要求「账号级健康 且 存在未过期的模型冷却」。
-      // 于是「账号健康但有模型在冷却」时**两个都返回 true** ——
-      // 若先判 healthy，模型限流就永远统计不到（面板恒为 0）。
-      //
-      // 语义上正确：该账号对**部分模型**不可用，不该算「完全健康」。
-      //
-      // ⚠️ `modelCooldownEnabled` 必须参与判断（见上方声明处的说明）：
-      // 关掉开关后模型冷却不拦请求，面板就不能再说它「模型限流」。
-      if (resolveSafetyFor(globalSafety, state.safetyOverride).modelCooldownEnabled && modelExempt(state, now)) {
-        exempt += 1
-      } else if (healthy(state, now)) {
-        healthyCount += 1
-      } else {
-        cooling += 1
-      }
-    }
-
-    return { total: raws.length, healthy: healthyCount, disabled, cooling, modelExempt: exempt }
+    const safety = await this.getSafetyConfig()
+    const index = this.accounts(realm)
+    const { healthy, disabled, cooling, exempt } = index.stats(now, safety.modelCooldownEnabled)
+    return { total: index.byUid.size + index.skippedRows, healthy, disabled, cooling, modelExempt: exempt }
   }
 
   /** 读会话粘性绑定。 */
@@ -1805,9 +1682,8 @@ export class AccountPoolDO extends DurableObject<Env> {
     // 软冷却起步时长来自路由配置（默认 60 秒）。⚠️ 在读账号**之前**取，
     // 避免「读账号 → await → 写回」之间插入别的写。
     const softBaseMs = input.kind === 'soft' ? (await this.routingConfig()).softCooldownSeconds * 1000 : 60_000
-    const raw = readAccount(this.ctx.storage.sql, input.uid, this.realm)
-    if (raw === undefined) return { disabled: false }
-    const state = normalizeAccountState(JSON.parse(raw))
+    const modelCooldownEnabled = input.kind === 'model' && (await this.getSafetyConfig()).modelCooldownEnabled
+    const state = this.readState(input.uid)
     if (state === undefined) return { disabled: false }
     const { now } = input
 
@@ -1954,7 +1830,7 @@ export class AccountPoolDO extends DurableObject<Env> {
          * ⚠️ 判据用**该账号自己的**配置（`state.safetyOverride`），不是全局值 ——
          * 用户要的是「qodercn 放开、workbuddy 保留」。
          */
-        if (!resolveSafetyFor(await this.getSafetyConfig(), state.safetyOverride).modelCooldownEnabled) {
+        if (!(state.safetyOverride?.modelCooldownEnabled ?? modelCooldownEnabled)) {
           console.log(`[punish] 模型冷却已关闭（含账号级覆盖），跳过记账 uid=${input.uid} model=${model}`)
           break
         }
@@ -2046,7 +1922,7 @@ export class AccountPoolDO extends DurableObject<Env> {
 
     state.errTotal += 1
     state.lastErr = now
-    writeAccount(this.ctx.storage.sql, state.uid, state.realm, JSON.stringify(state), now)
+    this.writeAccount(state, now)
     return { disabled: state.disabled }
   }
 
@@ -2067,7 +1943,7 @@ export class AccountPoolDO extends DurableObject<Env> {
    *   - `absent` / `denied`：**真实成功即清除**。成功本身就是最强反证 ——
    *     一个刚被 200 走通的模型，绝不可能「不存在」。
    *
-   * ⚠️ 读账号走 {@link readState}（`JSON.parse` + `normalizeAccountState`）。
+   * ⚠️ 读账号走 {@link readState}，冷读和索引命中都返回归一化的独立副本。
    * 原来是裸的 `JSON.parse(raw) as AccountState` —— 升级前落盘的记录缺新字段时，
    * 这里会把**整体对象原样写回**，缺的字段永远是 `undefined`（详见 `readState` 的说明）。
    */
@@ -2148,7 +2024,7 @@ export class AccountPoolDO extends DurableObject<Env> {
       delete state.modelConfirm[model]
     }
 
-    writeAccount(this.ctx.storage.sql, state.uid, state.realm, JSON.stringify(state), now)
+    this.writeAccount(state, now)
   }
 
   /**
@@ -2191,9 +2067,7 @@ export class AccountPoolDO extends DurableObject<Env> {
     now: number,
     balance: { credits: number; expiring: number; earliestExpiry: number; isPaid?: boolean },
   ): Promise<boolean> {
-    const raw = readAccount(this.ctx.storage.sql, uid, this.realm)
-    if (raw === undefined) return false
-    const state = normalizeAccountState(JSON.parse(raw))
+    const state = this.readState(uid)
     if (state === undefined) return false
 
     // ⚠️ 只改额度、采样与可选付费标识。**绝不动** until / breakerUntil / degradeUntil /
@@ -2230,18 +2104,17 @@ export class AccountPoolDO extends DurableObject<Env> {
     }
     state.samples = appendBalanceSample(state.samples, now, credits)
 
-    writeAccount(this.ctx.storage.sql, state.uid, state.realm, JSON.stringify(state), now)
+    this.writeAccount(state, now)
     // 记录 SQLite 积分快照账本，支撑按日/任意区间精确扣分与签到增分统计
-    try {
-      recordCreditSnapshot(this.ctx.storage.sql, {
-        realm: state.realm,
-        uid: state.uid,
-        provider: state.provider,
-        credits,
-        expiring: state.creditsExpiring,
-        at: now,
-      })
-    } catch {}
+    recordCreditSnapshot(this.ctx.storage.sql, {
+      realm: state.realm,
+      uid: state.uid,
+      provider: state.provider,
+      credits,
+      expiring: state.creditsExpiring,
+      earliestExpiry: state.creditsEarliestExpiry,
+      at: now,
+    })
 
     await this.enforceBurnRate(state, now)
     return true
@@ -2258,7 +2131,7 @@ export class AccountPoolDO extends DurableObject<Env> {
     } else {
       delete state.isPaid
     }
-    writeAccount(this.ctx.storage.sql, state.uid, state.realm, JSON.stringify(state), now)
+    this.writeAccount(state, now)
     return true
   }
 
@@ -2376,7 +2249,7 @@ export class AccountPoolDO extends DurableObject<Env> {
     state.samples = []
     if (credits !== undefined) state.credits = credits
 
-    writeAccount(this.ctx.storage.sql, state.uid, state.realm, JSON.stringify(state), now)
+    this.writeAccount(state, now)
     return true
   }
 
@@ -2434,7 +2307,7 @@ export class AccountPoolDO extends DurableObject<Env> {
     // 否则面板上「停用」那一行的原因变成空白，用户不知道是谁、为什么停的。
     if (!state.disabled) state.reason = ''
 
-    writeAccount(this.ctx.storage.sql, state.uid, state.realm, JSON.stringify(state), now)
+    this.writeAccount(state, now)
     // ⚠️ 日志只放 uid 前 8 位与余额数字，**不含任何凭据**（与本文件其它日志同口径）。
     // 这条日志是「为什么账号突然能用了」的唯一可观测依据。
     console.log(
@@ -2470,7 +2343,7 @@ export class AccountPoolDO extends DurableObject<Env> {
     state.lastCheckinDay = cstDay(now)
     delete state.checkinBlockedUntil
     delete state.checkinBlockedReason
-    writeAccount(this.ctx.storage.sql, state.uid, state.realm, JSON.stringify(state), now)
+    this.writeAccount(state, now)
   }
 
   /**
@@ -2486,7 +2359,7 @@ export class AccountPoolDO extends DurableObject<Env> {
     if (typeof reason === 'string' && reason.trim() !== '') {
       state.checkinBlockedReason = reason.trim().slice(0, 200)
     }
-    writeAccount(this.ctx.storage.sql, state.uid, state.realm, JSON.stringify(state), now)
+    this.writeAccount(state, now)
     return until
   }
 
@@ -2557,7 +2430,7 @@ export class AccountPoolDO extends DurableObject<Env> {
       state.refreshBackoffUntil = step.backoffUntil
     }
 
-    writeAccount(this.ctx.storage.sql, state.uid, state.realm, JSON.stringify(state), now)
+    this.writeAccount(state, now)
     return {
       streak: step.streak,
       sameStreak: step.sameStreak,
@@ -2585,7 +2458,7 @@ export class AccountPoolDO extends DurableObject<Env> {
     const state = this.readState(uid)
     if (state === undefined) return
     state.lastManualCheckinDay = cstDay(now)
-    writeAccount(this.ctx.storage.sql, state.uid, state.realm, JSON.stringify(state), now)
+    this.writeAccount(state, now)
   }
 
   /**
@@ -2596,7 +2469,7 @@ export class AccountPoolDO extends DurableObject<Env> {
     const state = this.readState(uid)
     if (state === undefined) return
     state.lastIntlChatDay = cstDay(now)
-    writeAccount(this.ctx.storage.sql, state.uid, state.realm, JSON.stringify(state), now)
+    this.writeAccount(state, now)
   }
 
   /**
@@ -2620,9 +2493,7 @@ export class AccountPoolDO extends DurableObject<Env> {
    * 「正常」却带着一条旧错误，误导排查。
    */
   async setAccountDisabled(uid: string, disabled: boolean, now: number): Promise<boolean> {
-    const raw = readAccount(this.ctx.storage.sql, uid, this.realm)
-    if (raw === undefined) return false
-    const state = normalizeAccountState(JSON.parse(raw))
+    const state = this.readState(uid)
     if (state === undefined) return false
     state.disabled = disabled
     if (disabled) {
@@ -2652,7 +2523,7 @@ export class AccountPoolDO extends DurableObject<Env> {
       delete state.checkinBlockedReason
       state.authFailStreak = 0
     }
-    writeAccount(this.ctx.storage.sql, state.uid, state.realm, JSON.stringify(state), now)
+    this.writeAccount(state, now)
     return true
   }
 
@@ -2681,7 +2552,7 @@ export class AccountPoolDO extends DurableObject<Env> {
       state.reason = cleanReason
     }
     state.lastErr = now
-    writeAccount(this.ctx.storage.sql, state.uid, state.realm, JSON.stringify(state), now)
+    this.writeAccount(state, now)
     return true
   }
 
@@ -2719,7 +2590,7 @@ export class AccountPoolDO extends DurableObject<Env> {
     if (!state.disabled && (state.reason === prevReloginReason || state.reason.includes('重新登录'))) {
       state.reason = ''
     }
-    writeAccount(this.ctx.storage.sql, state.uid, state.realm, JSON.stringify(state), now)
+    this.writeAccount(state, now)
     return true
   }
 
@@ -2740,7 +2611,7 @@ export class AccountPoolDO extends DurableObject<Env> {
     if (state === undefined) return
     state.disabled = true
     state.reason = reason
-    writeAccount(this.ctx.storage.sql, state.uid, state.realm, JSON.stringify(state), now)
+    this.writeAccount(state, now)
   }
 
   /** 创建账号（供导入 / 登录流程调用）。已存在则覆盖凭证以外的状态。 */
@@ -2748,19 +2619,16 @@ export class AccountPoolDO extends DurableObject<Env> {
     input: { uid: string; nickname: string; realm: string; provider?: string; isPaid?: boolean },
     now: number,
   ): Promise<AccountState> {
-    const existing = readAccount(this.ctx.storage.sql, input.uid, this.realm)
+    const existing = this.readState(input.uid)
     if (existing !== undefined) {
-      const parsed = normalizeAccountState(JSON.parse(existing))
-      if (parsed !== undefined) {
-        if (typeof input.isPaid === 'boolean' && parsed.isPaid !== input.isPaid) {
-          parsed.isPaid = input.isPaid
-          writeAccount(this.ctx.storage.sql, parsed.uid, parsed.realm, JSON.stringify(parsed), now)
-        }
-        return parsed
+      if (typeof input.isPaid === 'boolean' && existing.isPaid !== input.isPaid) {
+        existing.isPaid = input.isPaid
+        this.writeAccount(existing, now)
       }
+      return existing
     }
     const state = createAccountState(input)
-    writeAccount(this.ctx.storage.sql, state.uid, state.realm, JSON.stringify(state), now)
+    this.writeAccount(state, now)
     return state
   }
 
@@ -2818,7 +2686,7 @@ export class AccountPoolDO extends DurableObject<Env> {
         stateChanged = true
       }
       if (stateChanged) {
-        writeAccount(this.ctx.storage.sql, state.uid, state.realm, JSON.stringify(state), now)
+        this.writeAccount(state, now)
       }
     }
   }
@@ -2903,7 +2771,7 @@ export class AccountPoolDO extends DurableObject<Env> {
         state.reason = ''
       }
     }
-    writeAccount(this.ctx.storage.sql, state.uid, state.realm, JSON.stringify(state), Date.now())
+    this.writeAccount(state, Date.now())
   }
 
   /**
@@ -2940,7 +2808,7 @@ export class AccountPoolDO extends DurableObject<Env> {
       state.reason = `需重新登录：${reason}（连续 ${state.authFailStreak} 次）`
       disabled = true
     }
-    writeAccount(this.ctx.storage.sql, state.uid, state.realm, JSON.stringify(state), now)
+    this.writeAccount(state, now)
     return { streak: state.authFailStreak, disabled }
   }
 
@@ -3090,12 +2958,10 @@ export class AccountPoolDO extends DurableObject<Env> {
    * 与 `clearModelCooldowns` 分开：那个清**模型级**，这个清**账号级**。
    */
   async clearCooldowns(realm: string, uid?: string): Promise<number> {
-    const states: Array<AccountState | undefined> = uid === undefined
-      ? listAccounts(this.ctx.storage.sql, realm).map((r) => normalizeAccountState(JSON.parse(r)))
-      : [normalizeAccountState(JSON.parse(readAccount(this.ctx.storage.sql, uid, this.realm) ?? 'null'))]
+    const states = uid === undefined ? this.accounts(realm).byUid.values() : [this.readState(uid)]
     let n = 0
-    for (const state of states) {
-      if (state === undefined) continue
+    for (const current of states) {
+      if (current === undefined) continue
       /**
        * 🔴 **必须把「全部维度」都清掉**（2026-10-21 审查补，M2 指出语义碎片化）。
        *
@@ -3110,15 +2976,16 @@ export class AccountPoolDO extends DurableObject<Env> {
        * 与 `setAccountDisabled` 的区别：那个只切 `disabled` 位，顺带清自动熔断；
        * 本方法是「把惩罚态归零」，是面板「解冻」按钮的语义。
        */
-      const hasModelCooldowns = Object.keys(state.modelCooldowns).length > 0
+      const hasModelCooldowns = Object.keys(current.modelCooldowns).length > 0
       if (
-        state.until !== 0
-        || state.breakerUntil !== 0
-        || state.degradeUntil !== 0
-        || state.restrictedUntil !== 0
-        || state.fails !== 0
+        current.until !== 0
+        || current.breakerUntil !== 0
+        || current.degradeUntil !== 0
+        || current.restrictedUntil !== 0
+        || current.fails !== 0
         || hasModelCooldowns
       ) {
+        const state = { ...current }
         state.until = 0
         state.breakerUntil = 0
         state.degradeUntil = 0
@@ -3132,7 +2999,7 @@ export class AccountPoolDO extends DurableObject<Env> {
         // 模型级冷却与确认计数一并归零（否则 `modelConfirm` 会让下次更快熔断）
         state.modelCooldowns = {}
         state.modelConfirm = {}
-        writeAccount(this.ctx.storage.sql, state.uid, state.realm, JSON.stringify(state), Date.now())
+        this.writeAccount(state, Date.now())
         n += 1
       }
     }
@@ -3319,30 +3186,17 @@ export class AccountPoolDO extends DurableObject<Env> {
    * @param model 指定模型则只清它；不传则清全部。
    */
   async clearModelCooldowns(realm: string, uid: string | undefined, model?: string): Promise<number> {
-    // ⚠️ 只有传了 uid 时才需要读单条；不传就扫整个 realm。
-    // （DO 本身按 realm 分片，故 realm 只是过滤条件，不是路由信息。）
-    if (uid !== undefined) {
-      const raw = readAccount(this.ctx.storage.sql, uid, this.realm)
-      if (raw === undefined) return 0
-      const state = normalizeAccountState(JSON.parse(raw))
-      if (state === undefined) return 0
-      const keys = model === undefined ? Object.keys(state.modelCooldowns) : (state.modelCooldowns[model] === undefined ? [] : [model])
-      if (keys.length === 0) return 0
-      for (const k of keys) delete state.modelCooldowns[k]
-      writeAccount(this.ctx.storage.sql, state.uid, state.realm, JSON.stringify(state), Date.now())
-      return keys.length
-    }
-
-    const raws = listAccounts(this.ctx.storage.sql, realm)
+    const states = uid === undefined ? this.accounts(realm).byUid.values() : [this.readState(uid)]
     let cleared = 0
-    for (const raw of raws) {
-      const state = normalizeAccountState(JSON.parse(raw))
-      if (state === undefined) continue
-      const keys = model === undefined ? Object.keys(state.modelCooldowns) : (state.modelCooldowns[model] === undefined ? [] : [model])
-      if (keys.length === 0) continue
-      for (const k of keys) delete state.modelCooldowns[k]
-      writeAccount(this.ctx.storage.sql, state.uid, state.realm, JSON.stringify(state), Date.now())
-      cleared += keys.length
+    for (const current of states) {
+      if (current === undefined) continue
+      const cooldowns = current.modelCooldowns
+      const count = model === undefined ? Object.keys(cooldowns).length : Number(Object.hasOwn(cooldowns, model))
+      if (count === 0) continue
+      const modelCooldowns: AccountState['modelCooldowns'] = model === undefined ? {} : { ...cooldowns }
+      if (model !== undefined) delete modelCooldowns[model]
+      this.writeAccount({ ...current, modelCooldowns }, Date.now())
+      cleared += count
     }
     return cleared
   }
@@ -3398,18 +3252,7 @@ export class AccountPoolDO extends DurableObject<Env> {
    * 防止同一波次内随着受限号增加而把动态阈值越缩越小）。
    */
   private effectivePoolScale(now: number): number {
-    const raws = listAccounts(this.ctx.storage.sql, this.realm)
-    let count = 0
-    for (const raw of raws) {
-      const state = normalizeAccountState(JSON.parse(raw))
-      if (state === undefined) continue
-      if (state.disabled) continue
-      if (isActive(state.until, now)) continue
-      if (isActive(state.breakerUntil, now)) continue
-      if (isActive(state.degradeUntil, now)) continue
-      count += 1
-    }
-    return count
+    return this.accounts(this.realm).stats(now).scale
   }
 
   /**
@@ -3507,14 +3350,12 @@ export class AccountPoolDO extends DurableObject<Env> {
    * 不要拿它当"绕过限制"的常规手段（见 RESTRICTED_HOLD_MS 的注释）。
    */
   async clearAccountRestriction(uid: string): Promise<{ found: boolean; cleared: boolean }> {
-    const raw = readAccount(this.ctx.storage.sql, uid, this.realm)
-    if (raw === undefined || raw === '') return { found: false, cleared: false }
-    const state = normalizeAccountState(JSON.parse(raw))
+    const state = this.readState(uid)
     if (state === undefined) return { found: false, cleared: false }
     const wasRestricted = state.restrictedUntil !== 0
     state.restrictedUntil = 0
     state.fails = 0
-    writeAccount(this.ctx.storage.sql, state.uid, state.realm, JSON.stringify(state), Date.now())
+    this.writeAccount(state, Date.now())
     return { found: true, cleared: wasRestricted }
   }
 

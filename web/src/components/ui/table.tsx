@@ -6,7 +6,7 @@ export const Table = ({
   containerClassName,
   ...p
 }: HTMLAttributes<HTMLTableElement> & { containerClassName?: string }) => (
-  <div className={cn('w-full max-w-full min-w-0 overflow-x-auto', containerClassName)}>
+  <div className={cn('w-full max-w-full min-w-0 overflow-x-auto overscroll-x-contain', containerClassName)}>
     <table className={cn('w-full border-collapse text-[13px]', className)} {...p} />
   </div>
 )
@@ -35,5 +35,5 @@ export const TH = ({ className, ...p }: ThHTMLAttributes<HTMLTableCellElement>) 
 )
 
 export const TD = ({ className, ...p }: TdHTMLAttributes<HTMLTableCellElement>) => (
-  <td className={cn('h-11 px-4 py-2.5 align-middle first:pl-5 last:pr-5', className)} {...p} />
+  <td className={cn('h-11 px-4 py-2.5 align-middle whitespace-nowrap first:pl-5 last:pr-5', className)} {...p} />
 )

@@ -111,6 +111,16 @@
   body {
     @apply bg-background text-foreground min-w-0 font-sans text-sm;
   }
+  /* 浏览器默认的最小内容宽度会让嵌套表格和长文本撑开布局。 */
+  :where(.grid, .flex, .inline-grid, .inline-flex) > :where(div, section, article, aside, form, fieldset, label, pre) {
+    min-width: 0;
+  }
+  :where(main, [role='dialog']) {
+    overflow-wrap: anywhere;
+  }
+  :where(button:enabled, [role='button'], a.inline-flex) {
+    @apply active:scale-[0.98];
+  }
   ::selection {
     background: color-mix(in oklab, var(--primary) 22%, transparent);
   }
@@ -140,6 +150,9 @@
 }
 
 @media (prefers-reduced-motion: reduce) {
+  :where(button, [role='button'], a.inline-flex):active {
+    scale: 1 !important;
+  }
   .view-transition {
     animation: none !important;
   }

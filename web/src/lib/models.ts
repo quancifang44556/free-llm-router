@@ -1,5 +1,5 @@
 import { useMutation, useQuery } from '@tanstack/react-query'
-import { useCallback, useSyncExternalStore } from 'react'
+import { useSyncExternalStore } from 'react'
 import { api } from './api'
 
 export interface GatewayModel {
@@ -56,15 +56,16 @@ export function useModelCatalog(enabled = true) {
   return useQuery({
     queryKey: ['models'],
     enabled,
-    queryFn: async (): Promise<ModelCatalog> => {
+    queryFn: async ({ signal }): Promise<ModelCatalog> => {
       const [remote, builtin] = await Promise.all([
         api<{
           data?: GatewayModel[]
           disabledCount?: number
           errors?: { provider: string; error: string }[]
-        }>('/v1/models').catch(() => undefined),
-        api<{ data?: BuiltinModel[] }>('/admin/models/builtin').catch(() => undefined),
+        }>('/v1/models', { signal }).catch(() => undefined),
+        api<{ data?: BuiltinModel[] }>('/admin/models/builtin', { signal }).catch(() => undefined),
       ])
+      signal.throwIfAborted()
       const live = remote?.data ?? []
       // 只有聚合条目 = 没有任何上游真正返回模型（账号未就绪或上游不可达）
       const real = live.filter((m) => !isAggregate(m.id))
@@ -106,7 +107,7 @@ export interface ProbeResult {
 /**
  * 检测结果缓存按**应用版本**隔离 + 24h 过期。
  *
- * ⚠️ 曾用固定 key `model_probe_cache` 且永不过期：服务端修复（如 MiniMax 签到
+ * 注意：曾用固定 key `model_probe_cache` 且永不过期：服务端修复（如 MiniMax 签到
  * 入账 / 402 分类）后，面板仍会显示旧版本缓存的「不可用」，让用户误以为
  * 模型依然不支持。换版本即自动失效，旧 key 顺带清理。
  */
@@ -141,15 +142,17 @@ function write(next: Record<string, ProbeResult>) {
   for (const f of subs) f()
 }
 
+function subscribeToProbes(listener: () => void) {
+  subs.add(listener)
+  return () => subs.delete(listener)
+}
+
+const getProbeSnapshot = () => cache
+const clearProbes = () => write({})
+
 export function useProbeCache() {
-  const snap = useSyncExternalStore(
-    useCallback((f: () => void) => {
-      subs.add(f)
-      return () => subs.delete(f)
-    }, []),
-    () => cache,
-  )
-  return { cache: snap, clear: () => write({}) }
+  const snap = useSyncExternalStore(subscribeToProbes, getProbeSnapshot, getProbeSnapshot)
+  return { cache: snap, clear: clearProbes }
 }
 
 export async function probeModel(m: GatewayModel): Promise<ProbeResult> {

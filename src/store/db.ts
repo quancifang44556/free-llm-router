@@ -163,15 +163,24 @@ export function migrate(sql: SqlStorage): void {
   // 积分历史快照账本：支撑「今日/近7天各账号真实扣分」与「每 100M Token 实际烧分换算」。
   sql.exec(`
     CREATE TABLE IF NOT EXISTS credit_snapshots (
-      id        INTEGER PRIMARY KEY AUTOINCREMENT,
-      realm     TEXT NOT NULL DEFAULT 'cn',
-      uid       TEXT NOT NULL,
-      provider  TEXT NOT NULL DEFAULT 'buddy',
-      credits   REAL NOT NULL,
-      expiring  REAL NOT NULL DEFAULT 0,
-      at        INTEGER NOT NULL
+      id              INTEGER PRIMARY KEY AUTOINCREMENT,
+      realm           TEXT NOT NULL DEFAULT 'cn',
+      uid             TEXT NOT NULL,
+      provider        TEXT NOT NULL DEFAULT 'buddy',
+      credits         REAL NOT NULL,
+      expiring        REAL NOT NULL DEFAULT 0,
+      earliest_expiry INTEGER NOT NULL DEFAULT 0,
+      at              INTEGER NOT NULL
     )
   `)
+  // 幂等升级老库：为既有 credit_snapshots 补齐 earliest_expiry 列以识别过期清零跳变。
+  const snapCols = sql
+    .exec<{ name?: string }>('PRAGMA table_info(credit_snapshots)')
+    .toArray()
+    .map((r) => r.name)
+  if (!snapCols.includes('earliest_expiry')) {
+    sql.exec('ALTER TABLE credit_snapshots ADD COLUMN earliest_expiry INTEGER NOT NULL DEFAULT 0')
+  }
   sql.exec(`CREATE INDEX IF NOT EXISTS idx_csnap_realm_uid_at ON credit_snapshots(realm, uid, at DESC)`)
   sql.exec(`CREATE INDEX IF NOT EXISTS idx_csnap_realm_at ON credit_snapshots(realm, at DESC)`)
 
@@ -342,6 +351,24 @@ export function listAccounts(sql: SqlStorage, realm: string): string[] {
     .map((row) => row.state)
 }
 
+// 按 SqlStorage 实例与 realm 追踪 accounts 表写入版本号，
+// 避免直接调用 writeAccount / deleteAccount 后上层内存索引读到过期快照。
+const sqlAccountVersions = new WeakMap<SqlStorage, Map<string, number>>()
+
+function bumpSqlAccountVersion(sql: SqlStorage, realm: string): void {
+  let versions = sqlAccountVersions.get(sql)
+  if (!versions) {
+    versions = new Map()
+    sqlAccountVersions.set(sql, versions)
+  }
+  versions.set(realm, (versions.get(realm) ?? 0) + 1)
+}
+
+/** 返回指定 SqlStorage 与 realm 下 accounts 表的写入版本号（无写入时为 0）。 */
+export function accountTableVersion(sql: SqlStorage, realm: string): number {
+  return sqlAccountVersions.get(sql)?.get(realm) ?? 0
+}
+
 /** 写入（upsert）单条账号状态。 */
 export function writeAccount(sql: SqlStorage, uid: string, realm: string, state: string, now: number): void {
   sql.exec(
@@ -355,12 +382,14 @@ export function writeAccount(sql: SqlStorage, uid: string, realm: string, state:
     state,
     now,
   )
+  bumpSqlAccountVersion(sql, realm)
 }
 
 /** 删除单条账号。 */
 export function deleteAccount(sql: SqlStorage, uid: string, realm: string): void {
   // ⚠️ 必须带 realm：只按 uid 删会**连带删掉另一个 realm 的同名账号**。
   sql.exec('DELETE FROM accounts WHERE uid = ? AND realm = ?', uid, realm)
+  bumpSqlAccountVersion(sql, realm)
 }
 
 /** 读会话绑定；已过期视为不存在。 */
@@ -473,6 +502,7 @@ export interface CreditSnapshotInput {
   provider: string
   credits: number
   expiring?: number
+  earliestExpiry?: number
   at: number
 }
 
@@ -1007,9 +1037,13 @@ export function recordCreditSnapshot(
   }
 
   const at = Math.trunc(input.at)
+  const earliestExpiry =
+    typeof input.earliestExpiry === 'number' && Number.isFinite(input.earliestExpiry) && input.earliestExpiry > 0
+      ? Math.trunc(input.earliestExpiry)
+      : 0
   const last = firstRow(
-    sql.exec<{ credits: number; at: number }>(
-      `SELECT credits, at FROM credit_snapshots
+    sql.exec<{ credits: number; earliest_expiry: number; at: number }>(
+      `SELECT credits, earliest_expiry, at FROM credit_snapshots
        WHERE realm = ? AND uid = ?
        ORDER BY at DESC, id DESC
        LIMIT 1`,
@@ -1020,7 +1054,9 @@ export function recordCreditSnapshot(
 
   if (last !== undefined) {
     const gapMs = Math.abs(at - last.at)
-    const unchanged = Math.abs(last.credits - input.credits) < 0.001
+    const unchanged =
+      Math.abs(last.credits - input.credits) < 0.001 &&
+      (last.earliest_expiry ?? 0) === earliestExpiry
     if (minGapMs > 0 && gapMs < minGapMs && unchanged) {
       return false
     }
@@ -1031,13 +1067,14 @@ export function recordCreditSnapshot(
   const provider = input.provider || 'buddy'
 
   sql.exec(
-    `INSERT INTO credit_snapshots (realm, uid, provider, credits, expiring, at)
-     VALUES (?, ?, ?, ?, ?, ?)`,
+    `INSERT INTO credit_snapshots (realm, uid, provider, credits, expiring, earliest_expiry, at)
+     VALUES (?, ?, ?, ?, ?, ?, ?)`,
     input.realm,
     input.uid,
     provider,
     input.credits,
     expiring,
+    earliestExpiry,
     at,
   )
 
@@ -1050,12 +1087,51 @@ export function recordCreditSnapshot(
   return true
 }
 
+interface SnapshotPoint {
+  credits: number
+  expiring: number
+  earliestExpiry: number
+  at: number
+}
+
+/**
+ * 计算相邻快照之间的有效真实消耗（排除限时积分自然过期清零）：
+ * 1. 若跨越了前一条快照记录的最早到期时刻，优先扣除限时桶下降量（不误伤同窗真实消耗）；
+ * 2. 兼容老库升级前缺少 `earliest_expiry` 的历史 ZCode 整百万赠包清零（如 1 亿次日过期）。
+ */
+function effectiveBurnedDelta(prev: SnapshotPoint, curr: SnapshotPoint, provider: string): number {
+  const drop = prev.credits - curr.credits
+  if (!Number.isFinite(drop) || drop <= 0) return 0
+
+  if (prev.earliestExpiry > 0 && prev.earliestExpiry <= curr.at) {
+    let expiredDrop: number
+    if (prev.expiring > 0) {
+      const expiringDrop = prev.expiring - curr.expiring
+      expiredDrop = expiringDrop > 0 ? Math.min(drop, expiringDrop) : Math.min(drop, prev.expiring)
+    } else {
+      expiredDrop = drop
+    }
+    return Math.max(0, roundCredit(drop - expiredDrop))
+  }
+
+  if (
+    prev.earliestExpiry === 0 &&
+    provider === 'zcode' &&
+    drop >= 1_000_000 &&
+    drop % 1_000_000 === 0
+  ) {
+    return 0
+  }
+
+  return drop
+}
+
 /**
  * 汇总 `[sinceMs, untilMs]` 区间内各账号及全池的精确积分消耗与增量。
  *
  * 算法要点：
  * - 对区间内出现的每个账号，若区间前（`at < sinceMs`）存在历史快照，取其最近一条作为基线；
- * - 对相邻观测点逐段求差：`diff < 0` 计入 `burned`，`diff > 0` 计入 `gained`；
+ * - 对相邻观测点逐段求差：`diff < 0` 经 {@link effectiveBurnedDelta} 排除过期清零后计入 `burned`，`diff > 0` 计入 `gained`；
  * - 即使区间内发生了签到/充值（`+100`），也不会把同日真实扣分抵消算少，同时恒满足 `netDelta = gained - burned`。
  */
 export function summarizeCreditDeltas(
@@ -1072,8 +1148,8 @@ export function summarizeCreditDeltas(
   const until = Math.trunc(untilMs)
 
   const windowRows = sql
-    .exec<{ uid: string; provider: string; credits: number; at: number }>(
-      `SELECT uid, provider, credits, at
+    .exec<{ uid: string; provider: string; credits: number; expiring: number; earliest_expiry: number; at: number }>(
+      `SELECT uid, provider, credits, expiring, earliest_expiry, at
        FROM credit_snapshots
        WHERE realm = ? AND at >= ? AND at <= ?
        ORDER BY uid ASC, at ASC, id ASC`,
@@ -1087,20 +1163,26 @@ export function summarizeCreditDeltas(
     return { accounts: [], totalBurned: 0, totalGained: 0, totalNetDelta: 0 }
   }
 
-  const grouped = new Map<string, Array<{ provider: string; credits: number; at: number }>>()
+  const grouped = new Map<string, Array<SnapshotPoint & { provider: string }>>()
   for (const row of windowRows) {
     let list = grouped.get(row.uid)
     if (list === undefined) {
       list = []
       grouped.set(row.uid, list)
     }
-    list.push({ provider: row.provider, credits: row.credits, at: row.at })
+    list.push({
+      provider: row.provider,
+      credits: row.credits,
+      expiring: Number(row.expiring) || 0,
+      earliestExpiry: Number(row.earliest_expiry) || 0,
+      at: row.at,
+    })
   }
 
   // 一次性取回该 realm 在 since 之前各账号的最近一条基线快照（无 N+1 查询）。
   const baselineRows = sql
-    .exec<{ uid: string; credits: number }>(
-      `SELECT s.uid, s.credits
+    .exec<{ uid: string; credits: number; expiring: number; earliest_expiry: number; at: number }>(
+      `SELECT s.uid, s.credits, s.expiring, s.earliest_expiry, s.at
        FROM credit_snapshots s
        INNER JOIN (
          SELECT uid, MAX(at) AS max_at
@@ -1117,10 +1199,15 @@ export function summarizeCreditDeltas(
     )
     .toArray()
 
-  const baselineByUid = new Map<string, number>()
+  const baselineByUid = new Map<string, SnapshotPoint>()
   for (const row of baselineRows) {
     if (!baselineByUid.has(row.uid)) {
-      baselineByUid.set(row.uid, row.credits)
+      baselineByUid.set(row.uid, {
+        credits: row.credits,
+        expiring: Number(row.expiring) || 0,
+        earliestExpiry: Number(row.earliest_expiry) || 0,
+        at: row.at,
+      })
     }
   }
 
@@ -1131,25 +1218,32 @@ export function summarizeCreditDeltas(
 
   for (const [uid, rows] of grouped.entries()) {
     const baseline = baselineByUid.get(uid)
-    const series: number[] = baseline !== undefined ? [baseline] : []
-    for (const r of rows) series.push(r.credits)
+    const series: SnapshotPoint[] = baseline !== undefined ? [baseline] : []
+    for (const r of rows) {
+      series.push({
+        credits: r.credits,
+        expiring: r.expiring,
+        earliestExpiry: r.earliestExpiry,
+        at: r.at,
+      })
+    }
 
-    const startCredits = roundCredit(series[0] ?? 0)
-    const endCredits = roundCredit(series[series.length - 1] ?? 0)
+    const startCredits = roundCredit(series[0]?.credits ?? 0)
+    const endCredits = roundCredit(series[series.length - 1]?.credits ?? 0)
+    const lastRow = rows[rows.length - 1]!
     let burned = 0
     let gained = 0
     for (let i = 1; i < series.length; i += 1) {
       const prev = series[i - 1]!
       const curr = series[i]!
-      const diff = curr - prev
-      if (diff < 0) burned += -diff
+      const diff = curr.credits - prev.credits
+      if (diff < 0) burned += effectiveBurnedDelta(prev, curr, lastRow.provider)
       else if (diff > 0) gained += diff
     }
 
     const roundedBurned = roundCredit(burned)
     const roundedGained = roundCredit(gained)
-    const netDelta = roundCredit(endCredits - startCredits)
-    const lastRow = rows[rows.length - 1]!
+    const netDelta = roundCredit(roundedGained - roundedBurned)
 
     accounts.push({
       uid,
@@ -1293,8 +1387,8 @@ export function queryModelCostRates(
 
     for (const { uid, provider } of uids) {
       const snaps = sql
-        .exec<{ credits: number; at: number }>(
-          `SELECT credits, at
+        .exec<{ credits: number; expiring: number; earliest_expiry: number; at: number }>(
+          `SELECT credits, expiring, earliest_expiry, at
            FROM credit_snapshots
            WHERE realm = ? AND uid = ? AND at >= ?
            ORDER BY at ASC, id ASC`,
@@ -1307,7 +1401,21 @@ export function queryModelCostRates(
       for (let i = 1; i < snaps.length; i += 1) {
         const prev = snaps[i - 1]!
         const curr = snaps[i]!
-        const delta = prev.credits - curr.credits
+        const delta = effectiveBurnedDelta(
+          {
+            credits: prev.credits,
+            expiring: Number(prev.expiring) || 0,
+            earliestExpiry: Number(prev.earliest_expiry) || 0,
+            at: prev.at,
+          },
+          {
+            credits: curr.credits,
+            expiring: Number(curr.expiring) || 0,
+            earliestExpiry: Number(curr.earliest_expiry) || 0,
+            at: curr.at,
+          },
+          provider,
+        )
         if (!Number.isFinite(delta) || delta <= 0) continue
 
         const reqs = sql

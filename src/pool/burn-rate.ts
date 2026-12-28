@@ -109,8 +109,22 @@ export function appendBalanceSample(
   at: number,
   credits: number,
 ): BalanceSample[] {
-  const next: BalanceSample[] = [...samples, { at, credits }]
-  // 条数 ≤ 7，稳定排序足够；`at` 相同时保持插入顺序（新的在后）。
+  // 常规写入已按时序排列，直接复制保留区间。旧数据乱序或时钟回拨才需要稳定排序。
+  let ordered = true
+  let previous = -Infinity
+  for (const sample of samples) {
+    if (sample.at < previous) {
+      ordered = false
+      break
+    }
+    previous = sample.at
+  }
+  if (ordered && at >= previous) {
+    const next = samples.slice(1 - BURN_SAMPLE_LIMIT)
+    next.push({ at, credits })
+    return next
+  }
+  const next = [...samples, { at, credits }]
   next.sort((a, b) => a.at - b.at)
   return next.length > BURN_SAMPLE_LIMIT ? next.slice(-BURN_SAMPLE_LIMIT) : next
 }
@@ -128,47 +142,30 @@ export function detectBurnRate(
   config: BurnRateConfig,
 ): BurnRateTrip | undefined {
   // 0 / 负数 = 关闭检测（见 `env.ts:resolveBurnRate`，那里保证不会把 0 换成默认值）。
-  if (config.windowMs <= 0 || config.thresholdPct <= 0) return undefined
-  if (samples.length < 2) return undefined
+  if (!(config.windowMs > 0 && config.thresholdPct > 0) || samples.length < 2) return undefined
 
-  // 只取窗口内的采样：窗口外的消耗已经「太旧」，拿来算会把慢速消耗误判成爆发。
+  // 一遍找到时间两端和越界最近点。时间相同按原插入顺序，未来采样不参与判定。
   const cutoff = now - config.windowMs
-  const inWindow = samples.filter((s) => s.at >= cutoff && s.at <= now)
-  /**
-   * 🔴 **窗口内只剩一个点时，补一个「窗口外最后一个点」当基线**
-   *（2026-10-21 审查补，M6 指出）。
-   *
-   * ## 缺陷
-   * 采样是**每小时**一次，而默认窗口也恰好是**1 小时** ⇒ 两次采样在窗口
-   * 边界上「刚好卡住」。只要这一次采样比上一次**晚**几秒（网络抖动、
-   * 整点对齐偏差），上一个点就落到 `cutoff` 之外 ⇒ `inWindow.length < 2`
-   * ⇒ **静默不判**，整整一小时的爆发检测被跳过，而且没有任何日志。
-   *
-   * ## 为什么补「更老的那个点」是安全的
-   * 速率 = Δ消耗 / Δt。把基线往更早挪 ⇒ Δt **变大** ⇒ 算出的速率**更小**
-   * ⇒ 只会更**不容易**触发熔断。也就是失败方向朝「宁可不报」，
-   * 不会把慢速消耗误判成爆发（那正是本条注释上一句在防的事）。
-   */
-  if (inWindow.length === 1) {
-    const older = [...samples].reverse().find((s) => s.at < cutoff)
-    /**
-     * ⚠️ **只补「刚好越界」的那一个**，不是「随便找个更老的点」。
-     *
-     * 容差取 `max(10 秒, 窗口的 5%)`：
-     * - 1 小时窗口 ⇒ 容差 3 分钟，足够吸收「整点采样晚了几秒」
-     * - 5 分钟窗口 ⇒ 容差 10 秒，仍然**不会**把 10 分钟前的采样当基线
-     *   （既有测试 `burn-rate.test.ts` 明确要求「跨窗口不得判为 5 分钟爆发」）
-     */
-    const tolerance = Math.max(10_000, Math.floor(config.windowMs * 0.05))
-    if (older !== undefined && cutoff - older.at <= tolerance) inWindow.unshift(older)
+  let first: BalanceSample | undefined
+  let last: BalanceSample | undefined
+  let older: BalanceSample | undefined
+  let count = 0
+  for (const sample of samples) {
+    if (sample.at > now) continue
+    if (sample.at < cutoff) {
+      if (older === undefined || sample.at >= older.at) older = sample
+    } else if (sample.at >= cutoff) {
+      if (first === undefined || sample.at < first.at) first = sample
+      if (last === undefined || sample.at >= last.at) last = sample
+      count += 1
+    }
   }
-  if (inWindow.length < 2) return undefined
-
-  const first = inWindow[0]
-  const last = inWindow[inWindow.length - 1]
   if (first === undefined || last === undefined) return undefined
-
-  // 同一时刻的两次采样无法构成「速率」（分母为 0），跳过而不是判成 ∞。
+  // 整点采样可能因抖动刚好跨出窗口。仅剩一个点时允许补最近基线，最多宽限 5% 或 10 秒。
+  if (count === 1 && older !== undefined) {
+    const tolerance = Math.max(10_000, Math.floor(config.windowMs * 0.05))
+    if (cutoff - older.at <= tolerance) first = older
+  }
   if (last.at <= first.at) return undefined
 
   // 分母必须为正：起点余额为 0 时任何比例都无意义（且会除零）。
@@ -176,9 +173,12 @@ export function detectBurnRate(
 
   const burned = first.credits - last.credits
   // ⚠️ `burned <= 0` 一律不判：余额增加是充值 / 签到 / 退款，不是消耗。
-  if (burned <= 0) return undefined
+  if (!(burned > 0)) return undefined
 
-  const pct = (burned / first.credits) * 100
+  // 先乘后除，避免 29 / 100 * 100 落到 29% 阈值下方。
+  const pct = first.credits > Number.MAX_VALUE / 100
+    ? (burned / first.credits) * 100
+    : (burned * 100) / first.credits
   // 「达到或超过」阈值即命中：20% 就是 20%，不该要求 20.0001%。
   if (pct < config.thresholdPct) return undefined
 

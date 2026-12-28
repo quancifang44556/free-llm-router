@@ -19,13 +19,13 @@ export function sortByOrder<T extends { id: string }>(list: T[], order: string[]
 export function useProviders() {
   return useQuery({
     queryKey: ['providers'],
-    queryFn: async () => {
+    queryFn: async ({ signal }) => {
       const r = await api<{
         default: string
         providers: Provider[]
         order?: string[]
         disabled?: string[]
-      }>('/admin/providers')
+      }>('/admin/providers', { signal })
       return { ...r, providers: sortByOrder(r.providers, r.order) }
     },
     staleTime: 5 * 60_000,
@@ -35,10 +35,10 @@ export function useProviders() {
 export function useAccounts() {
   return useQuery({
     queryKey: ['accounts'],
-    queryFn: async () => {
+    queryFn: async ({ signal }) => {
       const out: Account[] = []
       for (const realm of REALMS) {
-        const r = await api<{ accounts: Omit<Account, 'realm'>[] }>(`/admin/accounts?realm=${realm}`)
+        const r = await api<{ accounts: Omit<Account, 'realm'>[] }>(`/admin/accounts?realm=${realm}`, { signal })
         for (const a of r.accounts) out.push({ ...a, realm })
       }
       return out
@@ -49,7 +49,7 @@ export function useAccounts() {
 export function usePool() {
   return useQuery({
     queryKey: ['pool'],
-    queryFn: async () => {
+    queryFn: async ({ signal }) => {
       const sum: PoolCounts = {
         total: 0,
         healthy: 0,
@@ -58,7 +58,7 @@ export function usePool() {
         modelExempt: 0,
       }
       for (const realm of REALMS) {
-        const r = await api<{ counts: PoolCounts }>(`/admin/pool?realm=${realm}`)
+        const r = await api<{ counts: PoolCounts }>(`/admin/pool?realm=${realm}`, { signal })
         for (const k of Object.keys(sum) as (keyof PoolCounts)[]) sum[k] += r.counts[k] ?? 0
       }
       return sum
@@ -257,9 +257,9 @@ export function useApiKeys() {
 export function useLogs(options?: { refetchInterval?: number | false }) {
   return useQuery({
     queryKey: ['logs'],
-    queryFn: async () => {
+    queryFn: async ({ signal }) => {
       const all: LogEntry[] = []
-      for (const realm of REALMS) all.push(...(await api<{ logs: LogEntry[] }>(`/admin/logs?realm=${realm}&limit=500`)).logs)
+      for (const realm of REALMS) all.push(...(await api<{ logs: LogEntry[] }>(`/admin/logs?realm=${realm}&limit=500`, { signal })).logs)
       return all.sort((x, y) => y.time - x.time).slice(0, 600)
     },
     refetchInterval: options?.refetchInterval ?? false,
@@ -527,7 +527,7 @@ export const useResetApiKeyUsage = () =>
 
 // ── 媒体能力（生图 / 联网检索 / 抓网页） ──
 //
-// ⚠️ 这三个能力**只有国际版账号支持**（实测国内分片 401）。
+// 注意：这三个能力**只有国际版账号支持**（实测国内分片 401）。
 // 服务端已做默认 realm 解析（没给 ?realm= 时自动选 global），
 // 前端**不需要**拼参数 —— 拼了反而会在没有国际账号的部署上写死错误值。
 
@@ -613,8 +613,8 @@ export function useSubmitVideo() {
 }
 
 /** 查视频任务（**POST**，不是 GET —— 上游那样写会 404）。 */
-export const checkVideoTask = (taskId: string) =>
-  api<VideoTask>('/v1/videos/tasks', { json: { task_id: taskId }, timeoutMs: 60_000 })
+export const checkVideoTask = (taskId: string, signal: AbortSignal) =>
+  api<VideoTask>('/v1/videos/tasks', { json: { task_id: taskId }, signal, timeoutMs: 60_000 })
 
 // ── 混元 3D（异步：提交 → 轮询） ──
 
@@ -655,8 +655,8 @@ export function useSubmitThreeD() {
 }
 
 /** 查询混元 3D 异步任务进度（`POST /v1/3d/tasks`）。 */
-export const checkThreeDTask = (jobId: string) =>
-  api<ThreeDTask>('/v1/3d/tasks', { json: { job_id: jobId }, timeoutMs: 60_000 })
+export const checkThreeDTask = (jobId: string, signal: AbortSignal) =>
+  api<ThreeDTask>('/v1/3d/tasks', { json: { job_id: jobId }, signal, timeoutMs: 60_000 })
 
 // ── 语音合成（TTS）与语音转写（ASR） ──
 

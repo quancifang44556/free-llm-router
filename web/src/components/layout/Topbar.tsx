@@ -105,6 +105,7 @@ export function Topbar({
                   type="button"
                   disabled={!routing.data || saveRouting.isPending}
                   onClick={() => switchStrategy(s.value)}
+                  aria-pressed={active}
                   title={`路由策略：${s.label}（${s.hint}）`}
                   className={cn(
                     'h-6 cursor-pointer rounded-lg px-2.5 text-xs font-medium whitespace-nowrap transition-all duration-150 ease-[cubic-bezier(0.22,1,0.36,1)] active:scale-[0.98] motion-reduce:active:scale-100 disabled:opacity-60',
@@ -130,7 +131,7 @@ export function Topbar({
               >
                 <Route className="size-3.5 shrink-0" strokeWidth={1.75} />
                 <span>{currentStrategyMeta.shortLabel}</span>
-                <ChevronDown className="size-3 shrink-0 opacity-60" strokeWidth={1.75} />
+                <ChevronDown className="size-3.5 shrink-0 opacity-60" strokeWidth={1.75} />
               </button>
             </MenuTrigger>
             <MenuContent align="end" className="w-52">

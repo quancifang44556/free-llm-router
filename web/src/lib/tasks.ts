@@ -1,3 +1,4 @@
+import { useCallback, useEffect } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { toast } from 'sonner'
 import { api } from './api'
@@ -82,9 +83,9 @@ export interface RunState {
 /** 签到 / 任务会真的改积分：跑完把账号与余额相关查询都刷新。 */
 function useRefreshAfterTask() {
   const qc = useQueryClient()
-  return () => {
+  return useCallback(() => {
     for (const k of ['accounts', 'pool', 'logs']) qc.invalidateQueries({ queryKey: [k] })
-  }
+  }, [qc])
 }
 
 /** 将一条签到返回归类为明确的前端展示态，确保 requiresManual 绝不被算作成功。 */
@@ -185,7 +186,7 @@ export function useCheckinProvider() {
 export function useDailyAll() {
   const refresh = useRefreshAfterTask()
   const qc = useQueryClient()
-  return useMutation<DailyStarted[], Error, void>({
+  const daily = useMutation<DailyStarted[], Error, void>({
     mutationFn: () =>
       api<{ started: DailyStarted[] }>('/admin/tasks/daily-all', {
         json: { realm: 'cn' },
@@ -194,9 +195,6 @@ export function useDailyAll() {
     onSuccess: (started) => {
       refresh()
       qc.invalidateQueries({ queryKey: ['task-status'] })
-      // 任务是异步跑的：稍后再刷两次，把最终积分带上
-      setTimeout(refresh, 45_000)
-      setTimeout(refresh, 120_000)
       const ok = started.filter((s) => !s.error).length
       if (!started.length) toast.info('没有可执行的 Buddy 账号')
       else
@@ -206,6 +204,19 @@ export function useDailyAll() {
     },
     onError: (e) => toast.error('入队失败', { description: e.message }),
   })
+
+  // 后台任务完成后再刷新积分；重复入队或离开任务页时取消旧计划。
+  useEffect(() => {
+    if (!daily.isSuccess) return
+    const first = window.setTimeout(refresh, 45_000)
+    const last = window.setTimeout(refresh, 120_000)
+    return () => {
+      window.clearTimeout(first)
+      window.clearTimeout(last)
+    }
+  }, [daily.isSuccess, daily.submittedAt, refresh])
+
+  return daily
 }
 
 /** 查限时补偿状态（只读，但会真打上游，故手动触发）。 */
@@ -253,7 +264,7 @@ export function useTaskStatus(uid: string) {
   return useQuery({
     queryKey: ['task-status', uid],
     enabled: uid !== '',
-    queryFn: () => api<{ status: RunState | null }>(`/admin/tasks/status?uid=${encodeURIComponent(uid)}`).then((r) => r.status),
+    queryFn: ({ signal }) => api<{ status: RunState | null }>(`/admin/tasks/status?uid=${encodeURIComponent(uid)}`, { signal }).then((r) => r.status),
     refetchInterval: (q) => (q.state.data && !q.state.data.finished ? 5000 : false),
   })
 }

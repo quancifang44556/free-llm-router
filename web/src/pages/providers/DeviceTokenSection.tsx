@@ -103,7 +103,7 @@ export function DeviceTokenSection() {
             <ShieldCheck className="text-muted-foreground size-4 shrink-0" strokeWidth={1.75} />
             <span className="truncate">设备令牌（X-Device-Token）</span>
             <span className="inline-flex shrink-0 items-center gap-1.5 rounded-full border border-black/[0.06] bg-white px-2 py-0.5 text-[11px] font-medium dark:border-white/[0.08] dark:bg-[#18181C]">
-              <span className={cn('size-1.5 rounded-full', dotClass)} />
+              <span className={cn('w-1.5 h-1.5 rounded-full', dotClass)} />
               {stateLabel}
             </span>
           </div>

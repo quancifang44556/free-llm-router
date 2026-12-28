@@ -1,6 +1,6 @@
 import type { GatewayModel } from './models'
 
-// ⚠️ 只做类型导入：本文件要能被网关单测直接打包（models.ts 会拉起 react-query 与浏览器 API）。
+// 注意：只做类型导入：本文件要能被网关单测直接打包（models.ts 会拉起 react-query 与浏览器 API）。
 const isAggregate = (id: string) => id.startsWith('aggregate/')
 
 /**
