@@ -39,6 +39,7 @@ import {
   type AggregatedCompletion,
 } from './stream.js'
 import { handleChatCompletions } from './server.js'
+import { inheritSecretAlertRequest } from './secret-alert.js'
 import { buildWebToolContext, detectServerWebTools, lastUserText } from './web-tools.js'
 import { subkeyOf } from './authz.js'
 import { checkMediaSubkeyModel } from './media-router.js'
@@ -1457,6 +1458,7 @@ export async function handleMessages(
     body: JSON.stringify(chatBody),
   })
 
+  inheritSecretAlertRequest(request, chatRequest)
   const inner = await handleChatCompletions(chatRequest, env, realm, ctx)
 
   if (!inner.response.ok || inner.response.body === null) {

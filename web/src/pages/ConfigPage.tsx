@@ -29,6 +29,7 @@ import { useCopyFeedback } from '@/lib/useCopyFeedback'
 import { PageHeader } from '@/components/layout/PageHeader'
 import { AggregateOrderCard } from '@/components/AggregateOrderCard'
 import { GatewayMiddlewareCard } from '@/components/GatewayMiddlewareCard'
+import { SecretAlertCard } from '@/components/SecretAlertCard'
 import { SystemUpdateCard } from '@/components/SystemUpdateCard'
 import { useHashParam } from '@/lib/router'
 import { Badge } from '@/components/ui/badge'
@@ -89,7 +90,7 @@ const GROUPS: GroupMeta[] = [
   { id: 'connect', label: '快速接入', shortLabel: '快速接入', icon: Terminal, desc: '双协议接入片段与只读额度汇总接口' },
   { id: 'routing', label: '路由与统一模型', shortLabel: '路由与映射', icon: Route, desc: '选号策略、流式续写与出口感知别名映射' },
   { id: 'automation', label: '自动化与防封', shortLabel: '自动化防封', icon: ShieldCog, desc: '国内福利错峰排程、续期与风控规避阈值' },
-  { id: 'security', label: '安全与跨域', shortLabel: '安全与跨域', icon: Lock, desc: '数据面 CORS 白名单与永久积分保护锁' },
+  { id: 'security', label: '安全与跨域', shortLabel: '安全与跨域', icon: Lock, desc: '数据面 CORS 白名单、机密告警与永久积分保护锁' },
   { id: 'status', label: '运行态与维护', shortLabel: '运行态维护', icon: Activity, desc: '账号池健康度、WAF 拦截解除与冷却清理' },
 ]
 
@@ -172,6 +173,12 @@ export function ConfigPage() {
         group: 'security',
         keywords: '数据面跨域 cors 跨域 白名单 origins 允许来源 浏览器 CORS_ORIGINS',
         content: <CorsCard actionVariant={actionVariant} />,
+      },
+      {
+        id: 'secret-alert',
+        group: 'security',
+        keywords: '高置信 机密检测 告警 API Key 密钥 私钥 PEM JWT 令牌 URL 密码 凭据 白名单 只读 预览 X-FLR-Secret-Alert',
+        content: <SecretAlertCard />,
       },
       {
         id: 'permanent-locks',

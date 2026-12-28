@@ -52,6 +52,7 @@ import {
 } from './stream.js'
 import { cancelAfterError, SseParser, StreamReader, type ChatFrame } from './sse-core.js'
 import { handleChatCompletions } from './server.js'
+import { inheritSecretAlertRequest } from './secret-alert.js'
 import { buildWebToolContext, detectServerWebTools, lastUserTextFromResponses } from './web-tools.js'
 import { subkeyOf } from './authz.js'
 import { checkMediaSubkeyModel } from './media-router.js'
@@ -1758,6 +1759,7 @@ export async function handleResponses(
     signal: request.signal,
     body: JSON.stringify(chatBody),
   })
+  inheritSecretAlertRequest(request, chatRequest)
   const inner = await handleChatCompletions(chatRequest, env, realm, ctx)
 
   if (!inner.response.ok || inner.response.body === null) {

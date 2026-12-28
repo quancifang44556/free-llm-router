@@ -151,6 +151,20 @@ import {
   setGatewayMiddlewareConfigCache,
 } from './gateway/hook-pipeline.js'
 import {
+  beginSecretAlertRequest,
+  clearLocalSecretAlertStats,
+  defaultSecretAlertConfig,
+  finishSecretAlertRequest,
+  getLocalSecretAlertStats,
+  inheritSecretAlertRequest,
+  mergeSecretAlertPatch,
+  parseSecretAlertPatch,
+  resetSecretAlertConfigCache,
+  scanSecrets,
+  secretAlertScope,
+  syncSecretAlertConfig,
+} from './gateway/secret-alert.js'
+import {
   BUILTIN_SWAP_WHITELIST_PAIRS,
   clearLocalSwapStats,
   emptySwapStats,
@@ -346,6 +360,7 @@ import {
   handleCorsPreflight,
   isDataPlaneCorsPath,
   jsonError,
+  withSecretAlert,
 } from './gateway/http.js'
 import { APP_VERSION } from './version.js'
 import {
@@ -431,14 +446,18 @@ function json(value: unknown, status = 200, extraHeaders: Record<string, string>
 const CORS_CACHE_TTL_MS = 10_000
 let corsConfigCache: { poolNs: unknown; at: number; value: PersistedCorsConfig | undefined } | undefined
 
-/** 重置运行时 CORS、自动续写、统一模型映射与网关中间件缓存（供写接口即时失效与单测隔离状态使用）。 */
-export function resetCorsConfigCache(): void {
+/** 重置运行时配置缓存，供写接口即时失效与单测隔离使用。 */
+export function resetRuntimeConfigCaches(): void {
   corsConfigCache = undefined
   setAutoContinuationOverride(undefined)
   resetAutoContinuationCache()
   resetUnifiedModelsConfigCache()
   resetGatewayMiddlewareConfigCache()
+  resetSecretAlertConfigCache()
 }
+
+/** 保留既有调用入口。 */
+export const resetCorsConfigCache = resetRuntimeConfigCaches
 
 async function readPersistedCorsConfig(env: Env, now = Date.now()): Promise<PersistedCorsConfig | undefined> {
   if (
@@ -1633,6 +1652,7 @@ async function handle(request: Request, env: Env, ctx: ExecutionContext): Promis
       return handleCorsPreflight(request, cors.origins, cors.maxAge)
     }
     const response = await handleInner(request, env, ctx)
+    withSecretAlert(response, finishSecretAlertRequest(request))
     return cors !== undefined ? applyCorsHeaders(response, request, cors.origins) : response
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error)
@@ -1641,8 +1661,10 @@ async function handle(request: Request, env: Env, ctx: ExecutionContext): Promis
     try {
       pathname = new URL(request.url).pathname
     } catch {}
-    // ⚠️ 打完整堆栈进 Workers Logs（绝不打 Authorization / x-api-key）；对外固定文案 + traceId，不回显内部异常。
-    console.error(`[unhandled] ${request.method} ${pathname} → ${message}\n${stack}`)
+    // 命中机密时，异常及堆栈也可能含原文，仅保留追踪编号。
+    if (!secretAlertScope(request)?.matches) {
+      console.error(`[unhandled] ${request.method} ${pathname} → ${message}\n${stack}`)
+    }
     const traceId = crypto.randomUUID().slice(0, 8)
     console.error(`[unhandled] traceId=${traceId}（对外不再回显内部原因）`)
     const errRes = new Response(
@@ -1656,9 +1678,72 @@ async function handle(request: Request, env: Env, ctx: ExecutionContext): Promis
       }),
       { status: 500, headers: { 'content-type': 'application/json; charset=utf-8' } },
     )
+    withSecretAlert(errRes, finishSecretAlertRequest(request))
     if (!isDataPlaneCorsPath(pathname)) return errRes
     const errCors = await effectiveCors(env).catch(() => ({ origins: resolveCorsOrigins(env), maxAge: CORS_DEFAULT_MAX_AGE }))
     return applyCorsHeaders(errRes, request, errCors.origins)
+  }
+}
+
+const SECRET_ALERT_PATH = '/admin/config/secret-alert'
+
+/** 管理端已通过主密钥鉴权。预览仅在本实例执行，样本文本绝不传入持久化层。 */
+async function handleSecretAlertConfig(request: Request, env: Env, path: string): Promise<Response> {
+  const { method } = request
+  const preview = path === SECRET_ALERT_PATH + '/test' && method === 'POST'
+  const clear = path === SECRET_ALERT_PATH + '/stats/clear' && method === 'POST'
+  if (!preview && !clear && (path !== SECRET_ALERT_PATH || !['GET', 'PUT', 'POST', 'DELETE'].includes(method))) {
+    return jsonError(404, '未找到机密告警接口', 'not_found')
+  }
+  let body: unknown
+  let previewBytes: number | undefined
+  if (method !== 'GET') {
+    try {
+      body = await readJsonCapped(request, Math.min(MAX_REQUEST_BYTES, 1024 * 1024), {
+        allowEmpty: clear || method === 'DELETE',
+        onBytes: (size) => { previewBytes = size },
+      })
+    } catch (error) {
+      if (error instanceof BodyTooLargeError) return jsonError(413, error.message, 'payload_too_large')
+      return jsonError(400, '请求体必须是合法 JSON', 'invalid_request_error')
+    }
+  }
+  if (clear) {
+    clearLocalSecretAlertStats()
+    return json({ ok: true, stats: getLocalSecretAlertStats() })
+  }
+  let patch: ReturnType<typeof parseSecretAlertPatch> | undefined
+  if (method === 'PUT' || method === 'POST') {
+    if (!body || typeof body !== 'object' || Array.isArray(body)) {
+      return jsonError(400, '请求体必须是 JSON 对象', 'invalid_request_error')
+    }
+    const input = body as Record<string, unknown>
+    const { config: candidate = {} } = input
+    try {
+      patch = parseSecretAlertPatch(preview ? candidate : input)
+    } catch (error) {
+      return jsonError(400, error instanceof Error ? error.message : '告警配置无效', 'invalid_request_error')
+    }
+    if (preview) {
+      const sample = input.text ?? input.body
+      if (typeof sample !== 'string' && (!sample || typeof sample !== 'object')) {
+        return jsonError(400, '请提供测试文本 text 或示例请求体 body', 'invalid_request_error')
+      }
+      const cn = env.ACCOUNT_POOL.get(env.ACCOUNT_POOL.idFromName('cn'))
+      const config = mergeSecretAlertPatch(patch, await cn.getSecretAlertConfig())
+      return json({ ok: true, ...scanSecrets(sample, { ...config, enabled: true }, { previewBytes }) })
+    }
+  } else if (method === 'DELETE') {
+    patch = defaultSecretAlertConfig()
+  }
+  try {
+    const saved = await syncSecretAlertConfig(env, patch)
+    return json({
+      ok: true, ...saved, stats: getLocalSecretAlertStats(),
+      ...(saved.syncPending && { warning: '主分片配置已生效，镜像暂未同步，将在下一次读取或保存配置时重试。' }),
+    }, saved.syncPending && method !== 'GET' ? 202 : 200)
+  } catch {
+    return jsonError(503, '告警配置主分片暂不可用，请稍后重新读取配置', 'service_unavailable')
   }
 }
 
@@ -1863,6 +1948,7 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
   // ⚠️ 判定顺序刻意为「主密钥优先」：子密钥路径要打一次 DO（查哈希），
   // 主密钥不用。日常运维走的是主密钥，不该为子密钥的选择付代价。
   const isDataPlane = isDataPlaneAuthPath(path)
+  const isSecretAlert = path === SECRET_ALERT_PATH || path.startsWith(SECRET_ALERT_PATH + '/')
   /**
    * 🔴 **子密钥记录必须提到外层作用域**（2026-10-21 审查补，M6 指出高危）。
    *
@@ -1899,6 +1985,13 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
   if (!(await authorized(request, env))) {
     // 不是主密钥 ⇒ 只有在 `/v1/*` 与 `/mcp` 数据面上才尝试子密钥（同时兼容 Bearer 与 `x-api-key`）。
     if (!isDataPlane) {
+      // 只区分已签发的子密钥与无效凭据，不授予任何管理权限，也不计入调用量。
+      if (isSecretAlert) {
+        const sub = await authenticate(request, env, '', { allowXApiKey: false })
+        if (sub.kind === 'subkey' || sub.kind === 'subkey-denied') {
+          return jsonError(403, '机密告警仅允许使用主密钥管理', 'permission_error')
+        }
+      }
       noteAuthFailure(clientIp)
       return json({ error: { message: 'Missing or invalid API key', type: 'authentication_error' } }, 401)
     }
@@ -4625,6 +4718,10 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
     return json({ ok: true, config: saved })
   }
 
+  if (isSecretAlert) {
+    return handleSecretAlertConfig(request, env, path)
+  }
+
   // ── 网关规则化中间件流水线 + 暗中偷换模型监测配置（双分片同步 + 主密钥鉴权） ──
   if (path === '/admin/config/gateway-middleware' && request.method === 'GET') {
     const cnPool = env.ACCOUNT_POOL.get(env.ACCOUNT_POOL.idFromName('cn'))
@@ -7019,6 +7116,7 @@ async function runWithModelFallback(input: {
   call: (req: Request) => Promise<{ response: Response }>
 }): Promise<Response> {
   const { request, env, realm, allowedModels, call } = input
+  beginSecretAlertRequest(request)
   let fallbackCfg: { enabled: boolean; map: Record<string, string[]> } | undefined
   try {
     const rc = await env.ACCOUNT_POOL.get(env.ACCOUNT_POOL.idFromName('cn')).getRoutingConfig()
@@ -7077,6 +7175,7 @@ async function runWithModelFallback(input: {
       body: nextBody,
       signal: request.signal,
     })
+    inheritSecretAlertRequest(request, currentReq)
     lastRes = (await call(currentReq)).response
   }
 

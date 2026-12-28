@@ -43,6 +43,14 @@ import {
   type SwapAlertEntry,
   type SwapStatsSnapshot,
 } from '../gateway/middleware.js'
+import {
+  defaultSecretAlertConfig,
+  mergeSecretAlertPatch,
+  parseSecretAlertConfig,
+  parseSecretAlertPatch,
+  type SecretAlertConfig,
+  type SecretAlertSnapshot,
+} from '../gateway/secret-alert.js'
 import { sanitizeModelFallbackMap } from '../gateway/model-fallback.js'
 import {
   sanitizeAggregateCustomGroups,
@@ -1118,6 +1126,7 @@ export class AccountPoolDO extends DurableObject<Env> {
   private cachedCorsConfig?: PersistedCorsConfig | null
   private cachedUnifiedModelsConfig?: UnifiedModelsConfig
   private cachedGatewayMiddlewareConfig?: GatewayMiddlewareConfig
+  private cachedSecretAlertConfig?: SecretAlertSnapshot
   /** 「暗中偷换模型」有界内存统计器（纯内存汇聚，不落 SQLite，避免高频写盘）。 */
   private readonly swapStatsCollector = new SwapStatsCollector()
 
@@ -1419,6 +1428,53 @@ export class AccountPoolDO extends DurableObject<Env> {
     await this.ctx.storage.put('systemGatewayMiddleware', next)
     this.cachedGatewayMiddlewareConfig = next
     return next
+  }
+
+  /** 版本与配置共用一个存储键，兼容未带版本的旧配置。 */
+  async getSecretAlertSnapshot(): Promise<SecretAlertSnapshot> {
+    if (this.cachedSecretAlertConfig) return this.cachedSecretAlertConfig
+    const raw = await this.ctx.storage.get<SecretAlertConfig & { revision?: number }>('systemSecretAlertConfig')
+    const revision = raw?.revision ?? 0
+    this.cachedSecretAlertConfig ??= {
+      revision: Number.isSafeInteger(revision) && revision >= 0 ? revision : 0,
+      config: raw === undefined ? defaultSecretAlertConfig() : parseSecretAlertConfig(raw),
+    }
+    return this.cachedSecretAlertConfig
+  }
+
+  async getSecretAlertConfig(): Promise<SecretAlertConfig> {
+    return (await this.getSecretAlertSnapshot()).config
+  }
+
+  /** 主分片在同一临界区合并并递增版本，镜像只接收更新的完整快照。 */
+  async writeSecretAlertConfig(patch: unknown, mirrorRevision?: number): Promise<SecretAlertSnapshot> {
+    const update = parseSecretAlertPatch(patch)
+    if (mirrorRevision === undefined && this.realm !== 'cn') throw new Error('告警配置只能在主分片更新')
+    if (mirrorRevision !== undefined &&
+      (this.realm !== 'global' || !Number.isSafeInteger(mirrorRevision) || mirrorRevision < 0)) {
+      throw new Error('告警配置镜像版本无效')
+    }
+    return this.ctx.blockConcurrencyWhile(async () => {
+      const current = await this.getSecretAlertSnapshot()
+      if (mirrorRevision !== undefined && mirrorRevision < current.revision) return current
+      const revision = mirrorRevision ?? current.revision + 1
+      const config = mergeSecretAlertPatch(update, mirrorRevision === undefined ? current.config : defaultSecretAlertConfig())
+      // 相同版本重复投递不产生写入。版本 0 允许修复旧格式下已分叉的配置。
+      if (revision === current.revision && (revision !== 0 || JSON.stringify(config) === JSON.stringify(current.config))) {
+        return current
+      }
+      await this.ctx.storage.put('systemSecretAlertConfig', { ...config, revision })
+      this.cachedSecretAlertConfig = { config, revision }
+      return this.cachedSecretAlertConfig
+    })
+  }
+
+  async setSecretAlertConfig(patch: unknown): Promise<SecretAlertConfig> {
+    return (await this.writeSecretAlertConfig(patch)).config
+  }
+
+  async resetSecretAlertConfig(): Promise<SecretAlertConfig> {
+    return this.setSecretAlertConfig(defaultSecretAlertConfig())
   }
 
   /** 记录一次「暗中偷换模型」纯观测告警（有界内存汇聚，绝不阻塞主链路或写入惩罚）。 */

@@ -6,7 +6,7 @@
  * ```
  * 意图路由（路由最外层，failoverDepth === 0）
  *   → Outbound Hooks（order 100..299：history-trim [100] → system-prompt [150] → param-override [200]）
- *   → 隐私出站脱敏（order 300..399，#3 预留挂载槽位，确保上游载荷与续写体仅携带占位符）
+ *   → 按请求启用的机密告警（order 300，纯只读，不改写正文或工具参数）
  *   → 上游传输与网关自愈机制：
  *       1. peekStreamForError（HTTP 200 隐式错误帧预检与换号）
  *       2. 11-128 三阶渐进内容抢救（attemptChannelBlockedRescue）
@@ -42,6 +42,10 @@ import {
   type SwapAlertEntry,
 } from './middleware.js'
 import { ERROR_CHECK_FRAMES, ERROR_HINT_PATTERN, detectErrorFrame, parseSseLine } from './stream.js'
+import {
+  observeSecrets, readSecretAlertConfig, secretAlertScope,
+  type SecretAlertConfig, type SecretAlertKind, type SecretAlertScope,
+} from './secret-alert.js'
 
 // ═══════════════════════════════════════════════════════════════════════════
 // 统一阶段顺序常量
@@ -61,6 +65,8 @@ export const GATEWAY_HOOK_ORDER = {
   OUTBOUND_PARAM_OVERRIDE: 200,
   /** 出站：隐私脱敏预留槽位（#3，晚于常规请求改写、早于上游载荷构造与续写）。 */
   OUTBOUND_PRIVACY_SLOT: 300,
+  /** 出站：常规改写完成后，只读观测即将发往上游的请求。 */
+  OUTBOUND_SECRET_ALERT: 300,
 
   /** 入站：隐私还原预留槽位（#3，晚于流式续写、早于响应观测与标签互转）。 */
   INBOUND_PRIVACY_SLOT: 100,
@@ -79,6 +85,10 @@ export interface OutboundHookContext {
   /** 当前派发阶段已剥离前缀后的目标模型名。 */
   model: string
   config: GatewayMiddlewareConfig | undefined
+  /** 独立于中间件总开关，仅当前请求持有检测配置和告警回调。 */
+  secretAlert?: SecretAlertConfig
+  secretAlertScope?: SecretAlertScope
+  onSecretAlert?: (kinds: SecretAlertKind[]) => void
 }
 
 export interface InboundHookContext {
@@ -162,7 +172,7 @@ interface RegisteredEntry<T extends GatewayHookDefinition> {
 export interface GatewayHookPipeline {
   register(hook: GatewayHookDefinition, options?: { builtin?: boolean }): () => void
   unregister(id: string, phase?: 'outbound' | 'inbound'): boolean
-  listOutbound(): readonly GatewayOutboundHook[]
+  listOutbound(ctx?: OutboundHookContext): readonly GatewayOutboundHook[]
   listInbound(): readonly GatewayInboundHook[]
   hasCustomOutbound(): boolean
   hasCustomInbound(): boolean
@@ -171,8 +181,25 @@ export interface GatewayHookPipeline {
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
-// 内置五大中间件钩子定义（按显式 order 排序）
+// 内置钩子定义（按显式 order 排序）
 // ═══════════════════════════════════════════════════════════════════════════
+
+// 通过同一注册表挂载，只有显式开启告警的请求才选择包含它的管线。
+const secretAlertHook: GatewayOutboundHook = {
+  phase: 'outbound',
+  id: 'secret-alert',
+  order: GATEWAY_HOOK_ORDER.OUTBOUND_SECRET_ALERT,
+  transform(body, ctx) {
+    if (!ctx.secretAlert?.enabled) return body
+    try {
+      const kinds = observeSecrets(body, ctx.secretAlert, ctx.providerId, ctx.model, ctx.secretAlertScope)
+      if (kinds.length) ctx.onSecretAlert?.(kinds)
+    } catch {
+      // 观测异常不能中断转发，也不打印可能含原文的异常消息。
+    }
+    return body
+  },
+}
 
 function createBuiltinHooks(): GatewayHookDefinition[] {
   const historyTrimHook: GatewayOutboundHook = {
@@ -250,7 +277,7 @@ function createBuiltinHooks(): GatewayHookDefinition[] {
     },
   }
 
-  return [historyTrimHook, systemPromptHook, paramOverrideHook, thinkTagsHook, swapDetectHook]
+  return [historyTrimHook, systemPromptHook, paramOverrideHook, secretAlertHook, thinkTagsHook, swapDetectHook]
 }
 
 function runSwapObservation(ctx: InboundHookContext, servedModel: string): void {
@@ -278,13 +305,14 @@ function runSwapObservation(ctx: InboundHookContext, servedModel: string): void 
 // ═══════════════════════════════════════════════════════════════════════════
 
 /**
- * 创建一个独立的 Hook Pipeline 实例（默认预注册内置 5 个中间件钩子；传 `{ includeBuiltins: false }` 可建空管线用于单测）。
+ * 创建独立管线。默认预注册常规钩子与按请求选择的机密告警，传 `{ includeBuiltins: false }` 可创建空管线。
  */
 export function createGatewayHookPipeline(options?: { includeBuiltins?: boolean }): GatewayHookPipeline {
   let nextSeq = 1
   const outboundEntries = new Map<string, RegisteredEntry<GatewayOutboundHook>>()
   const inboundEntries = new Map<string, RegisteredEntry<GatewayInboundHook>>()
   let sortedOutbound: GatewayOutboundHook[] = []
+  let outboundWithAlert: GatewayOutboundHook[] = []
   let sortedInbound: GatewayInboundHook[] = []
   let customOutboundCount = 0
   let customInboundCount = 0
@@ -292,7 +320,8 @@ export function createGatewayHookPipeline(options?: { includeBuiltins?: boolean 
   const rebuildOutbound = (): void => {
     const arr = Array.from(outboundEntries.values())
     arr.sort((a, b) => a.hook.order - b.hook.order || a.seq - b.seq)
-    sortedOutbound = arr.map((e) => e.hook)
+    outboundWithAlert = arr.map((e) => e.hook)
+    sortedOutbound = outboundWithAlert.filter((hook) => hook !== secretAlertHook)
     customOutboundCount = arr.reduce((acc, e) => acc + (e.builtin ? 0 : 1), 0)
   }
 
@@ -351,6 +380,7 @@ export function createGatewayHookPipeline(options?: { includeBuiltins?: boolean 
     outboundEntries.clear()
     inboundEntries.clear()
     sortedOutbound = []
+    outboundWithAlert = []
     sortedInbound = []
     customOutboundCount = 0
     customInboundCount = 0
@@ -370,7 +400,7 @@ export function createGatewayHookPipeline(options?: { includeBuiltins?: boolean 
   return {
     register,
     unregister,
-    listOutbound: () => sortedOutbound,
+    listOutbound: (ctx) => ctx?.secretAlert?.enabled === true ? outboundWithAlert : sortedOutbound,
     listInbound: () => sortedInbound,
     hasCustomOutbound: () => customOutboundCount > 0,
     hasCustomInbound: () => customInboundCount > 0,
@@ -456,6 +486,16 @@ export async function readGatewayMiddlewareConfig(
   }
 }
 
+/** 同一请求在切换渠道或降级时沿用首次取得的告警配置。 */
+export async function createOutboundHookContext(
+  env: Env, providerId: string, model: string, request: Request,
+): Promise<OutboundHookContext> {
+  const scope = secretAlertScope(request)
+  const [config, secretAlert] = await Promise.all([readGatewayMiddlewareConfig(env), scope?.config ?? readSecretAlertConfig(env)])
+  if (scope) scope.config = secretAlert
+  return { providerId, model, config, secretAlert, secretAlertScope: scope }
+}
+
 /**
  * 构造单次成功上游响应对应的入站钩子上下文。
  *
@@ -524,11 +564,11 @@ export function runOutboundHooks(
   ctx: OutboundHookContext,
   pipeline: GatewayHookPipeline = defaultGatewayHookPipeline,
 ): Record<string, unknown> {
-  if (ctx.config?.enabled !== true && !pipeline.hasCustomOutbound()) {
+  if (ctx.config?.enabled !== true && ctx.secretAlert?.enabled !== true && !pipeline.hasCustomOutbound()) {
     return body
   }
   let current = body
-  for (const hook of pipeline.listOutbound()) {
+  for (const hook of pipeline.listOutbound(ctx)) {
     if (hook.isEnabled !== undefined && !hook.isEnabled(ctx)) continue
     current = hook.transform(current, ctx)
   }

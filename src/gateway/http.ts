@@ -6,6 +6,7 @@
  */
 
 import { normalizeCorsOrigin } from '../env.js'
+import { SECRET_ALERT_HEADER, SECRET_ALERT_KINDS } from './secret-alert.js'
 
 /** JSON 响应。 */
 export function json(value: unknown, status = 200): Response {
@@ -21,6 +22,16 @@ export function jsonError(status: number, message: string, code: string): Respon
     status,
     headers: { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' },
   })
+}
+
+/** 仅对网关本地构造的响应附加告警类型，保持响应与正文原引用。 */
+export function withSecretAlert(response: Response, header?: string | null): Response {
+  if (!header) return response
+  // 多个候选可能命中不同规则。只合并已知类型，不转发其他响应头或任意字符串。
+  const seen = new Set((header + ',' + (response.headers.get(SECRET_ALERT_HEADER) ?? '')).split(','))
+  const kinds = SECRET_ALERT_KINDS.filter((kind) => seen.has(kind))
+  if (kinds.length) response.headers.set(SECRET_ALERT_HEADER, kinds.join(','))
+  return response
 }
 
 /** 数据面跨域允许的请求方法。 */
@@ -179,6 +190,12 @@ export function applyCorsHeaders(
   headers.set('access-control-allow-origin', allowOrigin)
   if (!headers.has('access-control-expose-headers')) {
     headers.set('access-control-expose-headers', CORS_EXPOSE_HEADERS)
+  }
+  if (headers.has(SECRET_ALERT_HEADER)) {
+    const exposed = headers.get('access-control-expose-headers')!.toLowerCase().split(',').map((name) => name.trim())
+    if (!exposed.includes(SECRET_ALERT_HEADER.toLowerCase())) {
+      headers.append('access-control-expose-headers', SECRET_ALERT_HEADER)
+    }
   }
   ensureVaryOrigin(headers)
   return new Response(response.body, {

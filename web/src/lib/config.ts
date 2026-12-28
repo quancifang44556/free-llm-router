@@ -2,6 +2,7 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { toast } from 'sonner'
 import { api } from './api'
 import { sortByOrder } from './queries'
+import { secretAlertCache, secretAlertPath, secretAlertQuery, type SecretAlertResponse } from './secret-alert-query'
 import type { Realm } from './types'
 
 const REALMS: Realm[] = ['cn', 'global']
@@ -308,6 +309,74 @@ export function useClearSwapStats() {
     },
     onError: (e) => toast.error('清空监测统计失败', { description: e.message }),
   })
+}
+
+export type SecretAlertKind = 'pemPrivateKey' | 'providerKey' | 'jwt' | 'urlCredentials'
+
+export interface SecretAlertConfig {
+  enabled: boolean
+  responseHeader: boolean
+  rules: Record<SecretAlertKind, boolean>
+  allowlist: string[]
+}
+
+export type SecretAlertPatch = Partial<Omit<SecretAlertConfig, 'rules'>> & { rules?: Partial<SecretAlertConfig['rules']> }
+
+interface SecretMatch {
+  kind: SecretAlertKind
+  preview: string
+  length: number
+  path: string
+}
+
+export interface SecretAlertStats {
+  total: number
+  byKind: Record<SecretAlertKind, number>
+  recentAlerts: (SecretMatch & { provider: string; model: string; timestamp: number })[]
+}
+
+export interface SecretAlertPreview {
+  count: number
+  byKind: Record<SecretAlertKind, number>
+  matches: (SecretMatch & { ignored: boolean })[]
+  truncated: boolean
+}
+
+export function useSecretAlertConfig() {
+  return useQuery(secretAlertQuery)
+}
+
+export function useSaveSecretAlertConfig() {
+  const cache = secretAlertCache(useQueryClient())
+  return useMutation({
+    onMutate: cache.cancel,
+    mutationFn: (config: SecretAlertPatch | null) =>
+      api<SecretAlertResponse>(secretAlertPath, config ? { method: 'PUT', json: config } : { method: 'DELETE' }),
+    onSuccess: async (res, config) => {
+      await cache.update(res)
+      if (res.syncPending) toast.warning(res.warning ?? '主分片配置已生效，镜像暂未同步')
+      else toast.success(config ? '机密告警配置已保存' : '机密告警已恢复默认设置')
+    },
+    onError: (e) => toast.error('保存机密告警配置失败', { description: e.message }),
+  })
+}
+
+export function useClearSecretAlertStats() {
+  const cache = secretAlertCache(useQueryClient())
+  return useMutation({
+    onMutate: cache.cancel,
+    mutationFn: () => api<{ stats: SecretAlertStats }>(secretAlertPath + '/stats/clear', { method: 'POST' }),
+    onSuccess: async (res) => {
+      await cache.update(res)
+      toast.success('当前实例的告警统计已清空')
+    },
+    onError: (e) => toast.error('清空统计失败', { description: e.message }),
+  })
+}
+
+/** 样本文本只随本次请求发送，不进入查询或变更缓存。 */
+export function previewSecretAlert(text: string, config: SecretAlertConfig) {
+  return api<SecretAlertPreview>(secretAlertPath + '/test', { json: { text, config } })
 }
 
 export function useRoutingConfig() {

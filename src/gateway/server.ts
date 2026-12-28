@@ -57,6 +57,7 @@ import { resolveSafetyFor, safetyConfigFor } from './safety.js'
 import { throttleUpstream } from './throttle.js'
 import { ERROR_CHECK_FRAMES, ERROR_HINT_PATTERN, aggregateSse, createFrameTranslator, detectErrorFrame, doneFrame, errorFrame, isEmptyAssistantTurn, mayHaveUsage, parseSseLine, sseHeaders, translateFrame } from './stream.js'
 import { jsonError, parseRetryAfterMs } from './http.js'
+import { inheritSecretAlertRequest } from './secret-alert.js'
 import {
   ZERO_OUTPUT_COOLDOWN_MS,
   describeZeroOutputHit,
@@ -116,7 +117,7 @@ import {
 } from './unified-models.js'
 import {
   createInboundHookContext,
-  readGatewayMiddlewareConfig,
+  createOutboundHookContext,
   resetGatewayMiddlewareConfigCache,
   runNonStreamingHooks,
   runOutboundHooks,
@@ -1543,15 +1544,11 @@ export async function handleChatCompletions(
   // `expiring/` 前缀剥掉后 provider 仍是默认供应商，但 `model` 已经从
   // `expiring/kimi-k3.1-pro` 变成 `kimi-k3.1-pro` —— 那时**必须**改写请求体，
   // 否则上游照样收到带 `expiring/` 的模型名（2026-11-07 线上事故：traceId=246c9152）。
-  // 统一处理链 Outbound Hooks（位于路由解析之后、隐私脱敏与上游载荷构造之前；默认关闭时 O(1) 原引用返回）
-  const buddyMwConfig = await readGatewayMiddlewareConfig(env)
+  // 出站处理位于路由解析之后、上游载荷构造之前，关闭时直接返回原引用。
+  const outbound = await createOutboundHookContext(env, DEFAULT_PROVIDER, model, request)
   const mwRawBody =
     rawBody !== null && typeof rawBody === 'object' && !Array.isArray(rawBody)
-      ? runOutboundHooks(rawBody as Record<string, unknown>, {
-          providerId: DEFAULT_PROVIDER,
-          model,
-          config: buddyMwConfig,
-        })
+      ? runOutboundHooks(rawBody as Record<string, unknown>, outbound)
       : rawBody
   const upstreamBody =
     model !== rawModel && mwRawBody !== null && typeof mwRawBody === 'object' && !Array.isArray(mwRawBody)
@@ -2511,7 +2508,7 @@ export async function handleChatCompletions(
     // swap-detect 仅作用于单次成功上游响应确认产出后的纯观测，按最终实际派发模型 `model` 比对，绝不触发换号或绕过冷却/熔断）
     const buddyInboundCtx = createInboundHookContext({
       env,
-      config: buddyMwConfig,
+      config: outbound.config,
       providerId: DEFAULT_PROVIDER,
       dispatchedModel: model,
       uid: candidate.uid,
@@ -3232,14 +3229,10 @@ export async function handleProviderChat(input: {
       ? { ...(rawBody as Record<string, unknown>), model }
       : (rawBody as Record<string, unknown>)
   // 统一处理链 Outbound Hooks（默认关闭时 O(1) 原引用返回）
-  const providerMwConfig = await readGatewayMiddlewareConfig(env)
+  const outbound = await createOutboundHookContext(env, providerId, model, request)
   const body =
     rawProviderBody !== null && typeof rawProviderBody === 'object' && !Array.isArray(rawProviderBody)
-      ? runOutboundHooks(rawProviderBody, {
-          providerId,
-          model,
-          config: providerMwConfig,
-        })
+      ? runOutboundHooks(rawProviderBody, outbound)
       : rawProviderBody
   // 统一处理链 Inbound Hooks 薄挂载入口（使用最终实际派发模型 `dispatchedModel`，严格排在自愈机制之后）
   const prepareProviderInbound = (
@@ -3252,7 +3245,7 @@ export async function handleProviderChat(input: {
   } => {
     const inboundCtx = createInboundHookContext({
       env,
-      config: providerMwConfig,
+      config: outbound.config,
       providerId,
       dispatchedModel,
       uid,
@@ -4630,6 +4623,7 @@ export async function handleProviderChat(input: {
               body: JSON.stringify(fallbackBody),
             })
             discardBlame(blame, '已跨渠道容灾至国内版（blame 不移交）')
+            inheritSecretAlertRequest(request, fallbackRequest)
             return await handleChatCompletions(fallbackRequest, env, 'cn', ctx, 1)
           }
         }
@@ -6110,6 +6104,7 @@ async function handleUnifiedModelChat(input: {
       signal: request.signal,
     })
 
+    inheritSecretAlertRequest(request, subReq)
     let result: GatewayResult
     try {
       result = await handleChatCompletions(subReq, env, realm, ctx, 1)

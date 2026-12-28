@@ -48,6 +48,7 @@ export class BodyTooLargeError extends Error {
 export async function readJsonCapped(
   request: Request,
   limit: number = MAX_REQUEST_BYTES,
+  options?: { allowEmpty?: boolean; onBytes?: (size: number) => void },
 ): Promise<unknown> {
   // ① 廉价预检：声明了就照声明拒（挡住绝大多数）
   const declared = Number(request.headers.get('content-length') ?? '')
@@ -77,6 +78,9 @@ export async function readJsonCapped(
     reader.releaseLock?.()
   }
 
+  // 部分适配层将无正文的写操作表示为空流。只有显式允许时才按无正文处理。
+  if (total === 0 && options?.allowEmpty) return undefined
+  options?.onBytes?.(total)
   const buf = new Uint8Array(total)
   let offset = 0
   for (const c of chunks) {

@@ -33,12 +33,16 @@ Select.displayName = 'Select'
 
 /** 开关（role=switch）。 */
 export function Switch({
+  id,
+  name,
   checked,
   onCheckedChange,
   disabled,
   label,
   className,
 }: {
+  id?: string
+  name?: string
   checked: boolean
   onCheckedChange: (v: boolean) => void
   disabled?: boolean
@@ -47,6 +51,8 @@ export function Switch({
 }) {
   return (
     <button
+      id={id}
+      name={name}
       type="button"
       role="switch"
       aria-checked={checked}
