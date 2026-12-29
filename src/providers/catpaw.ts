@@ -608,68 +608,110 @@ interface ParsedToolCall {
   function: { name: string; arguments: string }
 }
 
+// 裸数组没有工具外壳，仅允许调用协议字段。参数对象内部仍由工具自行定义。
+const BARE_TOOL_FIELDS = new Set([
+  'id', 'index', 'type', 'name', 'tool', 'function', 'arguments', 'args', 'params', 'parameters', 'input',
+  'tool_call_id', 'toolCallId', 'toolName', 'toolParams',
+])
+
+/** 两种工具协议都只接受对象参数。字符串须能完整解析，不能把损坏的参数补成空对象。 */
+function toolArguments(raw: unknown): string | undefined {
+  let value = raw
+  if (typeof raw === 'string') {
+    try {
+      value = JSON.parse(raw)
+    } catch {
+      return undefined
+    }
+  }
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) return undefined
+  return typeof raw === 'string' ? raw : JSON.stringify(value)
+}
+
+/** undefined 表示普通正文，空数组表示已识别工具提案但没有可交付的调用。 */
 function extractToolCallsFromReply(
   text: string,
-  nativeUses: ReadonlyArray<{ id: string; name: string; params: string }>,
+  nativeUses: ReadonlyArray<{ id: string; name: string; params: unknown }>,
   tools: readonly CatPawTool[],
-): ParsedToolCall[] {
-  if (tools.length === 0) return []
+): ParsedToolCall[] | undefined {
+  if (tools.length === 0) return undefined
   const fromNative: ParsedToolCall[] = []
   for (const u of nativeUses) {
     const name = resolveCatPawToolName(u.name, tools)
     if (name === undefined) continue
-    let argsObj: unknown
-    try {
-      argsObj = JSON.parse(u.params)
-    } catch {
-      argsObj = repairControlCharsInJson(u.params)
-    }
-    if (argsObj === null || typeof argsObj !== 'object') continue
+    const args = toolArguments(u.params)
+    if (args === undefined) continue
     fromNative.push({
       id: u.id || `call_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`,
       type: 'function',
-      function: { name, arguments: JSON.stringify(argsObj) },
+      function: { name, arguments: args },
     })
   }
   if (fromNative.length > 0) return fromNative
 
-  const whole = text.trim()
-  if (whole === '') return []
-  const fenced = /^```(?:json)?\s*([\s\S]*?)\s*```$/i.exec(whole)
-  const candidate = fenced !== null ? fenced[1]!.trim() : whole
-  if (!candidate.startsWith('{') && !candidate.startsWith('[')) return []
-  let parsed: unknown = null
-  try {
-    parsed = JSON.parse(candidate)
-  } catch {
-    parsed = repairControlCharsInJson(candidate)
+  let candidate = text.trim()
+  let unclosed = false
+  if (candidate.startsWith('```')) {
+    candidate = candidate.replace(/^```(?:json)?\s*/i, '')
+    const close = /^[ \t]*```|```$/m.exec(candidate)
+    if (close === null) {
+      unclosed = true
+    } else {
+      // 第一个代码块之后仍有说明或其他代码块，整段都是正文。
+      if (candidate.slice(close.index + close[0].length).trim() !== '') return undefined
+      candidate = candidate.slice(0, close.index).trim()
+    }
   }
-  if (parsed === null || typeof parsed !== 'object') return []
+  if (!candidate.startsWith('{') && !candidate.startsWith('[')) return undefined
+  let parsed: unknown = null
+  if (!unclosed) {
+    try {
+      parsed = JSON.parse(candidate)
+    } catch {
+      parsed = repairControlCharsInJson(candidate)
+    }
+  }
+  if (parsed === null || typeof parsed !== 'object') {
+    // 未闭合围栏和损坏的 JSON 只识别协议标记，不执行其中的提案。
+    const toolShell = candidate.startsWith('{')
+      ? /"tool_(?:calls|uses)"\s*:\s*\[/.test(candidate)
+      : /"function"\s*:\s*\{/.test(candidate)
+    return toolShell ? [] : undefined
+  }
   const obj = parsed as Record<string, unknown>
   const items = Array.isArray(parsed)
     ? parsed
     : Array.isArray(obj['tool_calls'])
       ? obj['tool_calls']
-      : Array.isArray(obj['tool_uses'])
-        ? obj['tool_uses']
-        : []
+      : obj['tool_uses']
+  if (!Array.isArray(items)) return undefined
+  let toolFormat = !Array.isArray(parsed)
   const out: ParsedToolCall[] = []
   for (const item of items) {
     if (item === null || typeof item !== 'object') continue
     const rec = item as Record<string, unknown>
+    if (Array.isArray(parsed) && Object.keys(rec).some((key) => !BARE_TOOL_FIELDS.has(key))) return undefined
     const fn = rec['function'] !== null && typeof rec['function'] === 'object' ? (rec['function'] as Record<string, unknown>) : rec
     const rawName = typeof fn['name'] === 'string' ? fn['name'] : typeof rec['tool'] === 'string' ? rec['tool'] : ''
+    const rawArgs = Object.hasOwn(fn, 'arguments') ? fn['arguments']
+      : Object.hasOwn(rec, 'arguments') ? rec['arguments'] : rec['params']
+    // 路由数据也常含 name 和 params。裸数组须有工具专用字段或匹配已声明的调用。
+    if (fn !== rec || ['tool_call_id', 'toolCallId', 'toolName', 'toolParams'].some((key) => Object.hasOwn(rec, key))) {
+      toolFormat = true
+    }
+    if (rawName === '' || rawArgs === undefined) continue
     const resolved = resolveCatPawToolName(rawName, tools)
     if (resolved === undefined) continue
-    const rawArgs = fn['arguments'] ?? rec['arguments'] ?? rec['params'] ?? {}
-    const args = typeof rawArgs === 'string' ? rawArgs : JSON.stringify(rawArgs)
+    toolFormat = true
+    const args = toolArguments(rawArgs)
+    if (args === undefined) continue
     out.push({
       id: typeof rec['id'] === 'string' && rec['id'] !== '' ? rec['id'] : `call_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`,
       type: 'function',
       function: { name: resolved, arguments: args },
     })
   }
-  return out
+  return toolFormat ? out : undefined
 }
 
 function usageFromFrame(frame: Record<string, unknown>): Record<string, unknown> | undefined {
@@ -745,12 +787,13 @@ function stepRefused(step: string, status: number, text: string): ProviderError 
 
 type CatPawEvent =
   | { delta?: string; reasoningDelta?: string }
-  | { done: true; text: string; reasoning: string; toolUses: Array<{ id: string; name: string; params: string }>; usage?: Record<string, unknown> }
+  | { done: true; calls: ParsedToolCall[]; usage?: Record<string, unknown> }
 
 async function* runConversation(
   token: string,
   modelType: number,
   prompt: string,
+  tools: readonly CatPawTool[],
   signal: AbortSignal,
 ): AsyncGenerator<CatPawEvent> {
   const convId = crypto.randomUUID()
@@ -828,40 +871,40 @@ async function* runConversation(
   const reader = r3.body.getReader()
   const decoder = new TextDecoder()
   let buffered = ''
-  let prevText = ''
-  let prevReasoning = ''
-  let finalText = ''
-  let finalReasoning = ''
+  let sentText = ''
+  let sentReasoning = ''
+  let latestText: string | undefined
+  let holdingToolText = false
+  let pendingBalanceHint = false
+  let latestReasoning = ''
+  const takeReasoningDelta = (): string => {
+    if (latestReasoning === sentReasoning || (sentReasoning === '' && latestReasoning.trim() === '')) return ''
+    const delta = latestReasoning.slice(sentReasoning.length)
+    sentReasoning = latestReasoning
+    return delta
+  }
   let finalUsage: Record<string, unknown> | undefined
-  let frameCount = 0
-  const toolUses = new Map<string, { id: string; name: string; params: string }>()
+  const toolUses = new Map<string, { id: string; name: string; params: unknown }>()
 
   try {
-    for (;;) {
+    readStream: for (;;) {
       const { done, value } = await reader.read()
-      if (done) break
-      buffered += decoder.decode(value, { stream: true })
+      buffered += done ? decoder.decode() : decoder.decode(value, { stream: true })
       const lines = buffered.split('\n')
-      buffered = lines.pop() ?? ''
+      // 只在还有下一块时保留半行，流结束时照常解析没有换行的末帧。
+      buffered = done ? '' : lines.pop() ?? ''
       for (const rawLine of lines) {
         const line = rawLine.replace(/\r$/, '')
         if (!line.startsWith('data:')) continue
         const data = line.slice(5).trim()
-        if (data === '[DONE]') {
-          if (finalText.length > prevText.length && finalText.startsWith(prevText)) {
-            yield { delta: finalText.slice(prevText.length) }
-            prevText = finalText
-          }
-          yield { done: true, text: finalText, reasoning: finalReasoning, toolUses: [...toolUses.values()], usage: finalUsage }
-          return
-        }
+        if (data === '[DONE]') break readStream
         let frame: Record<string, unknown>
         try {
           frame = JSON.parse(data) as Record<string, unknown>
         } catch {
           continue
         }
-        frameCount += 1
+        if (frame === null || typeof frame !== 'object' || Array.isArray(frame)) continue
         const u = usageFromFrame(frame)
         if (u !== undefined) finalUsage = u
         if (frame['error'] !== undefined && frame['error'] !== null) {
@@ -875,7 +918,7 @@ async function* runConversation(
           })
         }
         const msg = frame['message'] as Record<string, unknown> | undefined
-        if (msg === undefined || !Array.isArray(msg['content'])) continue
+        if (msg == null || !Array.isArray(msg['content'])) continue
         const modelless = msg['model'] == null && msg['modelDisplayName'] == null
         for (const rawBlock of msg['content']) {
           if (rawBlock === null || typeof rawBlock !== 'object') continue
@@ -885,41 +928,64 @@ async function* runConversation(
             toolUses.set(key, {
               id: String(c['toolCallId'] ?? ''),
               name: String(c['toolName'] ?? ''),
-              params: typeof c['toolParams'] === 'string' ? c['toolParams'] : JSON.stringify(c['toolParams'] ?? {}),
+              params: c['toolParams'],
             })
             continue
           }
           if (c['type'] !== 'text') continue
-          const curText = typeof c['text'] === 'string' ? c['text'] : ''
-          if (prevText === '' && modelless) {
-            const head = curText.trimStart()
-            if (head.startsWith(QUOTA_GATE)) throw stepRefused('turn', 402, curText)
-            if (head !== '' && QUOTA_GATE.startsWith(head)) {
-              finalText = curText
-              continue
+          const curText = c['text']
+          const curReasoning = c['reasoningContent']
+          // SSE 增量无法撤回。缺字段表示本帧未更新该通道，显式空串则是一次清空。
+          if ((typeof curText === 'string' && !curText.startsWith(sentText))
+            || (typeof curReasoning === 'string' && !curReasoning.startsWith(sentReasoning))) {
+            throw new ProviderError({ provider: CATPAW_PROVIDER_ID, httpStatus: 502, message: '妙手 SSE 改写了已发送的正文或推理' })
+          }
+          if (typeof curReasoning === 'string') latestReasoning = curReasoning
+          if (typeof curText === 'string') {
+            latestText = curText
+            let ready = sentText !== ''
+            if (!ready) {
+              const head = curText.trimStart()
+              if (modelless && head.startsWith(QUOTA_GATE)) throw stepRefused('turn', 402, curText)
+              // 提示尚未收全时暂缓同块和后续独立推理。正文排除余额提示后先补发推理。
+              if (modelless && (head !== '' || pendingBalanceHint) && QUOTA_GATE.startsWith(head)) {
+                pendingBalanceHint = true
+                continue
+              }
+              if (pendingBalanceHint) {
+                pendingBalanceHint = false
+                const reasoningDelta = takeReasoningDelta()
+                if (reasoningDelta) yield { reasoningDelta }
+              }
+              // 工具提案可能改写为正文或被清空。首次命中后只保留最新快照，结束时再决定交付内容。
+              if (tools.length > 0 && (head.startsWith('{') || head.startsWith('[') || head.startsWith('`'))) {
+                holdingToolText = true
+              }
+              ready = !holdingToolText && head !== ''
+            }
+            if (ready && curText !== sentText) {
+              yield { delta: curText.slice(sentText.length) }
+              sentText = curText
             }
           }
-          if (curText.length > prevText.length) {
-            yield { delta: curText.slice(prevText.length) }
-            prevText = curText
+          if (!pendingBalanceHint && typeof curReasoning === 'string') {
+            const reasoningDelta = takeReasoningDelta()
+            if (reasoningDelta) yield { reasoningDelta }
           }
-          finalText = curText
-          const curReasoning = typeof c['reasoningContent'] === 'string' ? c['reasoningContent'] : ''
-          if (curReasoning.length > prevReasoning.length) {
-            yield { reasoningDelta: curReasoning.slice(prevReasoning.length) }
-            prevReasoning = curReasoning
-          }
-          finalReasoning = curReasoning
         }
       }
+      if (done) break
     }
-    if (finalText === '' && frameCount === 0) {
+    // EOF 与 [DONE] 共用收尾逻辑。用量、空消息和无法交付的工具块均不能证明已有输出。
+    const reasoningDelta = takeReasoningDelta()
+    if (reasoningDelta) yield { reasoningDelta }
+    const calls = extractToolCallsFromReply(latestText ?? '', [...toolUses.values()], tools)
+    if (calls === undefined && sentText === '' && latestText?.trim()) {
+      yield { delta: latestText }
+    } else if (sentText === '' && sentReasoning === '' && !calls?.length) {
       throw new ProviderError({ provider: CATPAW_PROVIDER_ID, httpStatus: 502, retryable: true, message: '妙手 SSE 流结束但未收到任何帧' })
     }
-    if (finalText.length > prevText.length && finalText.startsWith(prevText)) {
-      yield { delta: finalText.slice(prevText.length) }
-    }
-    yield { done: true, text: finalText, reasoning: finalReasoning, toolUses: [...toolUses.values()], usage: finalUsage }
+    yield { done: true, calls: calls ?? [], usage: finalUsage }
   } finally {
     await reader.cancel().catch(() => {})
     reader.releaseLock()
@@ -956,7 +1022,7 @@ export async function chat(credential: ProviderCredential, request: ChatRequest)
   const streamAbort = new AbortController()
   const signal = AbortSignal.any([request.signal, streamAbort.signal, AbortSignal.timeout(CHAT_TIMEOUT_MS)])
 
-  const iter = runConversation(credential.accessToken, modelType, prompt, signal)[Symbol.asyncIterator]()
+  const iter = runConversation(credential.accessToken, modelType, prompt, tools, signal)[Symbol.asyncIterator]()
   let first: IteratorResult<CatPawEvent>
   try {
     first = await iter.next()
@@ -990,37 +1056,19 @@ export async function chat(credential: ProviderCredential, request: ChatRequest)
       ),
     )
 
-  const wantsTools = tools.length > 0
   const stream = new ReadableStream<Uint8Array>({
     async start(controller) {
-      let fullText = ''
-      let nativeUses: Array<{ id: string; name: string; params: string }> = []
+      let calls: ParsedToolCall[] = []
       let usage: Record<string, unknown> | undefined
-      let held = ''
-      let streamingProse = !wantsTools
 
       const handleEvent = (ev: CatPawEvent): void => {
         if ('done' in ev) {
-          fullText = ev.text
-          nativeUses = ev.toolUses
+          calls = ev.calls
           usage = ev.usage
           return
         }
         if (ev.reasoningDelta) controller.enqueue(emit({ reasoning_content: ev.reasoningDelta }))
-        if (ev.delta) {
-          fullText += ev.delta
-          if (streamingProse) {
-            controller.enqueue(emit({ content: ev.delta }))
-          } else {
-            held += ev.delta
-            const trimmed = held.trimStart()
-            if (trimmed !== '' && !trimmed.startsWith('{') && !trimmed.startsWith('```') && !trimmed.startsWith('[')) {
-              streamingProse = true
-              controller.enqueue(emit({ content: held }))
-              held = ''
-            }
-          }
-        }
+        if (ev.delta) controller.enqueue(emit({ content: ev.delta }))
       }
 
       try {
@@ -1033,7 +1081,6 @@ export async function chat(credential: ProviderCredential, request: ChatRequest)
             handleEvent(next.value)
           }
         }
-        const calls = wantsTools ? extractToolCallsFromReply(fullText, nativeUses, tools) : []
         if (calls.length > 0) {
           calls.forEach((call, index) => {
             controller.enqueue(
@@ -1051,7 +1098,6 @@ export async function chat(credential: ProviderCredential, request: ChatRequest)
           })
           controller.enqueue(emit({}, 'tool_calls', usage))
         } else {
-          if (held !== '') controller.enqueue(emit({ content: held }))
           controller.enqueue(emit({}, 'stop', usage))
         }
         controller.enqueue(encoder.encode('data: [DONE]\n\n'))

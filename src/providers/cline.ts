@@ -847,6 +847,7 @@ async function listModels(credential: ProviderCredential, signal: AbortSignal): 
         signal: AbortSignal.any([signal, AbortSignal.timeout(MODELS_TIMEOUT_MS)]),
       })
       if (!res.ok) {
+        await res.body?.cancel().catch(() => {})
         failures.push(`recommended-models http=${res.status}`)
         return { free: [], recommended: [], clinePass: [] }
       }
@@ -865,6 +866,7 @@ async function listModels(credential: ProviderCredential, signal: AbortSignal): 
         signal: AbortSignal.any([signal, AbortSignal.timeout(MODELS_TIMEOUT_MS)]),
       })
       if (!res.ok) {
+        await res.body?.cancel().catch(() => {})
         failures.push(`models http=${res.status}`)
         return []
       }
