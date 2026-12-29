@@ -31,8 +31,16 @@
 import { BodyTooLargeError, readJsonCapped } from './body.js'
 import {
   aggregateSse,
+  cachedInputTokenCount,
+  cacheWriteTokenCount,
+  createToolCallReader,
   findErrorFrameInRaw,
+  finiteCount,
+  inputIncludesCache,
+  inputTokenCount,
   isEmptyAssistantTurn,
+  mergeUsageObjects,
+  outputTokenCount,
   sseHeaders,
   type AggregatedCompletion,
 } from './stream.js'
@@ -766,48 +774,22 @@ export function toAnthropicUsage(raw: unknown): Record<string, unknown> {
   if (!isObject(raw)) {
     return { input_tokens: 0, output_tokens: 0 }
   }
-  const prompt = typeof raw.prompt_tokens === 'number' && Number.isFinite(raw.prompt_tokens)
-    ? raw.prompt_tokens
-    : typeof raw.input_tokens === 'number' && Number.isFinite(raw.input_tokens)
-      ? raw.input_tokens
-      : 0
-  const completion = typeof raw.completion_tokens === 'number' && Number.isFinite(raw.completion_tokens)
-    ? raw.completion_tokens
-    : typeof raw.output_tokens === 'number' && Number.isFinite(raw.output_tokens)
-      ? raw.output_tokens
-      : 0
+  const prompt = inputTokenCount(raw) ?? 0
+  const completion = outputTokenCount(raw) ?? 0
 
-  const promptDetails = isObject(raw.prompt_tokens_details) ? raw.prompt_tokens_details : undefined
-  const cacheReadRaw =
-    typeof raw.cache_read_input_tokens === 'number'
-      ? raw.cache_read_input_tokens
-      : typeof raw.prompt_cache_hit_tokens === 'number'
-        ? raw.prompt_cache_hit_tokens
-        : promptDetails !== undefined && typeof promptDetails.cached_tokens === 'number'
-          ? promptDetails.cached_tokens
-          : undefined
-  const cacheWriteRaw =
-    typeof raw.cache_creation_input_tokens === 'number'
-      ? raw.cache_creation_input_tokens
-      : typeof raw.prompt_cache_write_tokens === 'number'
-        ? raw.prompt_cache_write_tokens
-        : undefined
-
-  const cacheRead = typeof cacheReadRaw === 'number' && cacheReadRaw > 0 ? cacheReadRaw : 0
-  const cacheWrite = typeof cacheWriteRaw === 'number' && cacheWriteRaw > 0 ? cacheWriteRaw : 0
-  // 若入参已是纯 input_tokens（无 prompt_tokens），不再重复扣减
-  const inputTokens = typeof raw.prompt_tokens === 'number'
-    ? Math.max(0, prompt - cacheRead - cacheWrite)
-    : Math.max(0, prompt)
+  const cacheRead = Math.max(0, cachedInputTokenCount(raw) ?? 0)
+  const cacheWrite = Math.max(0, cacheWriteTokenCount(raw) ?? 0)
+  // Responses 的 input_tokens 含明细中的缓存，Anthropic 原生 input_tokens 已单列缓存。
+  const inputTokens = Math.max(0, inputIncludesCache(raw) ? prompt - cacheRead - cacheWrite : prompt)
 
   const usage: Record<string, unknown> = {
     input_tokens: inputTokens,
     output_tokens: Math.max(0, completion),
   }
-  if (cacheRead > 0 || typeof raw.cache_read_input_tokens === 'number') {
+  if (cacheRead > 0 || finiteCount(raw.cache_read_input_tokens) !== undefined) {
     usage.cache_read_input_tokens = cacheRead
   }
-  if (cacheWrite > 0 || typeof raw.cache_creation_input_tokens === 'number') {
+  if (cacheWrite > 0 || finiteCount(raw.cache_creation_input_tokens) !== undefined) {
     usage.cache_creation_input_tokens = cacheWrite
   }
   return usage
@@ -853,10 +835,10 @@ export function toAnthropicMessage(
 
   if (isObject(message?.function_call)) {
     const legacyName = nonEmptyString(message.function_call.name)
-    if (legacyName !== undefined) {
+    if (legacyName?.trim()) {
       toolBlocks.push({
         type: 'tool_use',
-        id: hexId('toolu'),
+        id: nonEmptyString(message.function_call.id) ?? hexId('toolu'),
         name: legacyName,
         input: parseToolUseInput(message.function_call.arguments),
       })
@@ -867,7 +849,7 @@ export function toAnthropicMessage(
     if (!isObject(call)) continue
     const fn = isObject(call.function) ? call.function : {}
     const name = nonEmptyString(fn.name)
-    if (name === undefined) continue
+    if (!name?.trim()) continue
     toolBlocks.push({
       type: 'tool_use',
       id: nonEmptyString(call.id) ?? hexId('toolu'),
@@ -898,13 +880,37 @@ export function toAnthropicMessage(
 // ─────────────────────────── 流式 SSE 转换 ───────────────────────────
 
 interface StreamToolAccumulator {
-  index: number
   blockIndex: number
   id: string
   name: string
   pendingArgs: string
-  opened: boolean
-  closed: boolean
+  depth: number
+  quoted: boolean
+  escaped: boolean
+  state: 'start' | 'object' | 'complete' | 'deferred' | 'closed'
+}
+
+/** 仅单个对象允许提前让出块。数组、其他根值和粘连的多个对象都保留到流收尾。 */
+function trackToolInput(acc: StreamToolAccumulator, args: string): void {
+  if (acc.state === 'deferred') return
+  for (let i = 0; i < args.length; i++) {
+    const ch = args[i]
+    if (acc.state === 'start' || acc.state === 'complete') {
+      if (ch === ' ' || ch === '\n' || ch === '\r' || ch === '\t') continue
+      if (acc.state === 'complete' || ch !== '{') {
+        acc.state = 'deferred'
+        return
+      }
+      acc.state = 'object'
+    }
+    if (acc.escaped) acc.escaped = false
+    else if (acc.quoted && ch === '\\') acc.escaped = true
+    else if (ch === '"') acc.quoted = !acc.quoted
+    else if (!acc.quoted && ch === '{') acc.depth++
+    else if (!acc.quoted && ch === '}' && --acc.depth === 0) {
+      acc.state = 'complete'
+    }
+  }
 }
 
 const encoder = new TextEncoder()
@@ -922,7 +928,7 @@ export function toAnthropicSse(
 ): ReadableStream<Uint8Array> {
   let started = false
   let finished = false
-  let failed = false
+  let failure: string | undefined
   let messageId = formatMessageId(fallbackId)
   let currentModel = model
   let finishReason: string | null = null
@@ -932,7 +938,11 @@ export function toAnthropicSse(
   let thinkingBlockIndex: number | undefined
   let textBlockIndex: number | undefined
   const tools = new Map<number, StreamToolAccumulator>()
-  const toolOrder: number[] = []
+  const readToolCalls = createToolCallReader()
+  // 工具未闭合时，后续工具与文本按到达顺序排队。
+  const blocks: Array<StreamToolAccumulator | { reasoning: string; text: string }> = []
+  let head = 0
+  let hasToolCalls = false
 
   const emitEvent = (event: string, payload: Record<string, unknown>): string =>
     `event: ${event}\ndata: ${JSON.stringify({ type: event, ...payload })}\n\n`
@@ -976,22 +986,10 @@ export function toAnthropicSse(
     return [emitEvent('content_block_stop', { index: idx })]
   }
 
-  const closeOpenTools = (): string[] => {
-    const out: string[] = []
-    for (const tcIdx of toolOrder) {
-      const acc = tools.get(tcIdx)
-      if (acc === undefined || !acc.opened || acc.closed) continue
-      acc.closed = true
-      out.push(emitEvent('content_block_stop', { index: acc.blockIndex }))
-    }
-    return out
-  }
-
   const openThinking = (): string[] => {
     if (thinkingBlockIndex !== undefined) return []
     const out: string[] = []
     out.push(...closeText())
-    out.push(...closeOpenTools())
     const idx = nextBlockIndex++
     thinkingBlockIndex = idx
     out.push(
@@ -1007,7 +1005,6 @@ export function toAnthropicSse(
     if (textBlockIndex !== undefined) return []
     const out: string[] = []
     out.push(...closeThinking())
-    out.push(...closeOpenTools())
     const idx = nextBlockIndex++
     textBlockIndex = idx
     out.push(
@@ -1020,20 +1017,9 @@ export function toAnthropicSse(
   }
 
   const openTool = (acc: StreamToolAccumulator): string[] => {
-    if (acc.opened) return []
     const out: string[] = []
     out.push(...closeThinking())
     out.push(...closeText())
-    // 若前一个不同槽位的工具块仍开着，先将其闭合，保证块序单调闭合不交叠
-    for (const prevIdx of toolOrder) {
-      if (prevIdx === acc.index) continue
-      const prev = tools.get(prevIdx)
-      if (prev !== undefined && prev.opened && !prev.closed) {
-        prev.closed = true
-        out.push(emitEvent('content_block_stop', { index: prev.blockIndex }))
-      }
-    }
-    acc.opened = true
     acc.blockIndex = nextBlockIndex++
     if (acc.id === '') acc.id = hexId('toolu')
     out.push(
@@ -1059,12 +1045,8 @@ export function toAnthropicSse(
     return out
   }
 
-  const applyCarrier = (carrier: Record<string, unknown>): string[] => {
+  const emitText = (reasoning: string, text: string): string[] => {
     const out: string[] = []
-
-    const reasoning = typeof carrier.reasoning_content === 'string' && carrier.reasoning_content !== ''
-      ? carrier.reasoning_content
-      : (typeof carrier.reasoning === 'string' ? carrier.reasoning : '')
     if (reasoning !== '') {
       out.push(...openThinking())
       if (thinkingBlockIndex !== undefined) {
@@ -1077,9 +1059,6 @@ export function toAnthropicSse(
       }
     }
 
-    const rawText = typeof carrier.content === 'string' ? carrier.content : ''
-    const refusal = typeof carrier.refusal === 'string' ? carrier.refusal : ''
-    const text = rawText !== '' ? rawText : refusal
     if (text !== '') {
       out.push(...openText())
       if (textBlockIndex !== undefined) {
@@ -1091,39 +1070,89 @@ export function toAnthropicSse(
         )
       }
     }
+    return out
+  }
 
-    if (Array.isArray(carrier.tool_calls)) {
-      for (const rawTc of carrier.tool_calls) {
-        if (!isObject(rawTc)) continue
-        const tcIdx = typeof rawTc.index === 'number' ? rawTc.index : 0
+  const drainBlocks = (out: string[], final = false): void => {
+    while (head < blocks.length) {
+      const block = blocks[head]!
+      if ('text' in block) {
+        out.push(...emitText(block.reasoning, block.text))
+      } else {
+        // 上游已失败，不再新开残缺工具块，队列中的正文和思考仍要送达。
+        if (failure !== undefined && block.blockIndex < 0 && block.state !== 'complete') {
+          head++
+          continue
+        }
+        if (block.blockIndex < 0) out.push(...openTool(block))
+        // 对象闭合仅表示可以切换块。没有后续块时仍接受同一槽位的新分片。
+        if (!final && (block.state !== 'complete' || head + 1 === blocks.length)) return
+        block.state = 'closed'
+        out.push(emitEvent('content_block_stop', { index: block.blockIndex }))
+      }
+      head++
+    }
+    blocks.length = 0
+    head = 0
+  }
+
+  const failStream = (message: string, out: string[] = []): string[] => {
+    if (finished || failure !== undefined) return out
+    failure = message
+    drainBlocks(out, true)
+    out.push(...closeThinking(), ...closeText())
+    out.push(emitEvent('error', { error: { type: 'api_error', message } }))
+    return out
+  }
+
+  const applyCarrier = (carrier: Record<string, unknown>): string[] => {
+    const reasoning = typeof carrier.reasoning_content === 'string' && carrier.reasoning_content !== ''
+      ? carrier.reasoning_content
+      : (typeof carrier.reasoning === 'string' ? carrier.reasoning : '')
+    const rawText = typeof carrier.content === 'string' ? carrier.content : ''
+    const refusal = typeof carrier.refusal === 'string' ? carrier.refusal : ''
+    const text = rawText !== '' ? rawText : refusal
+    const last = blocks.at(-1)
+    const out = last === undefined ? emitText(reasoning, text) : []
+    if (last !== undefined && (reasoning !== '' || text !== '')) {
+      // 合并连续分片，正文后再次出现思考时另起一块，保持输出次序。
+      if ('text' in last && (last.text === '' || reasoning === '')) {
+        last.reasoning += reasoning
+        last.text += text
+      } else {
+        blocks.push({ reasoning, text })
+      }
+    }
+
+    const toolCalls = readToolCalls(carrier)
+    if (toolCalls !== undefined) {
+      for (const { index: tcIdx, id, name, args } of toolCalls) {
         let acc = tools.get(tcIdx)
         if (acc === undefined) {
           acc = {
-            index: tcIdx,
             blockIndex: -1,
-            id: '',
-            name: '',
+            id: id ?? '',
+            name,
             pendingArgs: '',
-            opened: false,
-            closed: false,
+            depth: 0,
+            quoted: false,
+            escaped: false,
+            state: 'start',
           }
           tools.set(tcIdx, acc)
-          toolOrder.push(tcIdx)
+          hasToolCalls = true
+          blocks.push(acc)
         }
-        const id = nonEmptyString(rawTc.id)
-        if (id !== undefined) acc.id = id
-        const fn = isObject(rawTc.function) ? rawTc.function : undefined
-        const name = fn !== undefined ? nonEmptyString(fn.name) : undefined
-        if (name !== undefined) acc.name = name
-        const args = fn !== undefined && typeof fn.arguments === 'string' ? fn.arguments : ''
-
-        if (!acc.opened) {
-          if (args !== '') acc.pendingArgs += args
-          // 工具名尚未到达时暂缓开块（防止发出 name:"" 的非法 tool_use 块）
-          if (acc.name !== '') {
-            out.push(...openTool(acc))
-          }
-        } else if (!acc.closed && args !== '') {
+        if (id !== undefined && acc.id === '') acc.id = id
+        if (args === '') continue
+        if (acc.state === 'closed') {
+          if (args.trim() !== '') return failStream(`工具块 ${acc.blockIndex} 已关闭，仍收到参数分片`, out)
+          continue
+        }
+        trackToolInput(acc, args)
+        if (acc.blockIndex < 0) {
+          acc.pendingArgs += args
+        } else {
           out.push(
             emitEvent('content_block_delta', {
               index: acc.blockIndex,
@@ -1134,35 +1163,24 @@ export function toAnthropicSse(
       }
     }
 
+    if (blocks.length > 0) drainBlocks(out)
     return out
   }
 
   const finalizeStream = (): string[] => {
-    if (finished || failed) return []
+    if (finished || failure !== undefined) return []
     finished = true
     const out: string[] = []
     out.push(...ensureMessageStart())
+
+    drainBlocks(out, true)
     out.push(...closeThinking())
     out.push(...closeText())
-
-    let validToolCount = 0
-    for (const tcIdx of toolOrder) {
-      const acc = tools.get(tcIdx)
-      if (acc === undefined || acc.name === '') continue
-      validToolCount += 1
-      if (!acc.opened) {
-        out.push(...openTool(acc))
-      }
-      if (!acc.closed) {
-        acc.closed = true
-        out.push(emitEvent('content_block_stop', { index: acc.blockIndex }))
-      }
-    }
 
     out.push(
       emitEvent('message_delta', {
         delta: {
-          stop_reason: toAnthropicStopReason(finishReason, validToolCount > 0),
+          stop_reason: toAnthropicStopReason(finishReason, hasToolCalls),
           stop_sequence: null,
         },
         usage: toAnthropicUsage(latestUsage),
@@ -1179,7 +1197,9 @@ export function toAnthropicSse(
   return new ReadableStream<Uint8Array>({
     start(controller) {
       // 注释只用于保活，不触发 Anthropic 状态机
-      parser = new SseParser((line) => controller.enqueue(encoder.encode(`${line}\n\n`)))
+      parser = new SseParser((line) => {
+        if (failure === undefined) controller.enqueue(encoder.encode(`${line}\n\n`))
+      })
       reader = new StreamReader(upstreamBody)
     },
     async pull(controller) {
@@ -1188,26 +1208,19 @@ export function toAnthropicSse(
       }
 
       const handleFrame = (frame: ChatFrame): void => {
-        if (finished || failed) return
+        if (finished || failure !== undefined) return
         if (frame.kind === 'done') {
           enqueueEvents(finalizeStream())
           return
         }
         if (frame.kind === 'error') {
-          failed = true
-          controller.enqueue(
-            encoder.encode(
-              emitEvent('error', {
-                error: { type: 'api_error', message: frame.error },
-              }),
-            ),
-          )
+          enqueueEvents(failStream(frame.error))
           return
         }
         const parsed = frame.chunk
         enqueueEvents(ensureMessageStart(parsed))
         if (isObject(parsed.usage)) {
-          latestUsage = parsed.usage
+          latestUsage = mergeUsageObjects(latestUsage, parsed.usage)
         }
         const choices = Array.isArray(parsed.choices) ? parsed.choices : []
         for (const rawChoice of choices) {
@@ -1223,17 +1236,22 @@ export function toAnthropicSse(
               : undefined
           if (carrier !== undefined) {
             enqueueEvents(applyCarrier(carrier))
+            if (failure !== undefined) return
           }
         }
       }
 
       try {
         while (await reader.readFrames(parser, handleFrame)) {
+          if (failure !== undefined) {
+            void cancelAfterError(reader, failure)
+            break
+          }
           const capacity = controller.desiredSize
           if (capacity === null || capacity <= 0) return
         }
         if (cancelled) return
-        if (!finished && !failed) {
+        if (!finished && failure === undefined) {
           enqueueEvents(finalizeStream())
         }
         try {
@@ -1245,16 +1263,7 @@ export function toAnthropicSse(
         await cancelAfterError(reader, err)
         if (!cancelled) {
           try {
-            controller.enqueue(
-              encoder.encode(
-                emitEvent('error', {
-                  error: {
-                    type: 'api_error',
-                    message: err instanceof Error ? err.message : String(err),
-                  },
-                }),
-              ),
-            )
+            enqueueEvents(failStream(err instanceof Error ? err.message : String(err)))
             controller.close()
           } catch {
             // 忽略

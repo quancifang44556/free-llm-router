@@ -294,12 +294,9 @@ export class StreamReader {
       const events = result.done ? parser.finish() : parser.push(result.value)
       for (const frame of chatFrames(events)) {
         consume(frame)
-        if (frame.kind === 'error') {
-          await cancelAfterError(this, frame.error)
-          return false
-        }
-        if (frame.kind === 'done') {
-          await this.cancel()
+        if (frame.kind !== 'chunk') {
+          // 终帧已交付，立即释放锁。tee 的取消可能要等另一分支，清理失败也不能改写终态。
+          void cancelAfterError(this, frame.kind === 'error' ? frame.error : undefined)
           return false
         }
       }

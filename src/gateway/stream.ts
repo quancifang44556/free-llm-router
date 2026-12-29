@@ -225,6 +225,7 @@ export function createFrameTranslator(): { translate: (rawData: string) => strin
   let learned: string | undefined
   // 正文头部重复回显 reasoning_content 剥离器（命中非回显正文首帧即切 pass，后续零 JSON.parse 开销）。
   const echoStripper = createReasoningEchoStripper()
+  const readToolCalls = createToolCallReader()
   let lastId = ''
   let lastCreated = 0
   let lastModel = ''
@@ -287,7 +288,7 @@ export function createFrameTranslator(): { translate: (rawData: string) => strin
 
       const finish = c['finish_reason']
       const hasFinish = finish !== null && finish !== undefined && finish !== ''
-      const hasTools = d !== undefined && hasFilledDeltaValue(d['tool_calls'])
+      const hasTools = d !== undefined && readToolCalls(d) !== undefined
       const hadContent = d !== undefined && typeof d['content'] === 'string' && d['content'] !== ''
 
       let said = hadContent ? echoStripper.push(d['content'] as string) : ''
@@ -695,6 +696,290 @@ export function normalizeToolCalls(toolCalls: unknown[]): void {
   }
 }
 
+interface ToolCallDelta {
+  legacy: boolean
+  /** 流内稳定槽位，后补索引不会改变它。 */
+  index: number
+  /** 建槽时的显式索引，仅用于非流式结果排序。 */
+  upstreamIndex?: number
+  id?: string
+  name: string
+  args: string
+}
+
+function nonBlankString(value: unknown): string | undefined {
+  return typeof value === 'string' && value.trim() !== '' ? value : undefined
+}
+
+function toolIndex(value: unknown): number | undefined {
+  return typeof value === 'number' && Number.isInteger(value) && value >= 0 ? value : undefined
+}
+
+interface ToolFragment {
+  id?: string
+  name?: string
+  args: string
+}
+
+interface ModernToolFragment extends ToolFragment {
+  pos: number
+  index?: number
+  slot?: number
+}
+
+function toolFragment(fn: Record<string, unknown> | undefined, id: unknown): ToolFragment {
+  return {
+    id: nonBlankString(id),
+    name: nonBlankString(fn?.name),
+    args: typeof fn?.arguments === 'string' ? fn.arguments : '',
+  }
+}
+
+/** 名称到达前按来源和槽位分别保存候选。同帧先看现代调用，首次有效名称确定整条流的来源。 */
+export function createToolCallReader() {
+  let source: 'modern' | 'legacy' | undefined
+  type Piece = { seq: number; text: string }
+  type Slot = {
+    id?: string
+    name?: string
+    pending?: Piece[]
+    upstreamIndex?: number
+    lastDeliveredArgSeq: number
+    jsonState?: 'string' | 'escape' | 'boundary'
+  }
+  const slots = new Map<number | 'legacy', Slot>()
+  let seq = 1
+  const byId = new Map<string, number>()
+  const byIndex = new Map<number, number>()
+  const byPos = new Map<number, number>()
+  const pendingIndexWhitespace = new Map<number, Piece[]>()
+  const unnamed = new Set<number>()
+  let activeSlot: number | undefined
+  let nextSlot = 0
+
+  // 两类暂存分片共用参数交付顺序。已错过原位置的分片只允许在结构边界补 JSON 空白。
+  const mergePending = (target: Slot, pieces: Piece[]) => {
+    for (const piece of pieces) {
+      if (piece.seq > target.lastDeliveredArgSeq || (target.jsonState === 'boundary' && !/[^ \t\r\n]/.test(piece.text))) {
+        (target.pending ??= []).push(piece)
+      }
+    }
+  }
+
+  const linkKnownIds = (items: ModernToolFragment[]): void => {
+    for (const { id, index } of items) {
+      if (!id || index === undefined) continue
+      const known = byId.get(id)
+      const from = byIndex.get(index)
+      if (known !== undefined && from !== undefined && known !== from) {
+        const target = slots.get(known)!, other = slots.get(from)!
+        if (other.name || other.id) continue
+        if (other.pending) mergePending(target, other.pending)
+        target.upstreamIndex ??= index
+        for (const [pos, slot] of byPos) if (slot === from) {
+          if ([...byPos.values()].includes(known)) byPos.delete(pos)
+          else byPos.set(pos, known)
+        }
+        if (activeSlot === from) activeSlot = known
+        unnamed.delete(from)
+        slots.delete(from)
+      }
+      if (known !== undefined) byIndex.set(index, known)
+    }
+  }
+
+  const bindIdentity = ({ id, index }: ModernToolFragment): number => {
+    let slot = id ? byId.get(id) : undefined
+    const indexed = index === undefined ? undefined : byIndex.get(index)
+    // 已有其他 ID 的槽位不能接收新 ID，也不能让新 ID 抢走原索引。
+    if (slot === undefined && indexed !== undefined && (!id || !slots.get(indexed)!.id)) slot = indexed
+    if (slot === undefined) {
+      slot = nextSlot++
+      slots.set(slot, { upstreamIndex: index, lastDeliveredArgSeq: 0 })
+      unnamed.add(slot)
+    }
+    if (id) {
+      byId.set(id, slot)
+      slots.get(slot)!.id ??= id
+    }
+    if (index !== undefined && (indexed === undefined || indexed === slot)) {
+      if (indexed === undefined) byIndex.set(index, slot)
+      const whitespace = pendingIndexWhitespace.get(index)
+      if (whitespace !== undefined) {
+        mergePending(slots.get(slot)!, whitespace)
+        pendingIndexWhitespace.delete(index)
+      }
+    }
+    return slot
+  }
+
+  const readSlot = (
+    key: number | 'legacy',
+    { id, name, args }: ToolFragment,
+    pos?: number,
+    index?: number,
+  ): ToolCallDelta | undefined => {
+    const order = pos === undefined ? seq++ : seq + pos
+    const slot: Slot = slots.get(key) ?? { upstreamIndex: index, lastDeliveredArgSeq: 0 }
+    // 现代调用已在整帧匹配时排除占位。旧式调用只跳过激活前的空白。
+    if (key === 'legacy' && !name && !id && (args === '' || (!slot.name && !slot.pending && args.trim() === ''))) return
+    slot.id ??= id
+    slot.name ??= name
+    if (key !== 'legacy') {
+      activeSlot = key
+      if (slot.name) unnamed.delete(key)
+      else unnamed.add(key)
+    }
+    if (!slot.name) {
+      if (args) (slot.pending ??= []).push({ seq: order, text: args })
+      slots.set(key, slot)
+      return
+    }
+
+    const legacy = key === 'legacy'
+    if (source === undefined) {
+      source = legacy ? 'legacy' : 'modern'
+      if (legacy) {
+        slots.clear()
+        byId.clear()
+        byIndex.clear()
+        byPos.clear()
+        pendingIndexWhitespace.clear()
+        unnamed.clear()
+      } else slots.delete('legacy')
+    }
+    if (args) slot.lastDeliveredArgSeq = order
+    if (slot.pending) {
+      slot.pending.sort((a, b) => a.seq - b.seq)
+      slot.lastDeliveredArgSeq = Math.max(slot.lastDeliveredArgSeq, slot.pending.at(-1)!.seq)
+      args = slot.pending.map((p) => p.text).join('') + args
+      slot.pending = undefined
+    }
+    // 只记跨片的字符串和转义状态，不缓存已交付的参数全文。
+    for (const ch of args) {
+      if (slot.jsonState === 'escape') slot.jsonState = 'string'
+      else if (ch === '"') slot.jsonState = slot.jsonState === 'string' ? undefined : 'string'
+      else if (slot.jsonState === 'string') {
+        if (ch === '\\') slot.jsonState = 'escape'
+      } else if (!' \t\r\n'.includes(ch)) slot.jsonState = '{[,:'.includes(ch) ? 'boundary' : undefined
+    }
+    const part = {
+      legacy, index: legacy ? 0 : key, upstreamIndex: slot.upstreamIndex,
+      id: slot.id, name: slot.name, args,
+    }
+    slots.set(key, slot)
+    return part
+  }
+
+  return (delta: Record<string, unknown>): ToolCallDelta[] | undefined => {
+    if (source !== 'legacy' && Array.isArray(delta.tool_calls) && delta.tool_calls.length > 0) {
+      const incoming: ModernToolFragment[] = []
+      for (const [pos, raw] of delta.tool_calls.entries()) {
+        if (!isRecord(raw)) continue
+        const { id, name, args } = toolFragment(isRecord(raw.function) ? raw.function : undefined, raw.id)
+        if (!id && !name && args === '') continue
+        incoming.push({ id, name, args, index: toolIndex(raw.index), pos })
+      }
+
+      // 1A. 只关联已有槽位。先由 ID 补索引，再由索引补 ID，最后补齐该 ID 的其他索引。
+      linkKnownIds(incoming)
+      for (const { id, index } of incoming) {
+        if (!id || index === undefined || byId.has(id)) continue
+        const known = byIndex.get(index)
+        if (known === undefined) continue
+        const slot = slots.get(known)!
+        if (slot.id) continue
+        slot.id = id
+        byId.set(id, known)
+      }
+      linkKnownIds(incoming)
+
+      // 1B. 双键项先绑定，单键项再复用。先登记候选，名称和参数仍按原序交付。
+      const distinctSlots = new Set<number>()
+      for (const item of incoming) {
+        if (item.id && item.index !== undefined) item.slot = bindIdentity(item)
+      }
+      for (const item of incoming) {
+        if (!item.id && item.index === undefined) continue
+        if (!item.id && !item.name && item.args.trim() === '') continue
+        item.slot ??= bindIdentity(item)
+        if (item.name) unnamed.delete(item.slot)
+        distinctSlots.add(item.slot)
+      }
+      // 整帧都未绑定的索引只暂存空白。同帧已有声明时，空白留在原位置交付。
+      const parts: ModernToolFragment[] = []
+      for (const item of incoming) {
+        if (item.slot === undefined && item.index !== undefined) {
+          item.slot = byIndex.get(item.index)
+          if (item.slot === undefined) {
+            const prior = pendingIndexWhitespace.get(item.index) ?? []
+            prior.push({ seq: seq + item.pos, text: item.args })
+            pendingIndexWhitespace.set(item.index, prior)
+            continue
+          }
+          distinctSlots.add(item.slot)
+        }
+        parts.push(item)
+      }
+      if (activeSlot === undefined && parts.every((p) => !p.id && !p.name && p.index === undefined && p.args.trim() === '')) {
+        parts.length = 0
+      }
+
+      // 2. 先用已有并行位置消歧，再将迟到名称配给唯一候选。
+      let compact: number[] | undefined
+      if (parts.length > 1 && parts.length <= byPos.size && parts.some((p) => p.slot === undefined && !byPos.has(p.pos))) {
+        const orderedSlots = [...byPos].sort(([a], [b]) => a - b).map(([, slot]) => slot)
+        if (parts.every((p) => p.slot === undefined || orderedSlots[p.pos] === p.slot)) compact = orderedSlots
+      }
+      const unmatchedNamed: ModernToolFragment[] = []
+      for (const item of parts) {
+        if (item.slot !== undefined) continue
+        const prior = parts.length > 1 ? compact?.[item.pos] ?? byPos.get(item.pos) : undefined
+        if (prior !== undefined && (!item.name || unnamed.delete(prior))) {
+          item.slot = prior
+          distinctSlots.add(prior)
+        } else if (item.name) unmatchedNamed.push(item)
+      }
+      const candidate = unnamed.size === 1 && unmatchedNamed.length === 1 ? unnamed.values().next().value : undefined
+      for (const item of unmatchedNamed) {
+        item.slot = candidate ?? nextSlot++
+        unnamed.delete(item.slot)
+        distinctSlots.add(item.slot)
+      }
+      // 纯参数（包括字符串内空白）优先接续本帧唯一工具，其次接续上一帧活动槽。
+      const fallback = distinctSlots.size === 1 ? distinctSlots.values().next().value : activeSlot
+      for (const item of parts) {
+        if (item.slot !== undefined) continue
+        item.slot = fallback ?? nextSlot++
+        distinctSlots.add(item.slot)
+      }
+
+      // 3. 只有不带索引、每槽一片的并行帧可以重排，其余帧只补每槽首个可用位置。
+      if (distinctSlots.size > 1) {
+        const reorder = distinctSlots.size === parts.length && parts.every((p) => p.index === undefined)
+        if (reorder) for (const [pos, slot] of byPos) if (distinctSlots.has(slot)) byPos.delete(pos)
+        const seen = new Set(byPos.values())
+        for (const { slot, pos } of parts) {
+          if (seen.has(slot!) || (!reorder && byPos.has(pos))) continue
+          byPos.set(pos, slot!)
+          seen.add(slot!)
+        }
+      }
+      const calls: ToolCallDelta[] = []
+      for (const item of parts) {
+        const part = readSlot(item.slot!, item, item.pos, item.index)
+        if (part !== undefined) calls.push(part)
+      }
+      seq += delta.tool_calls.length
+      if (calls.length > 0) return calls
+    }
+    if (source === 'modern' || !isRecord(delta.function_call)) return undefined
+    const fn = delta.function_call
+    const part = readSlot('legacy', toolFragment(fn, fn.id))
+    return part === undefined ? undefined : [part]
+  }
+}
+
 /** 生成一个错误帧（OpenAI 兼容形状），让客户端能看到失败原因。 */
 export function errorFrame(message: string): string {
   const payload = JSON.stringify({
@@ -799,7 +1084,7 @@ export interface AggregatedCompletion {
        * 旧式函数调用（`delta.function_call` 累积出来的）。
        * 同上：`isEmptyAssistantTurn` 已在判它，而生产者此前根本没有。
        */
-      function_call?: { name: string; arguments: string }
+      function_call?: { id?: string; name: string; arguments: string }
     }
     finish_reason: string | null
   }>
@@ -824,28 +1109,212 @@ export interface AggregatedCompletion {
  * ⚠️ 与流式路径的取舍不同：这里**必须缓冲**（非流式的语义就是「一次给完」）。
  * 故它只用于非流式请求；流式路径仍然逐帧透传（10ms CPU 纪律）。
  */
-function isPlainUsageObject(v: unknown): v is Record<string, unknown> {
+function isRecord(v: unknown): v is Record<string, unknown> {
   return v !== null && typeof v === 'object' && !Array.isArray(v)
 }
 
-/**
- * 多帧 `usage` 字段级浅合并：
- * 保留前帧已有的非空 `prompt_tokens`/`completion_tokens`/`input_tokens`/`output_tokens`/`credit`/`credits` 等字段，
- * 避免尾帧仅携带 `{ usage: { credit } }` 时把前一帧的 token 计数覆盖丢失。
- */
-function mergeUsageObjects(prev: unknown, next: unknown): unknown {
-  if (!isPlainUsageObject(next)) return prev !== undefined ? prev : next
-  const base: Record<string, unknown> = isPlainUsageObject(prev) ? { ...prev } : {}
-  for (const [key, value] of Object.entries(next)) {
+export function finiteCount(value: unknown): number | undefined {
+  return typeof value === 'number' && Number.isFinite(value) ? value : undefined
+}
+
+export function inputTokenCount(usage: Record<string, unknown>): number | undefined {
+  return finiteCount(usage.prompt_tokens) ?? finiteCount(usage.input_tokens)
+}
+
+export function outputTokenCount(usage: Record<string, unknown>): number | undefined {
+  return finiteCount(usage.completion_tokens) ?? finiteCount(usage.output_tokens)
+}
+
+const TOKEN_ALIASES = [['prompt_tokens', 'input_tokens'], ['completion_tokens', 'output_tokens']] as const
+const INPUT_DETAILS = ['prompt_tokens_details', 'input_tokens_details'] as const
+const DETAIL_ALIASES = [INPUT_DETAILS, ['completion_tokens_details', 'output_tokens_details']] as const
+const CACHE_DETAIL_FIELDS = ['cached_tokens', 'cache_read_tokens', 'cache_write_tokens', 'cache_creation_tokens']
+const CACHE_READ_FIELDS = ['prompt_cache_hit_tokens', 'cached_tokens', 'cache_read_input_tokens', 'cache_read_tokens']
+const CACHE_WRITE_FIELDS = ['cache_creation_input_tokens', 'prompt_cache_write_tokens', 'cache_write_tokens', 'cache_creation_tokens']
+export const INPUT_CACHE_FIELDS = [
+  ...INPUT_DETAILS, ...CACHE_READ_FIELDS, ...CACHE_WRITE_FIELDS, 'prompt_cache_miss_tokens', 'cache_creation',
+] as const
+
+function firstCount(data: unknown, fields: string[]): number | undefined {
+  if (!isRecord(data)) return undefined
+  for (const key of fields) {
+    const count = finiteCount(data[key])
+    if (count !== undefined) return count
+  }
+  return undefined
+}
+
+/** Chat 和 Responses 的输入包含缓存。空明细和音频明细不能改变原生输入口径。 */
+export function inputIncludesCache(usage: Record<string, unknown>): boolean {
+  return finiteCount(usage.prompt_tokens) !== undefined ||
+    INPUT_DETAILS.some((key) => firstCount(usage[key], CACHE_DETAIL_FIELDS) !== undefined)
+}
+
+function cacheCount(usage: Record<string, unknown>, fields: string[]): number | undefined {
+  return firstCount(usage.prompt_tokens_details, fields) ?? firstCount(usage.input_tokens_details, fields)
+    ?? firstCount(usage, fields)
+}
+
+export function cachedInputTokenCount(usage: Record<string, unknown>): number | undefined {
+  return cacheCount(usage, CACHE_READ_FIELDS)
+}
+
+export function cacheWriteTokenCount(usage: Record<string, unknown>): number | undefined {
+  return cacheCount(usage, CACHE_WRITE_FIELDS)
+}
+
+function hasNativeCache(usage: Record<string, unknown>): boolean {
+  return usage.cache_read_input_tokens !== undefined || usage.cache_creation_input_tokens !== undefined
+}
+
+/** 仅明确的输入快照可以切换缓存口径。两个参数均为归一化后的副本。 */
+export function alignInputUsage(base: Record<string, unknown>, patch: Record<string, unknown>): void {
+  const hadOpenAi = inputIncludesCache(base)
+  const native = base.input_tokens !== undefined && hasNativeCache(base) && !hadOpenAi
+  const nextOpenAi = inputTokenCount(patch) !== undefined && inputIncludesCache(patch)
+  const nextNative = !nextOpenAi && patch.input_tokens !== undefined && hasNativeCache(patch)
+  if (nextOpenAi || nextNative) {
+    if ((native && nextOpenAi) || (hadOpenAi && nextNative)) {
+      for (const key of INPUT_CACHE_FIELDS) delete base[key]
+    } else if (nextNative && !native) {
+      // 首次原生快照替换旧明细，保留可能先到的原生缓存计数。
+      for (const key of INPUT_DETAILS) delete base[key]
+    }
+    return
+  }
+
+  // 原生输入已扣缓存。补报的读写数转入原生字段，音频等互补明细仍留在原处。
+  const detailKey = patch.prompt_tokens_details !== undefined ? 'prompt_tokens_details' : 'input_tokens_details'
+  const details = patch[detailKey]
+  if (native && isRecord(details)) {
+    const read = firstCount(details, CACHE_READ_FIELDS)
+    const write = firstCount(details, CACHE_WRITE_FIELDS)
+    if (read !== undefined) patch.cache_read_input_tokens = read
+    if (write !== undefined) patch.cache_creation_input_tokens = write
+    for (const key of CACHE_READ_FIELDS) delete details[key]
+    for (const key of CACHE_WRITE_FIELDS) delete details[key]
+    if (Object.keys(details).length === 0) delete patch[detailKey]
+  }
+  // Chat 的顶层缓存可能在计数之后才到，裸计数始终沿用已确立的含缓存口径。
+  if (base.prompt_tokens !== undefined && patch.input_tokens !== undefined) {
+    patch.prompt_tokens = patch.input_tokens
+  }
+}
+
+export function reasoningTokenCount(usage: Record<string, unknown>): number | undefined {
+  const chat = usage.completion_tokens_details
+  const alt = usage.output_tokens_details
+  return finiteCount(usage.completion_thinking_tokens)
+    ?? (isRecord(chat) ? finiteCount(chat.reasoning_tokens) : undefined)
+    ?? (isRecord(alt) ? finiteCount(alt.reasoning_tokens) : undefined)
+}
+
+/** 同步已有的别名，保留上游向客户端提供的字段。 */
+export function syncUsageAliases(
+  out: Record<string, unknown>,
+  patch: Record<string, unknown>,
+  reasoning = reasoningTokenCount(patch),
+): void {
+  if (out.credits !== undefined || patch.credits !== undefined) out.credits = out.credit
+  const output = out.completion_tokens_details ?? out.output_tokens_details
+  if (reasoning !== undefined) {
+    if (out.completion_thinking_tokens !== undefined) out.completion_thinking_tokens = reasoning
+    if (isRecord(output) && output.reasoning_tokens !== undefined) output.reasoning_tokens = reasoning
+  }
+  const input = out.prompt_tokens_details ?? out.input_tokens_details
+  for (const fields of [CACHE_READ_FIELDS, CACHE_WRITE_FIELDS]) {
+    const count = cacheCount(patch, fields)
+    if (count === undefined) continue
+    for (const key of fields) {
+      if (out[key] !== undefined) out[key] = count
+      if (isRecord(input) && input[key] !== undefined) input[key] = count
+    }
+  }
+}
+
+/** 仅两侧计数齐全时重算总量，未知值和加法溢出都不能作为有效总量。 */
+export function sumTokenCounts(usage: Record<string, unknown>): number | undefined {
+  const input = inputTokenCount(usage)
+  const output = outputTokenCount(usage)
+  return input !== undefined && output !== undefined ? finiteCount(input + output) : undefined
+}
+
+export function updateUsageTotal(usage: Record<string, unknown>): void {
+  const total = sumTokenCounts(usage)
+  if (total === undefined) delete usage.total_tokens
+  else usage.total_tokens = total
+}
+
+function mergeDetails(previous: unknown, current: unknown): Record<string, unknown> {
+  const out = isRecord(previous) ? { ...previous } : {}
+  if (!isRecord(current)) return out
+  for (const [key, value] of Object.entries(current)) {
     if (value === undefined || value === null) continue
-    if (isPlainUsageObject(value) && isPlainUsageObject(base[key])) {
-      const nested: Record<string, unknown> = { ...(base[key] as Record<string, unknown>) }
-      for (const [nk, nv] of Object.entries(value)) {
-        if (nv !== undefined && nv !== null) nested[nk] = nv
-      }
-      base[key] = nested
-    } else {
-      base[key] = value
+    if ((typeof value === 'number' || key.endsWith('_tokens')) && finiteCount(value) === undefined) continue
+    out[key] = isRecord(value) ? mergeDetails(out[key], value) : value
+  }
+  return out
+}
+
+/** 单帧先消除别名冲突。双写时 Chat 字段优先，互补的明细子字段都保留。 */
+export function normalizeUsageAliases(raw: Record<string, unknown>): Record<string, unknown> {
+  const out = mergeDetails(undefined, raw)
+  const credit = finiteCount(raw.credit) ?? finiteCount(raw.credits)
+  if (credit === undefined) {
+    delete out.credit
+    delete out.credits
+  } else {
+    out.credit = credit
+    if (raw.credits !== undefined) out.credits = credit
+  }
+  for (const [chat, alt] of TOKEN_ALIASES) {
+    if (out[chat] !== undefined && out[alt] !== undefined) out[alt] = out[chat]
+  }
+  for (const [chat, alt] of DETAIL_ALIASES) {
+    if (!isRecord(out[chat])) delete out[chat]
+    if (!isRecord(out[alt])) delete out[alt]
+    if (out[chat] && out[alt]) {
+      out[chat] = mergeDetails(out[alt], out[chat])
+      delete out[alt]
+    }
+  }
+  return out
+}
+
+/**
+ * 段内按字段合并用量，后帧只更新明确上报的有效计数。
+ * 积分尾帧保留先前的输入、输出和推理明细。
+ */
+export function mergeUsageObjects(prev: unknown, next: Record<string, unknown>): Record<string, unknown>
+export function mergeUsageObjects(prev: unknown, next: unknown): unknown
+export function mergeUsageObjects(prev: unknown, next: unknown): unknown {
+  if (!isRecord(next)) return prev !== undefined ? prev : next
+  const patch = normalizeUsageAliases(next)
+  const base = isRecord(prev) ? normalizeUsageAliases(prev) : {}
+  alignInputUsage(base, patch)
+  for (const [chat, alt] of TOKEN_ALIASES) {
+    if (patch[chat] !== undefined || patch[alt] !== undefined) {
+      delete base[chat]
+      delete base[alt]
+    }
+  }
+  // 明细可独立分帧，切换字段名时先把旧明细移到新键，再逐字段覆盖。
+  for (const [chat, alt] of DETAIL_ALIASES) {
+    const key = patch[chat] !== undefined ? chat : alt
+    const other = key === chat ? alt : chat
+    if (patch[key] !== undefined && base[other] !== undefined) {
+      base[key] = base[other]
+      delete base[other]
+    }
+  }
+  for (const [key, value] of Object.entries(patch)) {
+    base[key] = isRecord(value) && isRecord(base[key]) ? mergeDetails(base[key], value) : value
+  }
+  syncUsageAliases(base, patch)
+  // 单帧保留原始口径。后续同值重报不能覆盖包含额外计费项的权威总量。
+  if (isRecord(prev) && patch.total_tokens === undefined) {
+    if (inputTokenCount(base) !== inputTokenCount(prev) || outputTokenCount(base) !== outputTokenCount(prev)) {
+      updateUsageTotal(base)
     }
   }
   return base
@@ -889,8 +1358,9 @@ export function aggregateSse(
    *
    * 同上：判据已在判它，生产者此前没有 ⇒ 纯 `function_call` 的响应同样被判空 ⇒ 502。
    */
-  let functionCall: { name: string; arguments: string } | undefined
-  const toolCalls: Array<Record<string, unknown>> = []
+  let functionCall: { id?: string; name: string; arguments: string } | undefined
+  const readToolCalls = createToolCallReader()
+  const toolsBySlot = new Map<number, { upstreamIndex?: number; id: string; function: { name: string; arguments: string } }>()
   const choice = result.choices[0]
   if (choice === undefined) return result
 
@@ -921,34 +1391,22 @@ export function aggregateSse(
         // ⚠️ `refusal` 也是**分片**到达的（拒答同样是逐 token 生成），必须拼接 ——
         // 只取最后一片会把拒答截成半句，客户端看到的是一句没说完的话。
         if (typeof d['refusal'] === 'string') refusal += d['refusal']
-        // 旧式 `function_call`：`name` 只在首片给全，`arguments` 是分片。
-        // ⇒ name 保留**首个非空值**、arguments 拼接。
-        //（若照 `tool_calls` 那样每片覆盖 name，遇到把 name 切开的 upstream 就只剩尾巴。）
-        const rawFunctionCall = d['function_call']
-        if (rawFunctionCall !== null && typeof rawFunctionCall === 'object') {
-          const fc = rawFunctionCall as Record<string, unknown>
-          functionCall ??= { name: '', arguments: '' }
-          if (functionCall.name === '' && typeof fc['name'] === 'string' && fc['name'] !== '') {
-            functionCall.name = fc['name']
-          }
-          if (typeof fc['arguments'] === 'string') functionCall.arguments += fc['arguments']
-        }
-        if (Array.isArray(d['tool_calls'])) {
-          // ⚠️ 工具调用的 arguments 是**分片**到达的，必须按 index 合并，
-          // 否则客户端拿到的是被截断的 JSON（无法解析）。
-          for (const tc of d['tool_calls']) {
-            if (tc === null || typeof tc !== 'object') continue
-            const t = tc as Record<string, unknown>
-            const idx = typeof t['index'] === 'number' ? t['index'] : toolCalls.length
-            const slot = (toolCalls[idx] ??= { index: idx, id: '', type: 'function', function: { name: '', arguments: '' } })
-            const fn = slot['function'] as Record<string, unknown>
-            if (typeof t['id'] === 'string' && t['id'] !== '') slot['id'] = t['id']
-            const tf = t['function']
-            if (tf !== null && typeof tf === 'object') {
-              const f = tf as Record<string, unknown>
-              if (typeof f['name'] === 'string' && f['name'] !== '') fn['name'] = f['name']
-              if (typeof f['arguments'] === 'string') fn['arguments'] = String(fn['arguments'] ?? '') + f['arguments']
+        const fragments = readToolCalls(d)
+        if (fragments !== undefined) {
+          for (const part of fragments) {
+            if (part.legacy) {
+              functionCall ??= { name: part.name, arguments: '' }
+              if (part.id) functionCall.id = part.id
+              functionCall.arguments += part.args
+              continue
             }
+            let slot = toolsBySlot.get(part.index)
+            if (slot === undefined) {
+              slot = { upstreamIndex: part.upstreamIndex, id: '', function: { name: part.name, arguments: '' } }
+              toolsBySlot.set(part.index, slot)
+            }
+            if (part.id) slot.id = part.id
+            slot.function.arguments += part.args
           }
         }
       }
@@ -959,6 +1417,13 @@ export function aggregateSse(
 
   choice.message.content = reasoning !== '' ? stripReasoningEchoPrefix(reasoning, content) : content
   if (reasoning !== '') choice.message.reasoning_content = reasoning
+  // 只为已命名的调用分配输出下标。上游下标可能不连续，直接写入数组会序列化出 null。
+  const entries = [...toolsBySlot.values()]
+  // 混有无索引工具时保留命名顺序，与两个流式转换器的开块次序一致。
+  if (entries.every((slot) => slot.upstreamIndex !== undefined)) {
+    entries.sort((a, b) => a.upstreamIndex! - b.upstreamIndex!)
+  }
+  const toolCalls = entries.map((slot, index) => ({ index, type: 'function', id: slot.id, function: slot.function }))
   if (toolCalls.length > 0) choice.message.tool_calls = toolCalls
   // ⚠️ 只在**真拿到值**时才挂字段（与 `normalizeFrame` 对 delta 的同一口径：
   // 「字段存在」本身就是客户端的判断依据，空值比没有更坏）。
@@ -968,9 +1433,7 @@ export function aggregateSse(
   // 挂上去会让「上游什么都没给」被判成「有内容」⇒ 静默 200 空答案，
   // 与本缺陷正好相反的假阴性（同样违反「失败必须显式」）。
   if (refusal !== '') choice.message.refusal = refusal
-  if (functionCall !== undefined && (functionCall.name !== '' || functionCall.arguments !== '')) {
-    choice.message.function_call = functionCall
-  }
+  if (functionCall !== undefined) choice.message.function_call = functionCall
   // ⚠️ 流里没给 finish_reason 时**不能编造** —— 但也不能留 null 让客户端困惑。
   // 有 tool_calls 说明是工具调用，否则按正常结束。
   if (choice.finish_reason === null) {

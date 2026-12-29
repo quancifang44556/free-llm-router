@@ -46,8 +46,16 @@
 import { BodyTooLargeError, readJsonCapped } from './body.js'
 import {
   aggregateSse,
+  cachedInputTokenCount,
+  createToolCallReader,
   findErrorFrameInRaw,
+  finiteCount,
+  inputTokenCount,
   isEmptyAssistantTurn,
+  mergeUsageObjects,
+  outputTokenCount,
+  reasoningTokenCount,
+  sumTokenCounts,
   type AggregatedCompletion,
 } from './stream.js'
 import { cancelAfterError, SseParser, StreamReader, type ChatFrame } from './sse-core.js'
@@ -1063,8 +1071,10 @@ export function toResponsesObject(
   const content = typeof message.content === 'string' ? message.content : ''
   const refusal = typeof message.refusal === 'string' ? message.refusal : ''
   const calls = Array.isArray(message.tool_calls) ? message.tool_calls : []
+  const legacyCall = isObject(message.function_call) ? message.function_call : undefined
+  const legacyName = nonEmptyString(legacyCall?.name)
 
-  if (content !== '' || refusal !== '' || calls.length === 0) {
+  if (content !== '' || refusal !== '' || (calls.length === 0 && !legacyName?.trim())) {
     items.push({
       kind: 'message',
       id: hexId('msg'),
@@ -1078,7 +1088,7 @@ export function toResponsesObject(
   }
 
   const pushToolItem = (rawCallId: string, rawName: string, rawArgs: string): void => {
-    if (rawName === '') return
+    if (rawName.trim() === '') return
     const resolved = toolMeta.fromTransportName(rawName)
     const callId = rawCallId !== '' ? rawCallId : hexId('call')
     if (resolved.isCustom) {
@@ -1110,11 +1120,10 @@ export function toResponsesObject(
     })
   }
 
-  const legacyCall = isObject(message.function_call) ? message.function_call : undefined
-  if (legacyCall !== undefined) {
+  if (legacyCall !== undefined && legacyName !== undefined) {
     pushToolItem(
-      '',
-      nonEmptyString(legacyCall.name) ?? '',
+      nonEmptyString(legacyCall.id) ?? '',
+      legacyName,
       typeof legacyCall.arguments === 'string' ? legacyCall.arguments : '',
     )
   }
@@ -1166,26 +1175,17 @@ export function toResponsesObject(
  */
 export function usageOf(raw: Record<string, unknown> | null | undefined): Record<string, unknown> | null {
   if (raw === null || raw === undefined) return null
-  const prompt = typeof raw.prompt_tokens === 'number' ? raw.prompt_tokens : 0
-  const completion = typeof raw.completion_tokens === 'number' ? raw.completion_tokens : 0
-  const details = isObject(raw.prompt_tokens_details) ? raw.prompt_tokens_details : {}
-  const cached =
-    typeof details.cached_tokens === 'number'
-      ? details.cached_tokens
-      : typeof raw.prompt_cache_hit_tokens === 'number'
-        ? raw.prompt_cache_hit_tokens
-        : 0
-  const reasoning =
-    isObject(raw.completion_tokens_details) &&
-    typeof raw.completion_tokens_details.reasoning_tokens === 'number'
-      ? raw.completion_tokens_details.reasoning_tokens
-      : 0
+  const prompt = inputTokenCount(raw) ?? 0
+  const completion = outputTokenCount(raw) ?? 0
+  const cached = cachedInputTokenCount(raw) ?? 0
+  const reasoning = reasoningTokenCount(raw) ?? 0
+  const total = finiteCount(raw.total_tokens) ?? sumTokenCounts(raw)
   return {
     input_tokens: prompt,
     input_tokens_details: { cached_tokens: cached },
     output_tokens: completion,
     output_tokens_details: { reasoning_tokens: reasoning },
-    total_tokens: typeof raw.total_tokens === 'number' ? raw.total_tokens : prompt + completion,
+    ...(total !== undefined ? { total_tokens: total } : {}),
   }
 }
 
@@ -1210,6 +1210,7 @@ export function toResponsesSse(
   let msgItem: Item | undefined
   let reasonItem: Item | undefined
   const calls = new Map<number, Item>()
+  const readToolCalls = createToolCallReader()
   let usage: Record<string, unknown> | null = null
   let finishReason: string | null = null
   let sawAny = false
@@ -1413,7 +1414,7 @@ export function toResponsesSse(
   const closeCalls = (): string[] => {
     const out: string[] = []
     const defaultItemStatus = statusOf(finishReason)
-    for (const [idx, it] of [...calls.entries()].sort((a, b) => a[0] - b[0])) {
+    for (const [idx, it] of calls) {
       calls.delete(idx)
       if (it.name === '') {
         // 始终没有工具名的残片不作为合法 item 发出
@@ -1535,42 +1536,35 @@ export function toResponsesSse(
       }
     }
 
-    if (Array.isArray(delta.tool_calls)) {
-      for (const raw of delta.tool_calls) {
-        if (!isObject(raw)) continue
-        const idx = typeof raw.index === 'number' ? raw.index : 0
-        const fn = isObject(raw.function) ? raw.function : {}
+    const toolCalls = readToolCalls(delta)
+    if (toolCalls !== undefined) {
+      for (const { index: idx, id, name, args } of toolCalls) {
         let it = calls.get(idx)
         if (it === undefined) {
-          if (msgItem !== undefined) out.push(...closeMessage())
-          if (reasonItem !== undefined) out.push(...closeReasoning())
           it = {
             kind: 'function_call',
             id: hexId('fc'),
             outputIndex: -1,
             text: '',
-            callId: nonEmptyString(raw.id) ?? '',
+            callId: '',
             name: '',
             args: '',
             opened: false,
           }
           calls.set(idx, it)
         }
-        if (it.callId === '') {
-          it.callId = nonEmptyString(raw.id) ?? ''
-        }
-        const rawName = nonEmptyString(fn.name)
-        if (rawName !== undefined && it.name === '') {
-          const resolved = toolMeta.fromTransportName(rawName)
+        if (it.callId === '' && id !== undefined) it.callId = id
+        if (it.name === '') {
+          const resolved = toolMeta.fromTransportName(name)
           it.name = resolved.name
           if (resolved.namespace !== undefined) it.namespace = resolved.namespace
           it.kind = resolved.isCustom ? 'custom_tool_call' : 'function_call'
         }
-        const args = typeof fn.arguments === 'string' ? fn.arguments : ''
-
         if (!it.opened) {
           if (args !== '') it.args += args
           if (it.name !== '') {
+            if (msgItem !== undefined) out.push(...closeMessage())
+            if (reasonItem !== undefined) out.push(...closeReasoning())
             out.push(...announceToolItem(it))
             if (it.kind === 'function_call' && it.args !== '') {
               out.push(
@@ -1625,7 +1619,7 @@ export function toResponsesSse(
           return
         }
         const parsed = frame.chunk
-        if (isObject(parsed.usage)) usage = parsed.usage
+        if (isObject(parsed.usage)) usage = mergeUsageObjects(usage, parsed.usage)
         if (!Array.isArray(parsed.choices)) return
         for (const c of parsed.choices) {
           if (!isObject(c)) continue

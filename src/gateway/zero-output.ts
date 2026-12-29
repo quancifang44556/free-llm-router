@@ -57,6 +57,7 @@
  */
 
 import { cancelAfterError, chatFrames, detectErrorFrame, SseParser, StreamReader, type SseFrame } from './sse-core.js'
+import { outputTokenCount } from './stream.js'
 
 /**
  * 目标级冷却时长：10 分钟。
@@ -136,7 +137,7 @@ function nonEmptyArray(value: unknown): boolean {
  * | `delta.tool_calls` 非空 | ✅ | ⚠️ **必须算**：只调工具时 `content` 也是 `''` |
  * | `delta.function_call` / `delta.refusal` 非空 | ✅ | 历史字段，同上 |
  * | `message.*`（非流式形状） | ✅ | 同口径 |
- * | `usage.completion_tokens > 0` | ✅ | 上游说它真生成了 token ⇒ 保守不算空轮 |
+ * | `completion_tokens` 或备用 `output_tokens` 大于 0 | ✅ | 上游说它真生成了 token ⇒ 保守不算空轮 |
  * | `choices: []`（纯 usage 帧） | ❌ | 计量元数据，不是内容 |
  * | 没有 `choices` 也没有 `usage` | ✅（未知一律算产出） | 保守方向：不认识的帧绝不当作「空」 |
  */
@@ -146,8 +147,8 @@ export function producedVisibleOutput(frame: unknown): boolean {
 
   const usage = f['usage']
   if (usage !== null && typeof usage === 'object') {
-    const completion = (usage as Record<string, unknown>)['completion_tokens']
-    if (typeof completion === 'number' && completion > 0) return true
+    const completion = outputTokenCount(usage as Record<string, unknown>)
+    if (completion !== undefined && completion > 0) return true
   }
 
   const choices = f['choices']
