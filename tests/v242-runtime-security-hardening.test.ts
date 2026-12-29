@@ -294,7 +294,9 @@ const first = { action: 'checkin', code: 'first', delayMs: 45_000 }
 const second = { action: 'checkin', code: 'second', delayMs: 0 }
 
 function taskFixture(t: TestContext, db = new DatabaseSync(':memory:')) {
-  t.after(() => db.close())
+  t.after(() => {
+    try { db.close() } catch {}
+  })
   const calls = { alarms: 0, checks: 0 }
   const pool = {
     async listAccounts() {
@@ -626,7 +628,6 @@ test('重复 start 的空 alarm 查询迟到，不能覆盖已提交的 45 秒�
 test('进度已提交而后继 alarm 尚未写入，冷恢复仍须等待完整间隔', async (t) => {
   t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 1000 })
   const dir = mkdtempSync(path.join(tmpdir(), 'flr-alarm-'))
-  t.after(() => rmSync(dir, { recursive: true, force: true }))
   const file = path.join(dir, 'snapshot.sqlite')
   const { ctx, db, start } = taskFixture(t)
   await start()
@@ -639,7 +640,13 @@ test('进度已提交而后继 alarm 尚未写入，冷恢复仍须等待完整�
   await tick(t, 1)
   const due = Date.now() + 45_000
   await ctx.storage.deleteAlarm()
-  const cold = taskFixture(t, new DatabaseSync(file))
+  const coldDb = new DatabaseSync(file)
+  const cold = taskFixture(t, coldDb)
+  // 注册在 taskFixture 之后：Node 24 t.after 按 LIFO 或确保先关库再删目录（taskFixture 已负责 db.close）
+  t.after(() => {
+    try { coldDb.close() } catch {}
+    rmSync(dir, { recursive: true, force: true })
+  })
   assert.deepEqual((await cold.runner.status(uid))?.queue, [second])
   assert.equal(await cold.ctx.storage.getAlarm(), 1000)
   await tick(t, 1)

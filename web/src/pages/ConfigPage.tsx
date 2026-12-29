@@ -1,5 +1,7 @@
 import {
   Activity,
+  ArrowDown,
+  ArrowUp,
   CalendarClock,
   Check,
   Coins,
@@ -654,6 +656,7 @@ function parseFallbackMap(text: string): Record<string, string[]> {
 
 function RoutingCard({ actionVariant }: ActionProps) {
   const q = useRoutingConfig()
+  const providersQ = useProviders()
   const save = useSaveRouting()
   const [form, setForm] = useState<RoutingConfig | null>(null)
   const [fallbackText, setFallbackText] = useState('')
@@ -681,6 +684,20 @@ function RoutingCard({ actionVariant }: ActionProps) {
   const fallbackMapDirty =
     !!q.data && JSON.stringify(parsedFallbackMap) !== JSON.stringify(q.data.modelFallbackMap ?? {})
 
+  const cnFailoverList = form?.cnFailoverProviders ?? ['workbuddy']
+  const baseCnFailoverList = q.data?.cnFailoverProviders ?? ['workbuddy']
+  const cnFailoverDirty =
+    !!q.data && JSON.stringify(cnFailoverList) !== JSON.stringify(baseCnFailoverList)
+  const selectableFailoverProviders = useMemo(() => {
+    const all = providersQ.data?.providers ?? []
+    return all.filter((p) => p.id !== 'buddy' && p.capabilities.chat)
+  }, [providersQ.data])
+  const providerNameMap = useMemo(() => {
+    const map = new Map<string, string>()
+    for (const p of providersQ.data?.providers ?? []) map.set(p.id, p.name)
+    return map
+  }, [providersQ.data])
+
   const dirty =
     !!form &&
     !!q.data &&
@@ -691,7 +708,8 @@ function RoutingCard({ actionVariant }: ActionProps) {
       form.softCooldownSeconds !== q.data.softCooldownSeconds ||
       Boolean(form.autoContinuation) !== Boolean(q.data.autoContinuation) ||
       Boolean(form.modelFallbackEnabled) !== Boolean(q.data.modelFallbackEnabled) ||
-      fallbackMapDirty)
+      fallbackMapDirty ||
+      cnFailoverDirty)
 
   const set = <K extends keyof RoutingConfig>(k: K, v: RoutingConfig[K]) => setForm((f) => (f ? { ...f, [k]: v } : f))
   const retriesOk = !!form && Number.isInteger(form.maxRetries) && form.maxRetries >= 0 && form.maxRetries <= 10
@@ -742,6 +760,7 @@ function RoutingCard({ actionVariant }: ActionProps) {
                     autoContinuation: form.autoContinuation === true,
                     modelFallbackEnabled: form.modelFallbackEnabled === true,
                     modelFallbackMap: parsedFallbackMap,
+                    cnFailoverProviders: cnFailoverList,
                   })
                 }
               >
@@ -857,6 +876,127 @@ function RoutingCard({ actionVariant }: ActionProps) {
                 </div>
               </div>
             )}
+          </div>
+
+          <div className="min-w-0 space-y-3 rounded-xl border p-3.5 sm:p-4">
+            <div className="flex min-w-0 flex-wrap items-center justify-between gap-2">
+              <div className="flex min-w-0 flex-wrap items-center gap-2 text-[13px] font-medium">
+                <span>国内版（Buddy）跨渠道容灾目标</span>
+                <Badge tone={cnFailoverList.length > 0 ? 'success' : 'neutral'} dot>
+                  {cnFailoverList.length > 0 ? `已选 ${fmtInt(cnFailoverList.length)} 家 · 按序兜底` : '已关闭'}
+                </Badge>
+              </div>
+              <div className="flex shrink-0 items-center gap-1.5">
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="sm"
+                  className="h-7 px-2 text-xs"
+                  onClick={() => set('cnFailoverProviders', ['workbuddy'])}
+                >
+                  恢复默认
+                </Button>
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="sm"
+                  className="h-7 px-2 text-xs"
+                  disabled={cnFailoverList.length === 0}
+                  onClick={() => set('cnFailoverProviders', [])}
+                >
+                  关闭容灾
+                </Button>
+              </div>
+            </div>
+
+            {cnFailoverList.length === 0 ? (
+              <div className="text-muted-foreground rounded-lg border border-dashed px-3 py-2.5 text-xs leading-relaxed">
+                已关闭自动跨渠道容灾。国内版 Buddy 不可用或触发 12153 止损熔断时将直接返回报错，不会切换到其他供应商。
+              </div>
+            ) : (
+              <div className="divide-y rounded-lg border">
+                {cnFailoverList.map((id, idx) => (
+                  <div key={id} className="flex min-w-0 items-center gap-2 px-3 py-2">
+                    <span className="text-muted-foreground w-5 shrink-0 text-center font-sans text-xs font-medium tabular-nums">
+                      {idx + 1}
+                    </span>
+                    <div className="flex min-w-0 flex-1 flex-wrap items-baseline gap-x-1.5">
+                      <span className="text-[13px] font-medium">{providerNameMap.get(id) ?? id}</span>
+                      <span className="text-muted-foreground font-mono text-[11.5px]">{id}</span>
+                    </div>
+                    <div className="flex shrink-0 items-center gap-1">
+                      <Button
+                        type="button"
+                        variant="ghost"
+                        size="icon-sm"
+                        aria-label={`上移 ${id}`}
+                        disabled={idx === 0}
+                        onClick={() => {
+                          const next = [...cnFailoverList]
+                          const tmp = next[idx - 1]!
+                          next[idx - 1] = next[idx]!
+                          next[idx] = tmp
+                          set('cnFailoverProviders', next)
+                        }}
+                      >
+                        <ArrowUp strokeWidth={1.75} />
+                      </Button>
+                      <Button
+                        type="button"
+                        variant="ghost"
+                        size="icon-sm"
+                        aria-label={`下移 ${id}`}
+                        disabled={idx === cnFailoverList.length - 1}
+                        onClick={() => {
+                          const next = [...cnFailoverList]
+                          const tmp = next[idx + 1]!
+                          next[idx + 1] = next[idx]!
+                          next[idx] = tmp
+                          set('cnFailoverProviders', next)
+                        }}
+                      >
+                        <ArrowDown strokeWidth={1.75} />
+                      </Button>
+                      <Button
+                        type="button"
+                        variant="ghost"
+                        size="icon-sm"
+                        aria-label={`移除 ${id}`}
+                        onClick={() => set('cnFailoverProviders', cnFailoverList.filter((item) => item !== id))}
+                      >
+                        <X strokeWidth={1.75} />
+                      </Button>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+
+            {selectableFailoverProviders.some((p) => !cnFailoverList.includes(p.id)) && (
+              <div className="space-y-1.5">
+                <div className="text-muted-foreground text-[11.5px]">点击添加备用供应商：</div>
+                <div className="flex flex-wrap gap-1.5">
+                  {selectableFailoverProviders
+                    .filter((p) => !cnFailoverList.includes(p.id))
+                    .map((p) => (
+                      <button
+                        key={p.id}
+                        type="button"
+                        onClick={() => set('cnFailoverProviders', [...cnFailoverList, p.id])}
+                        className="hover:bg-muted/70 inline-flex cursor-pointer items-center gap-1 rounded-md border px-2 py-1 text-xs transition active:scale-[0.98]"
+                      >
+                        <Plus className="text-muted-foreground size-3 shrink-0" strokeWidth={1.75} />
+                        <span>{p.name}</span>
+                        <span className="text-muted-foreground font-mono text-[11px]">{p.id}</span>
+                      </button>
+                    ))}
+                </div>
+              </div>
+            )}
+
+            <p className="text-muted-foreground text-[11.5px] leading-relaxed break-words">
+              当国内版 Buddy 不可用、限流或触发 12153 止损熔断时，按上方优先级顺序自动切流到已启用且存在健康账号的备用渠道（自动跳过处于熔断期、未匹配模型或受子密钥白名单限制的目标）；清空列表即关闭容灾。
+            </p>
           </div>
         </div>
       )}
@@ -1332,6 +1472,28 @@ function SafetyCard() {
         action={
           form && (
             <>
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                onClick={() => {
+                  setForm((f) =>
+                    f
+                      ? {
+                          ...f,
+                          sessionTrace: true,
+                          modelCooldownEnabled: true,
+                          rateLimitQps: 0.1,
+                          rateJitterMs: 1500,
+                        }
+                      : f,
+                  )
+                  toast.info('已填入国内版保守预设（0.1 QPS ≈ 6 RPM · 1500ms 抖动），确认后点击保存生效')
+                }}
+              >
+                <ShieldCheck strokeWidth={1.75} />
+                应用国内版保守预设
+              </Button>
               {dirty && (
                 <Button variant="ghost" size="sm" onClick={() => q.data && setForm(q.data)}>
                   还原
@@ -1441,6 +1603,9 @@ function SafetyCard() {
               onChange={(v) => set('rateJitterMs', v)}
             />
           </div>
+          <p className="text-muted-foreground rounded-lg border border-black/[0.06] bg-black/[0.02] px-3.5 py-2.5 text-xs leading-relaxed dark:border-white/[0.07] dark:bg-white/[0.02]">
+            止损熔断保护：任意渠道在 60 秒内连续 2 个不同健康账号触发 12153 会话吊销时，网关自动激活 2 分钟止损熔断保护剩余账号（国内版 buddy 将按已配置的跨渠道容灾目标自动切流；若关闭容灾则直接返回 503）。
+          </p>
         </div>
       )}
     </Card>

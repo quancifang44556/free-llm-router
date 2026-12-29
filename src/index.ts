@@ -48,6 +48,7 @@ import {
   parseEnabled,
   resolveAutoContinuation,
   resolveCorsOrigins,
+  resolveDeviceTokenMaxAgeSeconds,
   resolveUpstream,
   type Env,
 } from './env.js'
@@ -608,6 +609,9 @@ async function withRefreshRetry<T>(
         const storageUid =
           credential.uid.startsWith(`${providerId}:`) ? credential.uid : `${providerId}:${credential.uid}`
         const revoked = isRefreshRevokedError(refreshErr)
+        if (revoked) {
+          await noteSessionDeadBeforeRelogin(pool, providerId, writeUid, Date.now())
+        }
         const opts = revoked ? { nonRenewable: true, refreshRevoked: true } : { nonRenewable: true }
         const marked = await pool.markNeedsRelogin(storageUid, reason, Date.now(), opts).catch(() => false)
         if (!marked && storageUid !== credential.uid) {
@@ -643,6 +647,22 @@ async function withRefreshRetry<T>(
       }
     }
   }
+}
+
+/** 标记 `markNeedsRelogin` 之前记录 `12153` 吊销事件（确保健康号计数准确）。 */
+async function noteSessionDeadBeforeRelogin(
+  pool: DurableObjectStub<AccountPoolDO>,
+  providerId: string,
+  uid: string,
+  now: number,
+): Promise<{ active: boolean; retryAfterSec: number } | undefined> {
+  const noteProbe = pool as {
+    noteSessionDeadRevoked?: (p: string, u: string, n: number) => Promise<{ active: boolean; retryAfterSec: number }>
+  }
+  if (typeof noteProbe.noteSessionDeadRevoked !== 'function') return undefined
+  return await noteProbe
+    .noteSessionDeadRevoked(providerId || DEFAULT_PROVIDER, uid, now)
+    .catch(() => undefined)
 }
 
 /**
@@ -1673,7 +1693,11 @@ async function handle(request: Request, env: Env, ctx: ExecutionContext): Promis
 /** 真正的业务路由（异常由上面的 {@link handle} 统一兜住）。 */
 async function handleInner(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
   if (env && typeof env === 'object') {
-    configureDeviceTokenEnv({ staticToken: env.DEVICE_TOKEN, intlEnabled: parseEnabled(env.DEVICE_TOKEN_INTL, false) })
+    configureDeviceTokenEnv({
+      staticToken: env.DEVICE_TOKEN,
+      intlEnabled: parseEnabled(env.DEVICE_TOKEN_INTL, false),
+      maxAgeSeconds: resolveDeviceTokenMaxAgeSeconds(env),
+    })
   }
   const url = new URL(request.url)
   const path = url.pathname
@@ -4233,6 +4257,7 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
     if (body.uid === undefined || body.uid === '') {
       await pool.clearWafGate().catch(() => undefined)
       await pool.clearRestrictionGate().catch(() => undefined)
+      await pool.clearSessionDeadCircuit?.().catch(() => undefined)
       gatesCleared = true
     }
     return json({ ok: true, realm, cleared, resetCount, gatesCleared })
@@ -4288,10 +4313,10 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
   if (path === '/admin/device-token' && request.method === 'PUT') {
     let body: Record<string, unknown>
     try {
-      body = (await readJsonCapped(request, 16 * 1024)) as Record<string, unknown>
+      body = (await readJsonCapped(request, 128 * 1024)) as Record<string, unknown>
     } catch (err) {
       if (err instanceof BodyTooLargeError) {
-        return json({ error: { message: '请求体过大（上限 16 KiB）' } }, 413)
+        return json({ error: { message: '请求体过大（上限 128 KiB）' } }, 413)
       }
       return json({ error: { message: '请求体必须是合法 JSON' } }, 400)
     }
@@ -4326,10 +4351,10 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
     if (request.method === 'PUT') {
       let body: Record<string, unknown>
       try {
-        body = (await readJsonCapped(request, 16 * 1024)) as Record<string, unknown>
+        body = (await readJsonCapped(request, 128 * 1024)) as Record<string, unknown>
       } catch (err) {
         if (err instanceof BodyTooLargeError) {
-          return json({ error: { message: '请求体过大（上限 16 KiB）' } }, 413)
+          return json({ error: { message: '请求体过大（上限 128 KiB）' } }, 413)
         }
         return json({ error: { message: '请求体必须是合法 JSON' } }, 400)
       }
@@ -5601,6 +5626,27 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
       realm,
       note: '已解除账号级限制波次暂停（若账号确实被上游标记，它们各自的 restrictedUntil 仍然生效；传 uid 可解除单个账号）',
     })
+  }
+
+  // ── 12153 短窗连续多号会话吊销止损熔断：查询与人工解除 ──
+  if (path === '/admin/session-dead-circuit/status' && request.method === 'GET') {
+    const realm = url.searchParams.get('realm') ?? 'cn'
+    const provider = (url.searchParams.get('provider') ?? DEFAULT_PROVIDER).trim().toLowerCase() || DEFAULT_PROVIDER
+    const pool = env.ACCOUNT_POOL.get(env.ACCOUNT_POOL.idFromName(realm))
+    const status = await pool.sessionDeadCircuitStatus?.(provider, Date.now()).catch(() => null)
+    if (status === null || status === undefined) {
+      return json({ realm, provider, active: false, until: 0, retryAfterSec: 0, recentUids: 0, unsupported: true })
+    }
+    return json({ realm, provider, ...status })
+  }
+
+  if (path === '/admin/session-dead-circuit/clear' && request.method === 'POST') {
+    const body = (await request.json().catch(() => ({}))) as { realm?: string; provider?: string }
+    const realm = body.realm ?? 'cn'
+    const provider = typeof body.provider === 'string' && body.provider.trim() !== '' ? body.provider.trim().toLowerCase() : undefined
+    const pool = env.ACCOUNT_POOL.get(env.ACCOUNT_POOL.idFromName(realm))
+    await pool.clearSessionDeadCircuit?.(provider)
+    return json({ ok: true, realm, provider: provider ?? 'all' })
   }
 
   // ── 账号导入（兼容 Go 的 auths/*.json 双形态） ──
@@ -7692,9 +7738,28 @@ export async function refreshExpiringCredentials(
   }
 
   const touchedKeepaliveSites = new Set<string>()
+  const circuitOpenByShardProvider = new Map<string, boolean>()
 
   for (let i = 0; i < runList.length; i += 1) {
     const task = runList[i]!
+    const { pool, account, providerId, provider, credential, reason } = task
+    const circuitKey = `${account.realm || 'cn'}|${providerId || DEFAULT_PROVIDER}`
+    let isCircuitOpen = circuitOpenByShardProvider.get(circuitKey)
+    if (isCircuitOpen === undefined) {
+      const probe = pool as {
+        sessionDeadCircuitStatus?: (p: string, n: number) => Promise<{ active: boolean }>
+      }
+      isCircuitOpen =
+        typeof probe.sessionDeadCircuitStatus === 'function'
+          ? await probe.sessionDeadCircuitStatus(providerId || DEFAULT_PROVIDER, Date.now()).then((s) => s?.active === true).catch(() => false)
+          : false
+      circuitOpenByShardProvider.set(circuitKey, isCircuitOpen)
+    }
+    if (isCircuitOpen) {
+      summary.skippedBackoff += 1
+      continue
+    }
+
     if (i > 0) {
       const waitMs =
         task.tier === 'keepalive'
@@ -7709,7 +7774,6 @@ export async function refreshExpiringCredentials(
       }
     }
 
-    const { pool, account, providerId, provider, credential, reason } = task
     summary.executedUids.push(account.uid)
     if (task.tier === 'keepalive') touchedKeepaliveSites.add(providerId)
 
@@ -7727,9 +7791,13 @@ export async function refreshExpiringCredentials(
       if (providerId === 'codearts' && isCodeArtsNeedsReloginError(error)) {
         await pool.markNeedsRelogin(account.uid, message, now, { nonRenewable: true }).catch(() => false)
       } else if (isRefreshRevokedError(error)) {
+        const circuitRes = await noteSessionDeadBeforeRelogin(pool, providerId, account.uid, Date.now())
         await pool
           .markNeedsRelogin(account.uid, message, now, { nonRenewable: true, refreshRevoked: true })
           .catch(() => false)
+        if (circuitRes?.active) {
+          circuitOpenByShardProvider.set(circuitKey, true)
+        }
       } else if ((providerId === DEFAULT_PROVIDER || providerId === 'workbuddy') && isRefreshUnsureError(error)) {
         await pool
           .noteRefreshTransientFailure?.(account.uid, Date.now(), { kind: 'unsure_refresh', reason: message })
@@ -7992,8 +8060,9 @@ export async function executeAccountBalanceRefresh(
     if (providerId === 'codearts' && isCodeArtsNeedsReloginError(error)) {
       await pool.markNeedsRelogin(account.uid, message, now, { nonRenewable: true }).catch(() => false)
     } else if (isRefreshRevokedError(error)) {
-      // refresh token 明确被吊销（invalid_grant / revoked）：直接标记需重登 + 不可续期，
+      // refresh token 明确被吊销（invalid_grant / revoked）：先计入 12153 止损熔断，再标记需重登 + 不可续期，
       // 阻止后续整点 cron 继续无效撞墙刷 401/12153 风控日志。
+      await noteSessionDeadBeforeRelogin(pool, providerId, account.uid, Date.now())
       await pool
         .markNeedsRelogin(account.uid, message, now, { nonRenewable: true, refreshRevoked: true })
         .catch(() => false)
@@ -8292,8 +8361,23 @@ export async function runScheduledProviderCheckins(
     Array.from({ length: workerCount }, async () => {
       while (nextIdx < queues.length) {
         const list = queues[nextIdx++]!
+        if (list.length === 0) continue
+        const queueProviderId = list[0]!.account.provider ?? DEFAULT_PROVIDER
+        const circuitProbe = pool as {
+          sessionDeadCircuitStatus?: (p: string, n: number) => Promise<{ active: boolean }>
+        }
+        if (typeof circuitProbe.sessionDeadCircuitStatus === 'function') {
+          const circuit = await circuitProbe
+            .sessionDeadCircuitStatus(queueProviderId, Date.now())
+            .catch(() => undefined)
+          if (circuit?.active) {
+            skipped += list.length
+            continue
+          }
+        }
+        let queueCircuitTripped = false
         for (const { account, provider } of list) {
-          if (Date.now() - startedAt >= SOFT_BUDGET_MS) {
+          if (queueCircuitTripped || Date.now() - startedAt >= SOFT_BUDGET_MS) {
             skipped += 1
             continue
           }
@@ -8325,6 +8409,10 @@ export async function runScheduledProviderCheckins(
                 } catch (refreshErr) {
                   const msg = refreshErr instanceof Error ? refreshErr.message : String(refreshErr)
                   if (shouldMarkNeedsReloginForRefresh(providerId, refreshErr)) {
+                    if (isRefreshRevokedError(refreshErr)) {
+                      const circuitRes = await noteSessionDeadBeforeRelogin(pool, providerId, account.uid, Date.now())
+                      if (circuitRes?.active) queueCircuitTripped = true
+                    }
                     await pool.markNeedsRelogin(
                       account.uid,
                       msg,

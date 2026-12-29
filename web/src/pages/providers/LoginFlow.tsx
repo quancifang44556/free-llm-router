@@ -287,10 +287,17 @@ export function LoginFlow({ provider }: { provider: Provider }) {
   }
 
   return (
-    <Button size="sm" disabled={phase.kind === 'starting'} onClick={() => void start()}>
-      {phase.kind === 'starting' && <Loader2 className="animate-spin" strokeWidth={1.75} />}
-      发起{loginKindLabel(provider.id)}
-    </Button>
+    <div className="space-y-2">
+      <Button size="sm" disabled={phase.kind === 'starting'} onClick={() => void start()}>
+        {phase.kind === 'starting' && <Loader2 className="animate-spin" strokeWidth={1.75} />}
+        发起{loginKindLabel(provider.id)}
+      </Button>
+      {provider.id === 'buddy' && (
+        <p className="text-muted-foreground text-xs leading-relaxed">
+          国内版风控提示：同一出口下避免短时间批量连续重登多个账号，失效后建议先挑 1 个号验证稳定后再恢复其余账号。
+        </p>
+      )}
+    </div>
   )
 }
 

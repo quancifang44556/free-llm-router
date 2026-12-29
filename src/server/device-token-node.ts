@@ -17,7 +17,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { spawn, type ChildProcess } from 'node:child_process'
-import { parseEnabled, type Env } from '../env.js'
+import { parseEnabled, resolveDeviceTokenMaxAgeSeconds, type Env } from '../env.js'
 import {
   DEVICE_TOKEN_MAX_LEN,
   DEVICE_TOKEN_STALE_MS,
@@ -34,13 +34,45 @@ import { CLIENT_VERSION } from '../upstream/headers.js'
 
 const FILE_CACHE_TTL_MS = 5_000
 const FILE_CACHE_MAX_ENTRIES = 256
-const FILE_MAX_BYTES = 8 * 1024
+const FILE_MAX_BYTES = 68 * 1024
+const CHILD_OUT_MAX_BYTES = 128 * 1024
 const AUTO_REFRESH_INTERVAL_MS = 4 * 60 * 1000
 const AUTO_RETRY_INTERVAL_MS = 60 * 1000
 const AUTO_TOKEN_TTL_SECONDS = 15 * 60
 const AUTO_CHILD_TIMEOUT_MS = 20_000
 const DEFAULT_TURING_CHANNEL = 109144
 const DEFAULT_TURING_PRODUCT = 'WorkBuddy'
+const DOMESTIC_TURING_CHANNELS = new Set([109144, 109137])
+const OVERSEAS_TURING_CHANNELS = new Set([400111, 400101])
+
+/** 读取官方 `turing-sdk-variant.json` 声明的变体名（`domestic` / `overseas`），不存在或无效返回 `undefined`。 */
+export function readTuringSdkVariant(sdkDir: string): string | undefined {
+  if (!sdkDir) return undefined
+  const variantPath = path.join(sdkDir, 'build', 'Release', 'turing-sdk-variant.json')
+  try {
+    if (!fs.existsSync(variantPath)) return undefined
+    const parsed = JSON.parse(fs.readFileSync(variantPath, 'utf8')) as { variant?: unknown }
+    if (typeof parsed?.variant === 'string' && parsed.variant.trim() !== '') {
+      return parsed.variant.trim().toLowerCase()
+    }
+  } catch {
+    // 忽略损坏的变体元数据文件
+  }
+  return undefined
+}
+
+/** 校验 SDK 变体与渠道号是否匹配，防止国内/海外 SDK 错配。 */
+export function validateTuringSdkVariant(sdkDir: string, channel: number): { ok: true; variant?: string } | { ok: false; error: string } {
+  const variant = readTuringSdkVariant(sdkDir)
+  if (!variant) return { ok: true }
+  if (variant === 'overseas' && DOMESTIC_TURING_CHANNELS.has(channel)) {
+    return { ok: false, error: `SDK 变体错配：检测到 overseas SDK，拒绝搭配国内渠道号 ${channel}` }
+  }
+  if (variant === 'domestic' && OVERSEAS_TURING_CHANNELS.has(channel)) {
+    return { ok: false, error: `SDK 变体错配：检测到 domestic SDK，拒绝搭配海外渠道号 ${channel}` }
+  }
+  return { ok: true, variant }
+}
 
 /** 在目录内查找可用 SDK 入口（兼容带 `index.cjs` 与仅含 `build/Release/turing_sdk.node` 两种布局）。 */
 export function findTuringSdkEntry(sdkDir: string): string | undefined {
@@ -71,7 +103,10 @@ function detectWindowsWorkBuddySdkDir(): string | undefined {
   }
   candidates.push('D:\\WorkBuddy\\resources\\app.asar.unpacked\\native\\turing-sdk')
   for (const dir of candidates) {
-    if (findTuringSdkEntry(dir)) return dir
+    if (findTuringSdkEntry(dir)) {
+      if (readTuringSdkVariant(dir) === 'overseas') continue
+      return dir
+    }
   }
   return undefined
 }
@@ -101,13 +136,32 @@ function buildFetchScript(outJsonPath?: string, argOffset = 1): string {
     '  const native = path.join(sdkDir, "build", "Release", "turing_sdk.node");',
     '  const entry = fs.existsSync(shim) ? shim : (fs.existsSync(native) ? native : "");',
     '  if (!entry) { emit({ ok: false, error: "missing turing-sdk entry" }); process.exit(1); }',
+    '  const variantPath = path.join(sdkDir, "build", "Release", "turing-sdk-variant.json");',
+    '  if (fs.existsSync(variantPath)) {',
+    '    try {',
+    '      const vObj = JSON.parse(fs.readFileSync(variantPath, "utf8"));',
+    '      const variant = typeof vObj?.variant === "string" ? vObj.variant.trim().toLowerCase() : "";',
+    '      if (variant === "overseas" && (channel === 109144 || channel === 109137)) {',
+    '        emit({ ok: false, error: "SDK variant mismatch: overseas SDK cannot use domestic channel " + channel }); process.exit(1);',
+    '      }',
+    '      if (variant === "domestic" && (channel === 400111 || channel === 400101)) {',
+    '        emit({ ok: false, error: "SDK variant mismatch: domestic SDK cannot use overseas channel " + channel }); process.exit(1);',
+    '      }',
+    '    } catch {}',
+    '  }',
     '  const binding = require(entry);',
     '  if (typeof binding.isSupported === "function" && !binding.isSupported()) {',
     '    const why = typeof binding.getLoadError === "function" ? binding.getLoadError() : "unsupported";',
     '    emit({ ok: false, error: String(why) }); process.exit(1);',
     '  }',
-    '  binding.configure(channel, product, version);',
-    '  const token = await binding.fetchDeviceToken({ usingCachedMessage: true, includesOutdatedMessage: false, includesDeviceInfo: true, timeoutMs });',
+    '  binding.configure(channel, product, version, false);',
+    '  const pump = setInterval(() => {}, 50);',
+    '  let token;',
+    '  try {',
+    '    token = await binding.fetchDeviceToken({ usingCachedMessage: true, includesOutdatedMessage: true, includesDeviceInfo: true, timeoutMs });',
+    '  } finally {',
+    '    clearInterval(pump);',
+    '  }',
     '  const clean = typeof token === "string" ? token.trim() : "";',
     '  if (!clean) { emit({ ok: false, error: "empty token" }); process.exit(1); }',
     '  emit({ ok: true, token: clean });',
@@ -196,7 +250,7 @@ export function createFileReader(filePath: string) {
         if (!firstLine) {
           result = { configured: true, sourcePath: resolvedPath, error: '令牌文件为空' }
         } else if (!isValidDeviceToken(firstLine) || firstLine.length > DEVICE_TOKEN_MAX_LEN) {
-          result = { configured: true, sourcePath: resolvedPath, error: '令牌格式非法（需为 <=4096 字节单行可见 ASCII）' }
+          result = { configured: true, sourcePath: resolvedPath, error: `令牌格式非法（需为 <=${DEVICE_TOKEN_MAX_LEN} 字节单行可见 ASCII）` }
         } else {
           result = {
             configured: true,
@@ -232,6 +286,7 @@ export function installNodeDeviceTokenRuntime(env: Env): NodeDeviceTokenRuntime 
   configureDeviceTokenEnv({
     staticToken: env.DEVICE_TOKEN,
     intlEnabled: parseEnabled(env.DEVICE_TOKEN_INTL, false),
+    maxAgeSeconds: resolveDeviceTokenMaxAgeSeconds(env),
   })
 
   const filePath = env.DEVICE_TOKEN_FILE?.trim() || ''
@@ -299,6 +354,10 @@ export function installNodeDeviceTokenRuntime(env: Env): NodeDeviceTokenRuntime 
       try {
         if (!findTuringSdkEntry(autoSdkDir)) {
           throw new Error(`SDK 目录缺少入口文件: ${autoSdkDir}`)
+        }
+        const variantCheck = validateTuringSdkVariant(autoSdkDir, DEFAULT_TURING_CHANNEL)
+        if (!variantCheck.ok) {
+          throw new Error(variantCheck.error)
         }
         const rawJson = await new Promise<string>((resolve, reject) => {
           let cmd = customNode || process.execPath
@@ -369,7 +428,7 @@ export function installNodeDeviceTokenRuntime(env: Env): NodeDeviceTokenRuntime 
           killTimer.unref?.()
 
           child.stdout?.on('data', (chunk: Buffer) => {
-            if (stdout.length < 16_384) stdout += chunk.toString('utf8')
+            if (stdout.length < CHILD_OUT_MAX_BYTES) stdout += chunk.toString('utf8')
           })
           child.stderr?.on('data', (chunk: Buffer) => {
             if (stderr.length < 2_048) stderr += chunk.toString('utf8')
@@ -386,7 +445,7 @@ export function installNodeDeviceTokenRuntime(env: Env): NodeDeviceTokenRuntime 
               // 读取 Wine 结果文件前同样校验：必须是普通文件（拒绝符号链接）且大小受限。
               try {
                 const outStat = fs.lstatSync(tempOut)
-                if (outStat.isFile() && !outStat.isSymbolicLink() && outStat.size <= 64 * 1024) {
+                if (outStat.isFile() && !outStat.isSymbolicLink() && outStat.size <= CHILD_OUT_MAX_BYTES) {
                   const fileOut = fs.readFileSync(tempOut, 'utf8')
                   if (fileOut.trim()) {
                     resolve(fileOut.trim())

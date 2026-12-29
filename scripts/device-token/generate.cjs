@@ -16,7 +16,31 @@
 const fs = require('node:fs');
 const path = require('node:path');
 
-const MAX_LEN = 4096;
+const MAX_LEN = 65536;
+const DOMESTIC_CHANNELS = new Set([109144, 109137]);
+const OVERSEAS_CHANNELS = new Set([400111, 400101]);
+
+function checkSdkVariant(sdkDir, channelNum, allowMismatch) {
+  const variantFile = path.join(sdkDir, 'build', 'Release', 'turing-sdk-variant.json');
+  if (!fs.existsSync(variantFile)) return;
+  let variant = '';
+  try {
+    const parsed = JSON.parse(fs.readFileSync(variantFile, 'utf8'));
+    if (parsed && typeof parsed.variant === 'string') {
+      variant = parsed.variant.trim().toLowerCase();
+    }
+  } catch {
+    return;
+  }
+  if (!allowMismatch) {
+    if (variant === 'overseas' && DOMESTIC_CHANNELS.has(channelNum)) {
+      throw new Error(`SDK 变体错配：检测到 overseas SDK，拒绝搭配国内渠道号 ${channelNum}（可用 --allow-mismatch 覆盖）`);
+    }
+    if (variant === 'domestic' && OVERSEAS_CHANNELS.has(channelNum)) {
+      throw new Error(`SDK 变体错配：检测到 domestic SDK，拒绝搭配海外渠道号 ${channelNum}（可用 --allow-mismatch 覆盖）`);
+    }
+  }
+}
 
 function parseArgs(argv) {
   const out = {};
@@ -45,7 +69,9 @@ function validToken(tok) {
   return true;
 }
 
-async function fetchToken({ sdkDir, channel, product, version, timeoutMs }) {
+async function fetchToken({ sdkDir, channel, product, version, timeoutMs, tmfUrl, allowMismatch }) {
+  const channelNum = Number(channel);
+  checkSdkVariant(sdkDir, channelNum, allowMismatch);
   const shim = path.join(sdkDir, 'index.cjs');
   const native = path.join(sdkDir, 'build', 'Release', 'turing_sdk.node');
   let entry = null;
@@ -60,13 +86,22 @@ async function fetchToken({ sdkDir, channel, product, version, timeoutMs }) {
   if (typeof binding.configure !== 'function' || typeof binding.fetchDeviceToken !== 'function') {
     throw new Error('SDK 缺少 configure / fetchDeviceToken');
   }
-  binding.configure(Number(channel), product, version);
-  const token = await binding.fetchDeviceToken({
-    usingCachedMessage: true,
-    includesOutdatedMessage: false,
-    includesDeviceInfo: true,
-    timeoutMs,
-  });
+  if (tmfUrl && typeof binding.setTmfUrl === 'function') {
+    binding.setTmfUrl(tmfUrl);
+  }
+  binding.configure(channelNum, product, version, false);
+  const pump = setInterval(() => {}, 50);
+  let token;
+  try {
+    token = await binding.fetchDeviceToken({
+      usingCachedMessage: true,
+      includesOutdatedMessage: true,
+      includesDeviceInfo: true,
+      timeoutMs,
+    });
+  } finally {
+    clearInterval(pump);
+  }
   const t = typeof token === 'string' ? token.trim() : '';
   if (!validToken(t)) throw new Error('SDK 返回空令牌或非法字符');
   return t;
@@ -137,6 +172,8 @@ async function main() {
     product: args.product || process.env.WB_TURING_PRODUCT || 'WorkBuddy',
     version: args.version || process.env.WB_TURING_VERSION || '5.13.2',
     timeoutMs,
+    tmfUrl: args['tmf-url'] || process.env.WB_TURING_TMF_URL || '',
+    allowMismatch: args['allow-mismatch'] === 'true' || args['allow-mismatch'] === '1',
   });
 
   const targets = [];

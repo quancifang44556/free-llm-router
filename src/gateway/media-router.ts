@@ -775,6 +775,19 @@ async function runRefresh(
   return await doRefresh(providerId, credential, env)
 }
 
+/** 查询指定 `(pool, providerId)` 是否处于 `12153` 止损熔断期。 */
+async function checkMediaCircuitOpen(
+  pool: DurableObjectStub<AccountPoolDO>,
+  providerId: string,
+  now: number,
+): Promise<{ active: boolean; retryAfterSec: number } | undefined> {
+  const probe = pool as {
+    sessionDeadCircuitStatus?: (p: string, n: number) => Promise<{ active: boolean; retryAfterSec: number }>
+  }
+  if (typeof probe.sessionDeadCircuitStatus !== 'function') return undefined
+  return await probe.sessionDeadCircuitStatus(providerId || DEFAULT_PROVIDER, now).catch(() => undefined)
+}
+
 /**
  * 在给定的分片候选链上执行媒体/检索调用：
  * - 遇到 401 自动调用 `refresh` 回写池凭据并在本账号重试 1 次；
@@ -798,6 +811,16 @@ export async function executeMediaWithFailover<T>(
 
   for (const target of targets) {
     const pool = env.ACCOUNT_POOL.get(env.ACCOUNT_POOL.idFromName(target.realm))
+    const circuit = await checkMediaCircuitOpen(pool, target.providerId, now)
+    if (circuit?.active) {
+      lastError = new UpstreamError({
+        kind: 'session_dead',
+        httpStatus: 503,
+        message: `短时间内渠道「${target.providerId || 'buddy'}」连续多个账号触发 12153 会话吊销，已启动 2 分钟止损熔断（请约 ${Math.max(1, circuit.retryAfterSec)} 秒后重试）`,
+        detail: 'session_dead_circuit_open',
+      })
+      continue
+    }
     const candidates = await selectMediaCandidates(pool, target.realm, target.providerId, {
       now,
       requireCredits: options.requireCredits,
@@ -872,7 +895,21 @@ export async function executeMediaWithFailover<T>(
           } catch (refreshOrRetryErr) {
             if (isRefreshRevokedError(refreshOrRetryErr) && typeof pool.markNeedsRelogin === 'function') {
               const reason = refreshOrRetryErr instanceof Error ? refreshOrRetryErr.message : String(refreshOrRetryErr)
+              const circuitRes =
+                typeof (pool as { noteSessionDeadRevoked?: (p: string, u: string, n: number) => Promise<{ active: boolean; retryAfterSec: number }> }).noteSessionDeadRevoked === 'function'
+                  ? await (pool as { noteSessionDeadRevoked: (p: string, u: string, n: number) => Promise<{ active: boolean; retryAfterSec: number }> })
+                      .noteSessionDeadRevoked(target.providerId || 'buddy', candidate.uid, Date.now())
+                      .catch(() => undefined)
+                  : undefined
               await pool.markNeedsRelogin(candidate.uid, reason, Date.now(), { nonRenewable: true, refreshRevoked: true }).catch(() => false)
+              if (circuitRes?.active) {
+                throw new UpstreamError({
+                  kind: 'session_dead',
+                  httpStatus: 503,
+                  message: `短时间内渠道「${target.providerId || 'buddy'}」连续多个账号触发 12153 会话吊销，已启动 2 分钟止损熔断（请约 ${Math.max(1, circuitRes.retryAfterSec)} 秒后重试）`,
+                  detail: 'session_dead_circuit_open',
+                })
+              }
             }
             finalError = refreshOrRetryErr
           }
@@ -1112,7 +1149,22 @@ async function callSingleOwnerWithRefresh<T>(
       } catch (refreshErr) {
         if (isRefreshRevokedError(refreshErr) && typeof pool.markNeedsRelogin === 'function') {
           const reason = refreshErr instanceof Error ? refreshErr.message : String(refreshErr)
+          const noteProbe = pool as {
+            noteSessionDeadRevoked?: (p: string, u: string, n: number) => Promise<{ active: boolean; retryAfterSec: number }>
+          }
+          const circuitRes =
+            typeof noteProbe.noteSessionDeadRevoked === 'function'
+              ? await noteProbe.noteSessionDeadRevoked(owner.providerId || 'buddy', owner.uid, Date.now()).catch(() => undefined)
+              : undefined
           await pool.markNeedsRelogin(owner.uid, reason, Date.now(), { nonRenewable: true, refreshRevoked: true }).catch(() => false)
+          if (circuitRes?.active) {
+            throw new UpstreamError({
+              kind: 'session_dead',
+              httpStatus: 503,
+              message: `短时间内渠道「${owner.providerId || 'buddy'}」连续多个账号触发 12153 会话吊销，已启动 2 分钟止损熔断（请约 ${Math.max(1, circuitRes.retryAfterSec)} 秒后重试）`,
+              detail: 'session_dead_circuit_open',
+            })
+          }
         }
         refreshed = undefined
       }
@@ -1148,6 +1200,8 @@ async function probeAndAdoptTask<T>(
 
   for (const target of targets) {
     const pool = env.ACCOUNT_POOL.get(env.ACCOUNT_POOL.idFromName(target.realm))
+    const circuit = await checkMediaCircuitOpen(pool, target.providerId, Date.now())
+    if (circuit?.active) continue
     const accounts = await pool.listAccounts(target.realm, Date.now())
     for (const acc of accounts) {
       if (probed >= MAX_PROBE_ACCOUNTS) break
@@ -1206,7 +1260,21 @@ async function probeAndAdoptTask<T>(
           } catch (retryErr) {
             if (isRefreshRevokedError(retryErr) && typeof pool.markNeedsRelogin === 'function') {
               const reason = retryErr instanceof Error ? retryErr.message : String(retryErr)
+              const circuitRes =
+                typeof (pool as { noteSessionDeadRevoked?: (p: string, u: string, n: number) => Promise<{ active: boolean; retryAfterSec: number }> }).noteSessionDeadRevoked === 'function'
+                  ? await (pool as { noteSessionDeadRevoked: (p: string, u: string, n: number) => Promise<{ active: boolean; retryAfterSec: number }> })
+                      .noteSessionDeadRevoked(target.providerId || 'buddy', acc.uid, Date.now())
+                      .catch(() => undefined)
+                  : undefined
               await pool.markNeedsRelogin(acc.uid, reason, Date.now(), { nonRenewable: true, refreshRevoked: true }).catch(() => false)
+              if (circuitRes?.active) {
+                throw new UpstreamError({
+                  kind: 'session_dead',
+                  httpStatus: 503,
+                  message: `短时间内渠道「${target.providerId || 'buddy'}」连续多个账号触发 12153 会话吊销，已启动 2 分钟止损熔断（请约 ${Math.max(1, circuitRes.retryAfterSec)} 秒后重试）`,
+                  detail: 'session_dead_circuit_open',
+                })
+              }
             }
             err = retryErr
           }

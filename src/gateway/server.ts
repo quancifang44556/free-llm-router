@@ -82,7 +82,8 @@ import {
 } from '../providers/buddy.js'
 // ⚠️ 裸名别名（官方拼写 → 聚合规范名）—— 与 canonical-models 共用同一张表，
 // 免得「面板显示的规范名」与「路由认识的别名」两处各写一份、慢慢分叉。
-import { aggregateAliasForBareModel } from '../providers/canonical-models.js'
+import { aggregateAliasForBareModel, canonicalDisplayName } from '../providers/canonical-models.js'
+import { modelAllowed } from '../store/apikeys.js'
 import {
   AGGREGATE_AUTO,
   AGGREGATE_PROVIDER_ID,
@@ -538,6 +539,13 @@ function scheduleDelayed500Refresh(params: {
       try {
         const provider = providerId === DEFAULT_PROVIDER ? bindBuddy(env) : findProvider(providerId)
         if (provider?.refresh === undefined) return
+        const circuitProbe = pool as {
+          sessionDeadCircuitStatus?: (p: string, n: number) => Promise<{ active: boolean }>
+        }
+        if (typeof circuitProbe.sessionDeadCircuitStatus === 'function') {
+          const circuit = await circuitProbe.sessionDeadCircuitStatus(providerId || DEFAULT_PROVIDER, Date.now()).catch(() => undefined)
+          if (circuit?.active) return
+        }
         const latestState = (await pool.listAccounts(params.realm, Date.now()).catch(() => []))
           .find((a) => a.uid === uid)
         if (
@@ -556,6 +564,14 @@ function scheduleDelayed500Refresh(params: {
       } catch (err) {
         const reason = err instanceof Error ? err.message : String(err)
         if (isRefreshRevokedError(err) || (providerId === 'codearts' && isCodeArtsNeedsReloginError(err))) {
+          if (isRefreshRevokedError(err)) {
+            const noteProbe = pool as {
+              noteSessionDeadRevoked?: (p: string, u: string, n: number) => Promise<unknown>
+            }
+            if (typeof noteProbe.noteSessionDeadRevoked === 'function') {
+              await noteProbe.noteSessionDeadRevoked(providerId || DEFAULT_PROVIDER, uid, Date.now()).catch(() => undefined)
+            }
+          }
           await pool
             .markNeedsRelogin(
               uid,
@@ -578,6 +594,182 @@ function scheduleDelayed500Refresh(params: {
 export const CHANNEL_BLOCKED_HINT =
   '（上游渠道校验拦截：与账号无关，多由客户端系统提示里的固定身份句或特征串触发；' +
   '网关已内置常见客户端的清洗，若仍复现请提供触发的系统提示首句）'
+
+/** 构造 `12153` 短窗止损熔断的 503 响应（附标准 `Retry-After` 头）。 */
+export function sessionDeadCircuitResponse(providerId: string, retryAfterSec: number): Response {
+  const waitSec = Math.max(1, Math.ceil(retryAfterSec))
+  const base = jsonError(
+    503,
+    `短时间内渠道「${providerId}」连续多个账号触发 12153 会话吊销，已启动 2 分钟止损熔断以保护剩余健康账号（零上游请求）。请约 ${waitSec} 秒后自动恢复，或检查设备令牌状态后单号测活提前解除。`,
+    'session_dead_circuit_open',
+  )
+  const headers = new Headers(base.headers)
+  headers.set('retry-after', String(waitSec))
+  return new Response(base.body, { status: base.status, headers })
+}
+
+/** 从进程内聚合目录缓存中查找指定 `(providerId, realm)` 最近缓存的模型列表（不发起上游请求）。 */
+function findCachedCatalogModels(
+  providerId: string,
+  realm: string,
+): import('../providers/types.js').ProviderModel[] | undefined {
+  const prefix = `${providerId}|${realm}|`
+  let latest: { models: import('../providers/types.js').ProviderModel[]; fetchedAt: number } | undefined
+  for (const [k, v] of aggregateCatalogCache) {
+    if (!k.startsWith(prefix)) continue
+    if (latest === undefined || v.fetchedAt > latest.fetchedAt) latest = v
+  }
+  return latest?.models
+}
+
+/**
+ * 为备用容灾供应商解析目标模型名（防止把不支持的模型发给备用渠道触发 `11102` 误冷 6 小时）。
+ * - `workbuddy`：直接使用 `model`（由下游 `resolveIntlAdaptiveModel` 适配）；
+ * - 其他供应商若尚无非空目录缓存：保守返回 `undefined`（避免冷启动盲试未知模型）；
+ * - 其他供应商若存在非空缓存目录：先大小写不敏感精确匹配，再匹配 `canonicalDisplayName`，都未命中返回 `undefined`。
+ */
+function resolveFailoverModelForProvider(providerId: string, realm: string, model: string): string | undefined {
+  if (providerId === 'workbuddy') return model
+  const cached = findCachedCatalogModels(providerId, realm)
+  if (cached === undefined || cached.length === 0) return undefined
+  const lower = model.toLowerCase()
+  const exact = cached.find((m) => m.id.toLowerCase() === lower)
+  if (exact !== undefined) return exact.id
+  const targetCanon = canonicalDisplayName(model)
+  if (targetCanon !== '') {
+    const byCanon = cached.find((m) => canonicalDisplayName(m.id) === targetCanon)
+    if (byCanon !== undefined) return byCanon.id
+  }
+  return undefined
+}
+
+/**
+ * 国内版 `buddy` 不可用、限流或处于 `12153` 止损熔断期时，按 `cnFailoverProviders` 顺序跨渠道容灾。
+ * - `undefined` 默认 `['workbuddy']`（兼容老部署）；
+ * - `[]` 显式关闭自动容灾（直接返回 `undefined`）；
+ * - 严格尊重子密钥模型白名单、供应商启停、模型停用及 WAF/11140/12153 熔断闸门。
+ */
+async function tryFailoverFromBuddy(params: {
+  env: Env
+  model: string
+  wantsStream: boolean
+  rawBody: unknown
+  request: Request
+  ctx?: ExecutionContext
+  sessionKey: string
+  now: number
+  reasonTag: string
+}): Promise<GatewayResult | undefined> {
+  const { env, model, wantsStream, rawBody, request, ctx, sessionKey, now, reasonTag } = params
+  try {
+    const cnPool = env.ACCOUNT_POOL.get(env.ACCOUNT_POOL.idFromName('cn'))
+    let targets: string[] = ['workbuddy']
+    try {
+      const routing = await cnPool.getRoutingConfig()
+      if (Array.isArray(routing.cnFailoverProviders)) {
+        targets = routing.cnFailoverProviders
+      }
+    } catch {
+      // 读路由配置异常时 fail-closed，避免用户显式关闭容灾后被误切流
+      return undefined
+    }
+    if (targets.length === 0) return undefined
+
+    const subkey = subkeyOf(ctx)
+    const allowRules = subkey !== undefined && subkey.limits.models.length > 0 ? subkey.limits.models : undefined
+    let lastAttemptResult: GatewayResult | undefined
+
+    for (const rawTarget of targets) {
+      const targetProviderId = rawTarget.trim().toLowerCase()
+      if (targetProviderId === '' || targetProviderId === DEFAULT_PROVIDER) continue
+      const targetProvider = findProvider(targetProviderId)
+      if (targetProvider === undefined || !targetProvider.capabilities.chat) continue
+      if (await isProviderClosedByUser(env, targetProviderId)) continue
+
+      // 解析目标分片：workbuddy 锁定 global；其余优先 cn，无账号再查 global
+      let targetRealm = targetProviderId === 'workbuddy' ? 'global' : 'cn'
+      let targetPool = env.ACCOUNT_POOL.get(env.ACCOUNT_POOL.idFromName(targetRealm))
+      let targetAccounts = await targetPool.listAccounts(targetRealm, now).catch(() => [])
+      let providerAccounts = targetAccounts.filter((a) => (a.provider ?? DEFAULT_PROVIDER) === targetProviderId)
+      if (targetProviderId !== 'workbuddy' && providerAccounts.length === 0) {
+        targetRealm = 'global'
+        targetPool = env.ACCOUNT_POOL.get(env.ACCOUNT_POOL.idFromName('global'))
+        targetAccounts = await targetPool.listAccounts('global', now).catch(() => [])
+        providerAccounts = targetAccounts.filter((a) => (a.provider ?? DEFAULT_PROVIDER) === targetProviderId)
+      }
+      if (providerAccounts.length === 0) continue
+
+      // 跳过处于 WAF / 11140 / 12153 熔断期的目标渠道
+      if (await targetPool.wafGateActive(now).catch(() => false)) continue
+      const restrictProbe = targetPool as { restrictionGateActive?: (n: number) => Promise<boolean> }
+      if (
+        typeof restrictProbe.restrictionGateActive === 'function' &&
+        (await restrictProbe.restrictionGateActive(now).catch(() => false))
+      ) {
+        continue
+      }
+      const circuitProbe = targetPool as {
+        sessionDeadCircuitStatus?: (p: string, n: number) => Promise<{ active: boolean }>
+      }
+      if (typeof circuitProbe.sessionDeadCircuitStatus === 'function') {
+        const c = await circuitProbe.sessionDeadCircuitStatus(targetProviderId, now).catch(() => undefined)
+        if (c?.active) continue
+      }
+
+      const resolvedModel = resolveFailoverModelForProvider(targetProviderId, targetRealm, model)
+      if (resolvedModel === undefined) continue
+
+      // 子密钥白名单守卫：限制了 model 的子密钥不得通过容灾越权切往未授权渠道/模型
+      if (allowRules !== undefined && !modelAllowed(`${targetProviderId}/${resolvedModel}`, allowRules)) {
+        continue
+      }
+
+      const disabledModels = await targetPool.getDisabledModels(targetProviderId).catch(() => [] as string[])
+      if (disabledModels.some((m) => m.toLowerCase() === resolvedModel.toLowerCase())) continue
+
+      const isFree = isConfirmedZeroCostModel(
+        targetProviderId,
+        resolvedModel,
+        undefined,
+        getConfirmedCatalogFreeModels(targetProviderId),
+      )
+      const hasUsable = providerAccounts.some((a) =>
+        isFree ? healthyForFreeModel(a, now, resolvedModel) : healthyForModel(a, now, resolvedModel),
+      )
+      if (!hasUsable) continue
+
+      console.log(`[failover] ${reasonTag}，自动无缝跨渠道容灾至 ${targetProviderId} (realm=${targetRealm}, 模型: ${resolvedModel})`)
+      const res = await handleProviderChat({
+        providerId: targetProviderId,
+        model: resolvedModel,
+        wantsStream,
+        rawBody,
+        request,
+        env,
+        realm: targetRealm,
+        ...(ctx !== undefined ? { ctx } : {}),
+        tried: [],
+        sessionKey,
+        failoverDepth: 1,
+      })
+      if (res.response.status < 400) {
+        void lastAttemptResult?.response.body?.cancel().catch(() => undefined)
+        return res
+      }
+      if (res.response.status === 400 || res.response.status === 422) {
+        void lastAttemptResult?.response.body?.cancel().catch(() => undefined)
+        return res
+      }
+      void lastAttemptResult?.response.body?.cancel().catch(() => undefined)
+      lastAttemptResult = res
+      console.warn(`[failover] 容灾目标 ${targetProviderId} 返回 HTTP ${res.response.status}，尝试下一候选`)
+    }
+    return lastAttemptResult
+  } catch (failoverError) {
+    console.warn('[failover] 跨渠道容灾检查失败：', failoverError)
+    return undefined
+  }
+}
 
 /**
  * `11-128`（`channel_blocked`）三阶渐进内容抢救执行器（独立预算，不换号、不罚账号）。
@@ -1713,6 +1905,35 @@ export async function handleChatCompletions(
     }
   }
 
+  // ⚠️ **`12153` 短窗连续多号吊销止损熔断门**（零上游请求，保护剩余健康号）。
+  const circuitProbe = (pool as {
+    sessionDeadCircuitStatus?: (provider: string, now: number) => Promise<{ active: boolean; retryAfterSec: number }>
+  })
+  const circuitNow = Date.now()
+  const buddyCircuit =
+    typeof circuitProbe.sessionDeadCircuitStatus === 'function'
+      ? await circuitProbe.sessionDeadCircuitStatus(DEFAULT_PROVIDER, circuitNow).catch(() => undefined)
+      : undefined
+  if (buddyCircuit?.active) {
+    if (failoverDepth === 0 && model !== '' && requestedAccount(request) === '') {
+      const fo = await tryFailoverFromBuddy({
+        env,
+        model,
+        wantsStream,
+        rawBody,
+        request,
+        ctx,
+        sessionKey,
+        now: circuitNow,
+        reasonTag: `国内版 ${DEFAULT_PROVIDER} 处于 12153 止损熔断期`,
+      })
+      if (fo !== undefined) return fo
+    }
+    return {
+      response: sessionDeadCircuitResponse(DEFAULT_PROVIDER, buddyCircuit.retryAfterSec),
+    }
+  }
+
   // ⚠️ **会话/轮级 id 在重试循环外算一次**（实测语义）。
   //
   // 官方客户端：`X-Conversation-ID` 在同一对话里恒定，`X-Conversation-Request-ID`
@@ -1772,6 +1993,7 @@ export async function handleChatCompletions(
   // restricted（上游明确标记）、model（模型级）、soft（限流）等**仍然立即记** ——
   // 它们都有明确的上游证据，不是「靠换号成功才反推」的推测。
   const blame: BlameEntry[] = []
+  let sessionDeadCircuitHit: { retryAfterSec: number } | undefined
 
   /**
    * ⚠️ **单账号池的 soft 冷却必须延迟**（2026-10-21 实测踩到）。
@@ -1856,43 +2078,21 @@ export async function handleChatCompletions(
       //
       // ⚠️ **只在 `failoverDepth === 0` 时触发**：否则会与 workbuddy 路径的
       // 反向容灾形成无限相互递归（`buddy→workbuddy→buddy→…`）。
-      if (failoverDepth === 0 && model !== '') {
-        try {
-          const intlClosed = await isProviderClosedByUser(env, 'workbuddy')
-          if (!intlClosed) {
-            const intlPool = env.ACCOUNT_POOL.get(env.ACCOUNT_POOL.idFromName('global'))
-            const intlDisabled = await intlPool.getDisabledModels('workbuddy').catch(() => [] as string[])
-            const intlFree = isConfirmedZeroCostModel(
-              'workbuddy',
-              model,
-              undefined,
-              getConfirmedCatalogFreeModels('workbuddy'),
-            )
-            const hasIntlUsable = !intlDisabled.includes(model) && (await intlPool.listAccounts('global', now)).some(
-              (a) =>
-                (a.provider ?? DEFAULT_PROVIDER) === 'workbuddy' &&
-                (intlFree ? healthyForFreeModel(a, now, model) : healthyForModel(a, now, model)),
-            )
-            if (hasIntlUsable) {
-              console.log(`[failover] 国内版 ${DEFAULT_PROVIDER} 全部不可用或已限流，自动无缝跨渠道容灾至国际版 workbuddy (模型: ${model})`)
-              discardBlame(blame, '已跨渠道容灾至国际版（blame 不移交）')
-              return await handleProviderChat({
-                providerId: 'workbuddy',
-                model,
-                wantsStream,
-                rawBody,
-                request,
-                env,
-                realm: 'global',
-                ...(ctx !== undefined ? { ctx } : {}),
-                tried: [],
-                sessionKey,
-                failoverDepth: 1,
-              })
-            }
-          }
-        } catch (failoverError) {
-          console.warn('[failover] 跨渠道容灾检查失败：', failoverError)
+      if (failoverDepth === 0 && pinnedHeader === '' && model !== '') {
+        const fo = await tryFailoverFromBuddy({
+          env,
+          model,
+          wantsStream,
+          rawBody,
+          request,
+          ctx,
+          sessionKey,
+          now,
+          reasonTag: `国内版 ${DEFAULT_PROVIDER} 全部不可用或已限流`,
+        })
+        if (fo !== undefined) {
+          discardBlame(blame, '已跨渠道容灾至国际版（blame 不移交）')
+          return fo
         }
       }
 
@@ -2164,9 +2364,19 @@ export async function handleChatCompletions(
             const refreshMsg = refreshErr instanceof Error ? refreshErr.message : String(refreshErr)
             console.error(`[refresh] ${DEFAULT_PROVIDER} ${candidate.uid} 对话续期失败：`, refreshMsg)
             if (isRefreshRevokedError(refreshErr)) {
+              // 必须先记入 12153 止损熔断窗，再调 markNeedsRelogin（否则账号已被标记待重登会被防误触跳过）
+              const circuitRes =
+                typeof (pool as { noteSessionDeadRevoked?: (p: string, u: string, n: number) => Promise<{ active: boolean; retryAfterSec: number }> }).noteSessionDeadRevoked === 'function'
+                  ? await (pool as { noteSessionDeadRevoked: (p: string, u: string, n: number) => Promise<{ active: boolean; retryAfterSec: number }> })
+                      .noteSessionDeadRevoked(DEFAULT_PROVIDER, candidate.uid, Date.now())
+                      .catch(() => undefined)
+                  : undefined
               await pool
                 .markNeedsRelogin(candidate.uid, refreshMsg, Date.now(), { nonRenewable: true, refreshRevoked: true })
                 .catch(logPoolError('markNeedsRelogin'))
+              if (circuitRes?.active) {
+                sessionDeadCircuitHit = { retryAfterSec: circuitRes.retryAfterSec }
+              }
             } else if (isRefreshUnsureError(refreshErr)) {
               postRefresh401Handled = true
               await pool
@@ -2178,6 +2388,14 @@ export async function handleChatCompletions(
             }
           }
         }
+      }
+      if (sessionDeadCircuitHit !== undefined) {
+        lastError = {
+          status: 503,
+          message: '短窗连续多号 12153 吊销，已启动止损熔断',
+          kind: 'session_dead_circuit_open',
+        }
+        break
       }
       if (!upstream.ok) {
       // 刚续期后偶发 401 或非吊销 12153 退避中：不走传统 session_dead 立即停用，轮转其他可用号。
@@ -2667,6 +2885,36 @@ export async function handleChatCompletions(
           )
         },
       }, wantsStream ? undefined : { model }, !wantsStream && buddyInboundCtx !== undefined ? { inboundHookContext: buddyInboundCtx } : undefined),
+    }
+  }
+
+  if (sessionDeadCircuitHit !== undefined) {
+    if (failoverDepth === 0 && model !== '' && pinnedHeader === '') {
+      const fo = await tryFailoverFromBuddy({
+        env,
+        model,
+        wantsStream,
+        rawBody,
+        request,
+        ctx,
+        sessionKey,
+        now: Date.now(),
+        reasonTag: `国内版 ${DEFAULT_PROVIDER} 触发 12153 止损熔断`,
+      })
+      if (fo !== undefined) {
+        discardBlame(blame, '已跨渠道容灾至国际版（blame 不移交）')
+        return fo
+      }
+    }
+    discardBlame(blame, '触发 12153 止损熔断，跳过剩余账号')
+    recordRequestFailure(pool, {
+      uid: tried[tried.length - 1] ?? '',
+      model,
+      errorKind: 'session_dead_circuit_open',
+      startedAt: requestStartedAt,
+    }, ctx)
+    return {
+      response: sessionDeadCircuitResponse(DEFAULT_PROVIDER, sessionDeadCircuitHit.retryAfterSec),
     }
   }
 
@@ -3466,6 +3714,22 @@ export async function handleProviderChat(input: {
     }
   }
 
+  // `12153` 短窗连续多号吊销止损熔断门（国际版严格遵守 intlToCnFailover 政策，熔断时不反向冲击国内版）
+  const providerCircuitProbe = (pool as {
+    sessionDeadCircuitStatus?: (provider: string, now: number) => Promise<{ active: boolean; retryAfterSec: number }>
+  })
+  const providerCircuit =
+    typeof providerCircuitProbe.sessionDeadCircuitStatus === 'function'
+      ? await providerCircuitProbe.sessionDeadCircuitStatus(providerId, Date.now()).catch(() => undefined)
+      : undefined
+  if (providerCircuit?.active) {
+    return {
+      response: sessionDeadCircuitResponse(providerId, providerCircuit.retryAfterSec),
+    }
+  }
+
+  let providerSessionDeadCircuitHit: { retryAfterSec: number } | undefined
+
   for (let attempt = 0; attempt <= maxRotate; attempt += 1) {
     const now = Date.now()
     // ⚠️ 供应商过滤交给 `pick()` 做（`provider` 字段），
@@ -3823,14 +4087,30 @@ export async function handleProviderChat(input: {
           const refreshErrMsg = refreshError instanceof Error ? refreshError.message : String(refreshError)
           console.error(`[refresh] ${providerId} 续期失败：`, refreshErrMsg)
           if (isRefreshRevokedError(refreshError) || (providerId === 'codearts' && isCodeArtsNeedsReloginError(refreshError))) {
+            const revoked = isRefreshRevokedError(refreshError)
+            const circuitRes =
+              revoked && typeof (pool as { noteSessionDeadRevoked?: (p: string, u: string, n: number) => Promise<{ active: boolean; retryAfterSec: number }> }).noteSessionDeadRevoked === 'function'
+                ? await (pool as { noteSessionDeadRevoked: (p: string, u: string, n: number) => Promise<{ active: boolean; retryAfterSec: number }> })
+                    .noteSessionDeadRevoked(providerId, picked.uid, Date.now())
+                    .catch(() => undefined)
+                : undefined
             await pool
               .markNeedsRelogin(
                 picked.uid,
                 refreshErrMsg,
                 Date.now(),
-                isRefreshRevokedError(refreshError) ? { nonRenewable: true, refreshRevoked: true } : { nonRenewable: true },
+                revoked ? { nonRenewable: true, refreshRevoked: true } : { nonRenewable: true },
               )
               .catch(logPoolError('markNeedsRelogin'))
+            if (circuitRes?.active) {
+              providerSessionDeadCircuitHit = { retryAfterSec: circuitRes.retryAfterSec }
+              lastError = {
+                status: 503,
+                message: '短窗连续多号 12153 吊销，已启动止损熔断',
+                kind: 'session_dead_circuit_open',
+              }
+              break
+            }
           } else if (isWbFamily && isRefreshUnsureError(refreshError)) {
             await pool
               .noteRefreshTransientFailure?.(picked.uid, Date.now(), {
@@ -4228,14 +4508,30 @@ export async function handleProviderChat(input: {
           refreshFailure = error instanceof Error ? error.message : String(error)
           console.error(`[refresh] ${providerId} 续期失败：`, refreshFailure)
           if (isRefreshRevokedError(error) || (providerId === 'codearts' && isCodeArtsNeedsReloginError(error))) {
+            const revoked = isRefreshRevokedError(error)
+            const circuitRes =
+              revoked && typeof (pool as { noteSessionDeadRevoked?: (p: string, u: string, n: number) => Promise<{ active: boolean; retryAfterSec: number }> }).noteSessionDeadRevoked === 'function'
+                ? await (pool as { noteSessionDeadRevoked: (p: string, u: string, n: number) => Promise<{ active: boolean; retryAfterSec: number }> })
+                    .noteSessionDeadRevoked(providerId, picked.uid, Date.now())
+                    .catch(() => undefined)
+                : undefined
             await pool
               .markNeedsRelogin(
                 picked.uid,
                 refreshFailure,
                 Date.now(),
-                isRefreshRevokedError(error) ? { nonRenewable: true, refreshRevoked: true } : { nonRenewable: true },
+                revoked ? { nonRenewable: true, refreshRevoked: true } : { nonRenewable: true },
               )
               .catch(logPoolError('markNeedsRelogin'))
+            if (circuitRes?.active) {
+              providerSessionDeadCircuitHit = { retryAfterSec: circuitRes.retryAfterSec }
+              lastError = {
+                status: 503,
+                message: '短窗连续多号 12153 吊销，已启动止损熔断',
+                kind: 'session_dead_circuit_open',
+              }
+              break
+            }
           } else if (isWbFamily && isRefreshUnsureError(error)) {
             await pool
               .noteRefreshTransientFailure?.(picked.uid, Date.now(), {
@@ -4658,6 +4954,19 @@ export async function handleProviderChat(input: {
           )
         },
       }, wantsStream ? undefined : { model }, providerInbound.opts),
+    }
+  }
+
+  if (providerSessionDeadCircuitHit !== undefined) {
+    discardBlame(blame, 'provider 触发 12153 止损熔断，跳过剩余账号')
+    recordRequestFailure(pool, {
+      uid: tried[tried.length - 1] ?? '',
+      model: `${providerId}/${model}`,
+      errorKind: 'session_dead_circuit_open',
+      startedAt: requestStartedAt,
+    }, ctx)
+    return {
+      response: sessionDeadCircuitResponse(providerId, providerSessionDeadCircuitHit.retryAfterSec),
     }
   }
 
@@ -5600,6 +5909,16 @@ export function resetAggregateCatalogCacheForTest(): void {
   aggregateCatalogInflight.clear()
 }
 
+/** 测试辅助：向进程内聚合目录缓存预置指定 `(providerId, realm)` 的模型列表。 */
+export function seedAggregateCatalogCacheForTest(
+  providerId: string,
+  realm: string,
+  models: import('../providers/types.js').ProviderModel[],
+  now = Date.now(),
+): void {
+  aggregateCatalogCache.set(`${providerId}|${realm}|seed`, { models, fetchedAt: now })
+}
+
 async function listModelsForProvider(
   env: Env,
   realm: string,
@@ -5632,6 +5951,15 @@ async function listModelsForProvider(
 
   // ⚠️ 用户关闭的家在聚合路径上也要跳过（关闭 = 彻底关掉）
   if (await isProviderClosedByUser(env, providerId)) return []
+
+  // 渠道处于 12153 短窗止损熔断期时跳过聚合目录探测（零上游请求）
+  const catCircuitProbe = (pool as {
+    sessionDeadCircuitStatus?: (p: string, n: number) => Promise<{ active: boolean }>
+  })
+  if (typeof catCircuitProbe.sessionDeadCircuitStatus === 'function') {
+    const catCircuit = await catCircuitProbe.sessionDeadCircuitStatus(providerId, now).catch(() => undefined)
+    if (catCircuit?.active) return []
+  }
 
   const uidKey = usable.map((a) => a.uid).sort().join(',')
   const baseKey = providerId === DEFAULT_PROVIDER ? `${env.UPSTREAM_CHAT_BASE ?? ''}|` : ''
@@ -5683,12 +6011,28 @@ async function listModelsForProvider(
           } catch (refreshErr) {
             const reason = refreshErr instanceof Error ? refreshErr.message : String(refreshErr)
             if (isRefreshRevokedError(refreshErr) || (providerId === 'codearts' && isCodeArtsNeedsReloginError(refreshErr))) {
+              let circuitActive = false
+              if (isRefreshRevokedError(refreshErr)) {
+                const noteProbe = pool as {
+                  noteSessionDeadRevoked?: (p: string, u: string, n: number) => Promise<{ active: boolean }>
+                }
+                if (typeof noteProbe.noteSessionDeadRevoked === 'function') {
+                  const res = await noteProbe
+                    .noteSessionDeadRevoked(providerId || DEFAULT_PROVIDER, account.uid, Date.now())
+                    .catch(() => undefined)
+                  circuitActive = res?.active === true
+                }
+              }
               await pool.markNeedsRelogin(
                 account.uid,
                 reason,
                 Date.now(),
                 isRefreshRevokedError(refreshErr) ? { nonRenewable: true, refreshRevoked: true } : { nonRenewable: true },
               ).catch(() => false)
+              if (circuitActive) {
+                lastError = refreshErr
+                break
+              }
             } else if ((providerId === 'workbuddy' || providerId === DEFAULT_PROVIDER) && isRefreshUnsureError(refreshErr)) {
               await pool
                 .noteRefreshTransientFailure?.(account.uid, Date.now(), { kind: 'unsure_refresh', reason })

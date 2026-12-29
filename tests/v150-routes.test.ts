@@ -452,8 +452,8 @@ test('warm_sweep：温和串行预热陈旧账号、跳过静态 Key/停用/待�
     assert.equal(sweepRes.failed, 0)
     assert.equal(sweepRes.skipped, 4)
     assert.deepEqual(
-      callTimes.map((c) => c.uidHint),
-      ['stale-1', 'never-sampled-2'],
+      callTimes.map((c) => c.uidHint).sort(),
+      ['never-sampled-2', 'stale-1'],
     )
     assert.ok(
       callTimes[1]!.at - callTimes[0]!.at >= 18,

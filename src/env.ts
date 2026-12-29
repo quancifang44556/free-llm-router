@@ -118,6 +118,8 @@ export interface Env {
   DEVICE_TOKEN_SDK_DIR?: string
   DEVICE_TOKEN_NODE?: string
   DEVICE_TOKEN_AUTO?: string
+  /** 动态设备令牌硬过期秒数上限（如 `300` = 5 分钟；`0` 或未设表示不启用硬作废）。 */
+  DEVICE_TOKEN_MAX_AGE_SECONDS?: string
 
   /** 自带更新（Self-Update）运行时控制与可选签名验签（见 `gateway/self-update.ts`）。 */
   SELF_UPDATE_ENABLED?: string
@@ -398,4 +400,15 @@ export const WARM_START_GAP_MS = 2_000
 /** 从 `Env` 解析启动余额温和预热开关（默认 `true` 开启，`0/false/off/no` 关闭）。 */
 export function resolveWarmStartBalance(env: Pick<Env, 'WARM_START_BALANCE'>): boolean {
   return parseEnabled(env.WARM_START_BALANCE, true)
+}
+
+/** 解析 `DEVICE_TOKEN_MAX_AGE_SECONDS`（合法范围 `0..86400`，未设或非法返回 `0` = 关闭硬作废）。 */
+export function parseDeviceTokenMaxAgeSeconds(raw: string | undefined): number {
+  const value = parseInteger(raw, 0, 86_400)
+  return value === undefined ? 0 : value
+}
+
+/** 从 `Env` 解析动态设备令牌硬过期秒数上限。 */
+export function resolveDeviceTokenMaxAgeSeconds(env: Pick<Env, 'DEVICE_TOKEN_MAX_AGE_SECONDS'>): number {
+  return parseDeviceTokenMaxAgeSeconds(env.DEVICE_TOKEN_MAX_AGE_SECONDS)
 }

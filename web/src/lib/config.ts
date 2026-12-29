@@ -32,6 +32,8 @@ export interface RoutingConfig {
   aggregatePriority?: Record<string, string[]>
   aggregateCustomGroups?: CustomAggregateGroup[]
   aggregateHiddenGroups?: string[]
+  intlToCnFailover?: boolean
+  cnFailoverProviders?: string[]
 }
 
 export interface AggregateCandidateInfo {

@@ -18,6 +18,8 @@ interface DeviceTokenAutoStatus {
 interface DeviceTokenStatus {
   ready: boolean
   stale: boolean
+  expired?: boolean
+  maxAgeSeconds?: number
   mode: 'account_push' | 'file' | 'auto' | 'push' | 'static' | 'none'
   source: 'account_push' | 'file' | 'push' | 'auto' | 'credential' | 'static' | 'none'
   tokenPrefix: string
@@ -81,19 +83,23 @@ export function DeviceTokenSection() {
   const status = q.data?.status
   const dotClass = !status
     ? 'bg-zinc-400'
-    : status.ready && !status.stale
-      ? 'bg-[#30D158]'
-      : status.ready && status.stale
-        ? 'bg-[#FF9F0A]'
-        : 'bg-zinc-400'
+    : status.expired
+      ? 'bg-[#FF453A]'
+      : status.ready && !status.stale
+        ? 'bg-[#30D158]'
+        : status.ready && status.stale
+          ? 'bg-[#FF9F0A]'
+          : 'bg-zinc-400'
 
   const stateLabel = !status
     ? '检测中…'
-    : status.ready && !status.stale
-      ? '已就绪'
-      : status.ready && status.stale
-        ? '已陈旧'
-        : '未就绪'
+    : status.expired
+      ? '已超期停发'
+      : status.ready && !status.stale
+        ? '已就绪'
+        : status.ready && status.stale
+          ? '已陈旧'
+          : '未就绪'
 
   return (
     <div className="min-w-0 px-4 pt-4 sm:px-6">
@@ -136,9 +142,17 @@ export function DeviceTokenSection() {
             {status.pushedAccountCount > 0 && (
               <span className="font-sans tabular-nums">按号推送：{status.pushedAccountCount}</span>
             )}
+            {status.maxAgeSeconds !== undefined && status.maxAgeSeconds > 0 && (
+              <span className="font-sans tabular-nums">硬过期上限：{status.maxAgeSeconds}s</span>
+            )}
           </div>
         )}
 
+        {status?.expired && (
+          <div className="mt-2 rounded-lg border border-[#FF453A]/30 bg-[#FF453A]/[0.08] px-2.5 py-1.5 text-[11.5px] text-[#C92A2A] break-words [overflow-wrap:anywhere] dark:text-[#FF6961]">
+            设备令牌已超过 DEVICE_TOKEN_MAX_AGE_SECONDS 硬过期阈值，网关已停发该头（宁缺毋滥，绝不回退旧票）。请检查刷票器是否在线。
+          </div>
+        )}
         {status?.fileError && (
           <div className="mt-2 rounded-lg border border-[#FF9F0A]/30 bg-[#FF9F0A]/[0.08] px-2.5 py-1.5 text-[11.5px] text-[#B25000] break-words [overflow-wrap:anywhere] dark:text-[#FFD60A]">
             文件读取异常：{status.fileError}
@@ -156,9 +170,13 @@ export function DeviceTokenSection() {
         )}
         <p className="text-muted-foreground mt-2 text-[11.5px] leading-relaxed break-words">
           {status?.ready
-            ? '仅对国内版 Buddy 生效（登录 / 续期 / 对话 / 计费全链路注入）。设备令牌需每 3–4 分钟定时刷新（非一次即可）；首次启用后请重新微信扫码登录一次。'
-            : '国内版 Buddy 需持续刷新的官方设备令牌（官方无 Linux 原生 SDK）。Windows 安装官方 WorkBuddy 客户端可本机零配置自动探测；Linux / Docker / ARM 部署可在任意装有官方 WorkBuddy 的 Windows 电脑用本地包 scripts/device-token/generate.cjs 加 --push 与 --ttl 900 每 3–4 分钟定时远程推送（或用 wine 写 DEVICE_TOKEN_FILE）。国际版与其他渠道无需安装。'}
+            ? '仅对国内版 Buddy 生效（登录 / 续期 / 对话 / 计费全链路注入，支持最高 64 KiB 完整真机令牌）。设备令牌需每 3–4 分钟定时刷新（非一次即可）；首次启用后请重新微信扫码登录一次。'
+            : '国内版 Buddy 需持续刷新的官方设备令牌（官方无 Linux 原生 SDK，支持最高 64 KiB 完整真机令牌）。Windows 安装官方 WorkBuddy 客户端可本机零配置自动探测；Linux / Docker / ARM 部署可在任意装有官方 WorkBuddy 的 Windows 电脑用本地包 scripts/device-token/generate.cjs 加 --push 与 --ttl 900 每 3–4 分钟定时远程推送（或用 wine 写 DEVICE_TOKEN_FILE）。国际版与其他渠道无需安装。'}
         </p>
+
+        <div className="mt-2 rounded-lg border border-[#FF9F0A]/25 bg-[#FF9F0A]/[0.06] px-2.5 py-2 text-[11.5px] leading-relaxed text-[#9A4A00] break-words dark:text-[#FFD60A]">
+          国内版如遇 401/12153，网关在 60 秒内连掉 2 个健康号后会自动触发 2 分钟止损熔断（配置了国际服时自动容灾）；切勿短时间批量反复重登多个账号，否则容易升级为 11140 限制，建议先单号低频验证。
+        </div>
 
         <div className="mt-2.5 rounded-lg border border-black/[0.06] bg-white/70 p-2.5 text-[11.5px] leading-relaxed dark:border-white/[0.07] dark:bg-white/[0.02]">
           <div className="text-foreground font-medium">只有安卓手机、没有电脑？用免 Root「Token 助手」App</div>

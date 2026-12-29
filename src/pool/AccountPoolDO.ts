@@ -44,6 +44,7 @@ import {
   type SwapStatsSnapshot,
 } from '../gateway/middleware.js'
 import { sanitizeModelFallbackMap } from '../gateway/model-fallback.js'
+import { findProvider } from '../providers/index.js'
 import {
   sanitizeAggregateCustomGroups,
   sanitizeAggregateHiddenGroups,
@@ -80,6 +81,7 @@ import {
   type AccountState,
   type RestrictionGateState,
   type SafetyOverride,
+  type SessionDeadCircuitMap,
   createAccountState,
   extractPaidStatusFromSummary,
   candidateBlock,
@@ -92,6 +94,8 @@ import {
   normalizeAccountState,
   normalizeModelForTierCheck,
   normalizeRestrictionGate,
+  normalizeSessionDeadCircuitEntry,
+  normalizeSessionDeadCircuitMap,
   pruneExpired,
   RESTRICTED_HOLD_MS,
   RESTRICTION_CALM_RESET_MS,
@@ -99,7 +103,11 @@ import {
   RESTRICTION_HOLD_MAX_MS,
   RESTRICTION_WAVE_DIV,
   restrictionThreshold,
+  SESSION_DEAD_CIRCUIT_HOLD_MS,
+  SESSION_DEAD_CIRCUIT_THRESHOLD,
+  SESSION_DEAD_CIRCUIT_WINDOW_MS,
   stepRestrictionGate,
+  stepSessionDeadCircuit,
 } from './state.js'
 import {
   accountTableVersion,
@@ -576,6 +584,37 @@ function unavailableReason(
   return ''
 }
 
+/** 国服 `buddy` 默认跨渠道容灾目标列表（兼容旧版固定切至国际版 `workbuddy`）。 */
+export const DEFAULT_CN_FAILOVER_PROVIDERS: readonly string[] = ['workbuddy']
+
+const CN_FAILOVER_MAX_PROVIDERS = 32
+
+/**
+ * 清洗国服跨渠道容灾目标供应商列表：
+ * - `undefined` 或非数组：回落 `fallback`；
+ * - 显式空数组 `[]`：保留为 `[]`（关闭自动容灾，绝不回落默认）；
+ * - 严格剔除自环 `'buddy'`、去重保序，并仅放行支持对话的有效供应商。
+ */
+export function sanitizeCnFailoverProviders(
+  raw: unknown,
+  fallback: readonly string[] = DEFAULT_CN_FAILOVER_PROVIDERS,
+): string[] {
+  if (raw === undefined || !Array.isArray(raw)) return [...fallback]
+  const out: string[] = []
+  const seen = new Set<string>()
+  for (const item of raw) {
+    if (typeof item !== 'string') continue
+    const id = item.trim().toLowerCase()
+    if (id === '' || id === 'buddy' || seen.has(id)) continue
+    const provider = findProvider(id)
+    if (provider === undefined || !provider.capabilities.chat) continue
+    seen.add(id)
+    out.push(id)
+    if (out.length >= CN_FAILOVER_MAX_PROVIDERS) break
+  }
+  return out
+}
+
 /** 账号池的对外 RPC 面（Worker 通过 stub 调用）。 */
 export interface RoutingConfig {
   strategy: RoutingStrategy
@@ -619,6 +658,13 @@ export interface RoutingConfig {
    * 把风控压力放大到国服；反向（buddy→workbuddy）仍保留。
    */
   intlToCnFailover?: boolean
+  /**
+   * 国内版 buddy 不可用、限流或触发 12153 止损熔断时的跨渠道容灾目标供应商列表（按优先级排序）。
+   * - 未设置（`undefined`）：默认 `['workbuddy']`（兼容历史行为）；
+   * - 空数组 `[]`：显式关闭自动容灾；
+   * - 自定义列表：按顺序逐家探测健康可用且支持该模型的备用供应商。
+   */
+  cnFailoverProviders?: string[]
 }
 
 /** 持久化在 DO 存储中的数据面 CORS 白名单配置（多 isolate 共享、重启不丢）。 */
@@ -1481,6 +1527,10 @@ export class AccountPoolDO extends DurableObject<Env> {
       aggregateHiddenGroups: sanitizeAggregateHiddenGroups(raw?.aggregateHiddenGroups),
       // 默认关闭：国际服问题不再自动压到国服（见 RoutingConfig 声明）
       intlToCnFailover: raw?.intlToCnFailover === true,
+      cnFailoverProviders:
+        raw?.cnFailoverProviders === undefined
+          ? [...DEFAULT_CN_FAILOVER_PROVIDERS]
+          : sanitizeCnFailoverProviders(raw.cnFailoverProviders, DEFAULT_CN_FAILOVER_PROVIDERS),
       ...(typeof raw?.autoContinuation === 'boolean' ? { autoContinuation: raw.autoContinuation } : {}),
     }
     this.cachedRoutingConfig = config
@@ -1532,6 +1582,10 @@ export class AccountPoolDO extends DurableObject<Env> {
           ? sanitizeAggregateHiddenGroups(input.aggregateHiddenGroups)
           : (cur.aggregateHiddenGroups ?? []),
       intlToCnFailover: typeof input.intlToCnFailover === 'boolean' ? input.intlToCnFailover : (cur.intlToCnFailover === true),
+      cnFailoverProviders:
+        input.cnFailoverProviders !== undefined
+          ? sanitizeCnFailoverProviders(input.cnFailoverProviders, cur.cnFailoverProviders ?? DEFAULT_CN_FAILOVER_PROVIDERS)
+          : (cur.cnFailoverProviders ?? [...DEFAULT_CN_FAILOVER_PROVIDERS]),
       ...(typeof nextAutoCont === 'boolean' ? { autoContinuation: nextAutoCont } : {}),
     }
     await this.ctx.storage.put('systemRoutingConfig', next)
@@ -2279,6 +2333,10 @@ export class AccountPoolDO extends DurableObject<Env> {
     }
 
     this.writeAccount(state, now)
+
+    // 自愈：同一 provider 任意账号成功（含单号测活成功），立即提前解除该渠道 12153 止损熔断
+    const providerKey = this.normalizeCircuitProvider(state.provider)
+    await this.healSessionDeadCircuitOnSuccess(providerKey, now)
   }
 
   /**
@@ -3816,6 +3874,155 @@ export class AccountPoolDO extends DurableObject<Env> {
 
   private async saveRestrictionGate(gate: RestrictionGateState): Promise<void> {
     await this.ctx.storage.put('restrictionGate', gate)
+  }
+
+  private sessionDeadCircuitCache?: SessionDeadCircuitMap
+  private circuitWriteChain: Promise<void> = Promise.resolve()
+
+  private normalizeCircuitProvider(provider: string | undefined): string {
+    return (provider ?? 'buddy').trim().toLowerCase() || 'buddy'
+  }
+
+  /** 串行化 `sessionDeadCircuit` 的跨 `await` 读改写，防止并发触发丢失更新。 */
+  private runCircuitMutation<T>(fn: () => Promise<T>): Promise<T> {
+    const task = this.circuitWriteChain.then(fn, fn)
+    this.circuitWriteChain = task.then(
+      () => undefined,
+      () => undefined,
+    )
+    return task
+  }
+
+  private async loadSessionDeadCircuitMap(now?: number): Promise<SessionDeadCircuitMap> {
+    if (this.sessionDeadCircuitCache === undefined) {
+      const raw = await this.ctx.storage.get<unknown>('sessionDeadCircuit')
+      this.sessionDeadCircuitCache = normalizeSessionDeadCircuitMap(raw)
+    }
+    return now === undefined
+      ? { ...this.sessionDeadCircuitCache }
+      : normalizeSessionDeadCircuitMap(this.sessionDeadCircuitCache, now)
+  }
+
+  private async saveSessionDeadCircuitMap(map: SessionDeadCircuitMap): Promise<void> {
+    // 先持久化成功再更新内存缓存，避免存储失败导致内存与磁盘状态撕裂
+    await this.ctx.storage.put('sessionDeadCircuit', map)
+    this.sessionDeadCircuitCache = map
+  }
+
+  private async healSessionDeadCircuitOnSuccess(providerKey: string, now: number): Promise<void> {
+    // 热路径快筛：缓存已加载且无对应 provider 记录时零额外 I/O、零入队开销
+    if (this.sessionDeadCircuitCache !== undefined && this.sessionDeadCircuitCache[providerKey] === undefined) {
+      return
+    }
+    await this.runCircuitMutation(async () => {
+      const map = await this.loadSessionDeadCircuitMap()
+      const existing = map[providerKey]
+      if (existing === undefined) return
+      const normalized = normalizeSessionDeadCircuitEntry(existing, now)
+      const wasActive = normalized.until > now
+      const hadHits = Object.keys(normalized.hits).length > 0
+      const nextMap: SessionDeadCircuitMap = { ...map }
+      delete nextMap[providerKey]
+      if (!wasActive && !hadHits) {
+        this.sessionDeadCircuitCache = nextMap
+        return
+      }
+      await this.saveSessionDeadCircuitMap(nextMap)
+      if (wasActive) {
+        console.log(`[session-dead-circuit] 渠道「${providerKey}」单号恢复成功，已提前解除 12153 止损熔断`)
+      }
+    })
+  }
+
+  /**
+   * 记录一次明确的 `12153` 刷新令牌吊销（必须在 `markNeedsRelogin` 之前调用）。
+   *
+   * - 防误触：若账号在调用前已 `disabled` 或已 `needsRelogin`，绝不计入滑动窗；
+   * - 按 `provider` 严格隔离：60s 窗内 2 个不同健康号触发 → 激活 2 分钟止损熔断（激活期内不续期）。
+   */
+  async noteSessionDeadRevoked(
+    provider: string,
+    uid: string,
+    now: number,
+  ): Promise<{ active: boolean; until: number; retryAfterSec: number; justTriggered: boolean; counted: boolean }> {
+    return await this.runCircuitMutation(async () => {
+      const key = this.normalizeCircuitProvider(provider)
+      const map = await this.loadSessionDeadCircuitMap(now)
+      const cur = normalizeSessionDeadCircuitEntry(map[key], now)
+      const st = this.readState(uid)
+      if (st !== undefined && (st.disabled || st.needsRelogin)) {
+        const active = cur.until > now
+        return {
+          active,
+          until: cur.until,
+          retryAfterSec: active ? Math.max(1, Math.ceil((cur.until - now) / 1000)) : 0,
+          justTriggered: false,
+          counted: false,
+        }
+      }
+
+      const res = stepSessionDeadCircuit(map[key], uid, now)
+      const nextMap: SessionDeadCircuitMap = { ...map, [key]: res.next }
+      await this.saveSessionDeadCircuitMap(nextMap)
+
+      if (res.justTriggered) {
+        console.warn(
+          `[session-dead-circuit] 渠道「${key}」在 ${SESSION_DEAD_CIRCUIT_WINDOW_MS / 1000}s 内连续 ` +
+            `${SESSION_DEAD_CIRCUIT_THRESHOLD} 个不同健康账号触发 12153 吊销，` +
+            `已启动 ${SESSION_DEAD_CIRCUIT_HOLD_MS / 1000}s 止损熔断保护剩余账号`,
+        )
+      }
+      return {
+        active: res.active,
+        until: res.next.until,
+        retryAfterSec: res.retryAfterSec,
+        justTriggered: res.justTriggered,
+        counted: true,
+      }
+    })
+  }
+
+  /** 只读查询指定 provider 的 `12153` 止损熔断状态。 */
+  async sessionDeadCircuitStatus(
+    provider: string,
+    now: number,
+  ): Promise<{
+    active: boolean
+    until: number
+    retryAfterSec: number
+    recentUids: number
+    threshold: number
+    windowMs: number
+  }> {
+    const key = this.normalizeCircuitProvider(provider)
+    const map = await this.loadSessionDeadCircuitMap(now)
+    const gate = normalizeSessionDeadCircuitEntry(map[key], now)
+    const active = gate.until > now
+    return {
+      active,
+      until: gate.until,
+      retryAfterSec: active ? Math.max(1, Math.ceil((gate.until - now) / 1000)) : 0,
+      recentUids: Object.keys(gate.hits).length,
+      threshold: SESSION_DEAD_CIRCUIT_THRESHOLD,
+      windowMs: SESSION_DEAD_CIRCUIT_WINDOW_MS,
+    }
+  }
+
+  /** 手动清除 `12153` 止损熔断（传 `provider` 仅清该渠道，否则清空全部）。 */
+  async clearSessionDeadCircuit(provider?: string): Promise<void> {
+    await this.runCircuitMutation(async () => {
+      if (provider !== undefined && provider.trim() !== '') {
+        const key = this.normalizeCircuitProvider(provider)
+        const map = await this.loadSessionDeadCircuitMap()
+        if (key in map) {
+          const nextMap: SessionDeadCircuitMap = { ...map }
+          delete nextMap[key]
+          await this.saveSessionDeadCircuitMap(nextMap)
+        }
+        return
+      }
+      await this.saveSessionDeadCircuitMap({})
+    })
   }
 
   /** IP 级拦截是否激活（只读，不记账）。 */

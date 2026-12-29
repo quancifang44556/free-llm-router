@@ -161,6 +161,7 @@ export function createNodeRuntime(databasePath?: string): NodeRuntimeContext {
     DEVICE_TOKEN_SDK_DIR: process.env.DEVICE_TOKEN_SDK_DIR?.trim(),
     DEVICE_TOKEN_NODE: process.env.DEVICE_TOKEN_NODE?.trim(),
     DEVICE_TOKEN_AUTO: process.env.DEVICE_TOKEN_AUTO?.trim(),
+    DEVICE_TOKEN_MAX_AGE_SECONDS: process.env.DEVICE_TOKEN_MAX_AGE_SECONDS?.trim(),
     SELF_UPDATE_ENABLED: process.env.SELF_UPDATE_ENABLED?.trim(),
     SELF_UPDATE_MODE: process.env.SELF_UPDATE_MODE?.trim(),
     SELF_UPDATE_REPO: process.env.SELF_UPDATE_REPO?.trim(),

@@ -1,6 +1,6 @@
 /**
  * v2.3.16 回归单测：
- * - `X-Device-Token` 5 层解析优先级、4KB 可见 ASCII 校验、域隔离与管理 API
+ * - `X-Device-Token` 5 层解析优先级、64 KiB 可见 ASCII 校验、域隔离与管理 API
  * - CN `5.13.2` / GL `5.13.4` 真机头体（`X-Auth-Method`/`X-Userinfo`/`X-Agent-Core`/`X-Feature-Module`、8 段 `baggage`）
  * - `injectBuddyClientExtras`（`cache_retention` / `reasoning_summary` / `extra_vars`）
  * - `src/upstream/device-token.ts` 纯 Web Standard 零 `node:*` 门禁
@@ -42,8 +42,10 @@ test('v2.3.16 src/upstream/device-token.ts 保持纯 Web Standard（零 node:* /
   assert.doesNotMatch(codeOnly, /\bprocess\.env\b/)
 })
 
-test('v2.3.16 isValidDeviceToken：4096 字节上限与单行可见 ASCII 校验', () => {
+test('v2.3.16 isValidDeviceToken：64 KiB 上限与单行可见 ASCII 校验', () => {
+  assert.equal(DEVICE_TOKEN_MAX_LEN, 65_536)
   assert.equal(isValidDeviceToken('v3:' + 'A'.repeat(1250)), true)
+  assert.equal(isValidDeviceToken('v3:' + 'A'.repeat(38 * 1024)), true)
   assert.equal(isValidDeviceToken('v3:' + 'a'.repeat(DEVICE_TOKEN_MAX_LEN - 3)), true)
   assert.equal(isValidDeviceToken('v3:' + 'a'.repeat(DEVICE_TOKEN_MAX_LEN)), false)
   assert.equal(isValidDeviceToken(''), false)

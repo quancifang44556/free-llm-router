@@ -128,12 +128,38 @@ export async function runWarmBalanceSweep(
     if (isStopped()) return { refreshed, failed, skipped, aborted: true }
     const pool = env.ACCOUNT_POOL.get(env.ACCOUNT_POOL.idFromName(realm))
     const snapshotNow = nowFn()
-    const accounts = await pool.listAccounts(realm, snapshotNow)
+    const rawAccounts = await pool.listAccounts(realm, snapshotNow)
+    // Fisher-Yates 随机洗牌副本，避免每次重启按固定账号序齐刷上游
+    const accounts = [...rawAccounts]
+    for (let i = accounts.length - 1; i > 0; i -= 1) {
+      const j = Math.floor(Math.random() * (i + 1))
+      const tmp = accounts[i]!
+      accounts[i] = accounts[j]!
+      accounts[j] = tmp
+    }
+    const circuitOpenCache = new Map<string, boolean>()
 
     for (const account of accounts) {
       if (isStopped()) return { refreshed, failed, skipped, aborted: true }
       const providerId = account.provider ?? 'buddy'
       if (disabledProviders.has(providerId)) {
+        skipped += 1
+        continue
+      }
+
+      // 跳过处于 12153 短窗止损熔断期的供应商账号，避免预热触碰上游风控
+      let circuitOpen = circuitOpenCache.get(providerId)
+      if (circuitOpen === undefined) {
+        const probe = pool as {
+          sessionDeadCircuitStatus?: (p: string, n: number) => Promise<{ active: boolean }>
+        }
+        circuitOpen =
+          typeof probe.sessionDeadCircuitStatus === 'function'
+            ? await probe.sessionDeadCircuitStatus(providerId, nowFn()).then((s) => Boolean(s?.active)).catch(() => false)
+            : false
+        circuitOpenCache.set(providerId, circuitOpen)
+      }
+      if (circuitOpen) {
         skipped += 1
         continue
       }
@@ -152,7 +178,8 @@ export async function runWarmBalanceSweep(
       }
 
       if (attempted > 0 && gapMs > 0) {
-        const slept = await interruptibleSleep(gapMs, options.signal)
+        const cnJitter = providerId === 'buddy' ? Math.floor(Math.random() * Math.min(gapMs, 3_000)) : 0
+        const slept = await interruptibleSleep(gapMs + cnJitter, options.signal)
         if (!slept || isStopped()) {
           return { refreshed, failed, skipped, aborted: true }
         }
@@ -166,7 +193,11 @@ export async function runWarmBalanceSweep(
       })
       if (isStopped()) return { refreshed, failed, skipped, aborted: true }
       if (outcome.ok) refreshed += 1
-      else failed += 1
+      else {
+        failed += 1
+        // 失败后立即失效同轮缓存，确保下一个同渠道账号立刻感知可能新触发的 12153 止损熔断
+        circuitOpenCache.delete(providerId)
+      }
     }
   }
 

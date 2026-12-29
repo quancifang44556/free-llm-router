@@ -1472,3 +1472,109 @@ export function stepRestrictionGate(
     holdMs: 0,
   }
 }
+
+// ═══════════════════════════════════════════════════════════════════════════
+// `12153` 短窗连续多号会话吊销止损熔断门（按 provider 隔离，保护剩余健康号）
+// ═══════════════════════════════════════════════════════════════════════════
+
+/** `12153` 止损熔断观测滑动窗口（60 秒）。 */
+export const SESSION_DEAD_CIRCUIT_WINDOW_MS = 60_000
+/** 窗口内触发止损熔断所需的不同健康账号数（2 个）。 */
+export const SESSION_DEAD_CIRCUIT_THRESHOLD = 2
+/** 止损熔断暂停派发时长（2 分钟，激活期内不续期）。 */
+export const SESSION_DEAD_CIRCUIT_HOLD_MS = 2 * 60_000
+
+export interface SessionDeadCircuitEntry {
+  until: number
+  hits: Record<string, number>
+  lastTriggeredAt: number
+}
+
+export type SessionDeadCircuitMap = Record<string, SessionDeadCircuitEntry>
+
+/** 归一单个 provider 的 `12153` 熔断条目，按 `now` 自动剔除窗外 `hits`。 */
+export function normalizeSessionDeadCircuitEntry(raw: unknown, now?: number): SessionDeadCircuitEntry {
+  const o = raw !== null && typeof raw === 'object' && !Array.isArray(raw) ? (raw as Record<string, unknown>) : {}
+  const until = typeof o.until === 'number' && Number.isFinite(o.until) && o.until > 0 ? o.until : 0
+  const lastTriggeredAt =
+    typeof o.lastTriggeredAt === 'number' && Number.isFinite(o.lastTriggeredAt) && o.lastTriggeredAt > 0
+      ? o.lastTriggeredAt
+      : 0
+  const hits: Record<string, number> = {}
+  if (o.hits !== null && typeof o.hits === 'object' && !Array.isArray(o.hits)) {
+    for (const [k, v] of Object.entries(o.hits as Record<string, unknown>)) {
+      if (typeof v === 'number' && Number.isFinite(v) && v > 0) {
+        if (now === undefined || now - v <= SESSION_DEAD_CIRCUIT_WINDOW_MS) {
+          hits[k] = v
+        }
+      }
+    }
+  }
+  return { until, hits, lastTriggeredAt }
+}
+
+/** 归一整个 `sessionDeadCircuit` 映射表。 */
+export function normalizeSessionDeadCircuitMap(raw: unknown, now?: number): SessionDeadCircuitMap {
+  const out: SessionDeadCircuitMap = {}
+  if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) return out
+  for (const [key, val] of Object.entries(raw as Record<string, unknown>)) {
+    const cleanKey = key.trim().toLowerCase()
+    if (cleanKey === '') continue
+    out[cleanKey] = normalizeSessionDeadCircuitEntry(val, now)
+  }
+  return out
+}
+
+/**
+ * 推进一次指定 provider 的 `12153` 吊销止损熔断状态机（纯函数）。
+ *
+ * - 激活期内（`gate.until > now`）：不续期、不新增 `hits`；
+ * - 60s 窗内累计 2 个不同健康账号触发 → 激活 2 分钟止损熔断并清空 `hits`。
+ */
+export function stepSessionDeadCircuit(
+  prev: SessionDeadCircuitEntry | undefined,
+  uid: string,
+  now: number,
+): {
+  next: SessionDeadCircuitEntry
+  active: boolean
+  justTriggered: boolean
+  retryAfterSec: number
+  recentUids: number
+} {
+  const gate = normalizeSessionDeadCircuitEntry(prev, now)
+  if (gate.until > now) {
+    return {
+      next: gate,
+      active: true,
+      justTriggered: false,
+      retryAfterSec: Math.max(1, Math.ceil((gate.until - now) / 1000)),
+      recentUids: Object.keys(gate.hits).length,
+    }
+  }
+
+  gate.hits[uid] = now
+  const recentUids = Object.keys(gate.hits).length
+  if (recentUids >= SESSION_DEAD_CIRCUIT_THRESHOLD) {
+    const next: SessionDeadCircuitEntry = {
+      until: now + SESSION_DEAD_CIRCUIT_HOLD_MS,
+      hits: {},
+      lastTriggeredAt: now,
+    }
+    return {
+      next,
+      active: true,
+      justTriggered: true,
+      retryAfterSec: Math.ceil(SESSION_DEAD_CIRCUIT_HOLD_MS / 1000),
+      recentUids: 0,
+    }
+  }
+
+  return {
+    next: gate,
+    active: false,
+    justTriggered: false,
+    retryAfterSec: 0,
+    recentUids,
+  }
+}

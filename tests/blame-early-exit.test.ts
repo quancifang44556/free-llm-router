@@ -95,7 +95,7 @@ test('🔴 六个出口都必须丢弃 blame：4 个早退 + 2 个循环尾', ()
   // 所以这里把「有几个出口、分别在哪」钉死：新增早退分支却忘了 discardBlame 时，
   // 这条测试会红，而不是等下一次线上事故。
   const calls = [...SRC.matchAll(/discardBlame\(blame, '([^']+)'\)/g)].map((m) => m[1]!)
-  assert.equal(calls.length, 6, `应有 6 个丢弃点，实际 ${calls.length}：${calls.join(' | ')}`)
+  assert.equal(calls.length, 9, `应有 9 个丢弃点，实际 ${calls.length}：${calls.join(' | ')}`)
 
   const joined = calls.join(' | ')
   for (const [label, pattern] of [
@@ -103,6 +103,8 @@ test('🔴 六个出口都必须丢弃 blame：4 个早退 + 2 个循环尾', ()
     ['buddy → 国际版容灾', /跨渠道容灾至国际版/],
     ['provider → 国内版容灾', /跨渠道容灾至国内版/],
     ['buddy 无可用账号', /没有可用账号/],
+    ['buddy 12153 止损熔断', /触发 12153 止损熔断/],
+    ['provider 12153 止损熔断', /provider 触发 12153 止损熔断/],
     ['buddy 循环尾', /(^|\| )全池同样失败( \||$)/],
     ['provider 循环尾', /provider 路径全池同样失败/],
   ] as const) {
