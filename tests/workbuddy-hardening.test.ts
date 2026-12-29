@@ -17,8 +17,8 @@ import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import path from 'node:path'
 
+import { KEEPALIVE_MAX_PER_RUN } from '../src/env.ts'
 import {
-  KEEPALIVE_MAX_PER_RUN,
   annotateModelEntry,
   refreshExpiringCredentials,
   resetKeepaliveTurnStateForTest,

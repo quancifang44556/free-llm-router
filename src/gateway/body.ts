@@ -39,6 +39,11 @@ export class BodyTooLargeError extends Error {
   }
 }
 
+// clone() 产生的两支流共享取消结果。预检若等待 cancel()，就会和等预检返回的原流互相阻塞。
+function cancelReader(reader: ReadableStreamDefaultReader<Uint8Array>): void {
+  void reader.cancel().catch(() => undefined)
+}
+
 /**
  * 读 JSON，但**有硬上限**。
  *
@@ -68,7 +73,7 @@ export async function readJsonCapped(
       total += value.byteLength
       if (total > limit) {
         // ⚠️ 必须 cancel：否则底层 socket 会把剩余字节继续推进来
-        await reader.cancel().catch(() => undefined)
+        cancelReader(reader)
         throw new BodyTooLargeError(limit, total)
       }
       chunks.push(value)
@@ -109,7 +114,7 @@ export async function readBytesCapped(
       if (value === undefined) continue
       total += value.byteLength
       if (total > limit) {
-        await reader.cancel().catch(() => undefined)
+        cancelReader(reader)
         throw new BodyTooLargeError(limit, total)
       }
       chunks.push(value)
@@ -189,7 +194,7 @@ export async function readTextCappedEx(
     }
   } finally {
     // ⚠️ 必须 cancel：否则底层 socket 会把剩余字节继续推进来
-    await reader.cancel().catch(() => undefined)
+    if (truncated) cancelReader(reader)
     reader.releaseLock?.()
   }
   const buf = new Uint8Array(total)
