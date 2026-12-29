@@ -315,7 +315,7 @@ test('🔴 旧 state 没有 `samples` 字段时：不崩、补空、随后能正
     const acc = await readAccount(pool, uid, t0)
     assert.equal(acc.credits, 1000)
     assert.equal(acc.samples.length, 1, '旧记录必须在第一次刷新后正常开始采样')
-    assert.deepEqual(acc.samples[0], { at: t0, credits: 1000 })
+    assert.deepEqual(acc.samples[0], { at: t0, credits: 1000, expiryBuckets: [] })
   } finally {
     db.close()
   }

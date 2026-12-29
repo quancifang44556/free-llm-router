@@ -53,11 +53,17 @@ import {
 import { appendBalanceSample, adjustSamplesForExpiredDrop, detectBurnRate } from './burn-rate.js'
 import {
   type BalanceUnit,
-  extractExpiryBuckets,
+  codeArtsExpiryAdjustment,
+  expiredPeakDrop,
+  expiredRefreshAmount,
+  extractExpiryDetails,
+  hasCodeArtsDetails,
   type ExpiryBucket,
+  type ExpiryDetails,
   normalizeBalanceUnit,
   PERMANENT_PACKAGE_HORIZON_MS,
   resolveEffectiveCredits,
+  round6,
 } from './expiry.js'
 import {
   DEFAULT_CEILING_PCT,
@@ -115,14 +121,15 @@ import {
   writeSession,
   deleteCredential,
   deleteLoginSession,
-  insertRequestLog,
+  appendRequestLogWithUsage,
   queryRequestLogs,
   clearRequestLogs,
+  parseExpiryBuckets,
+  parseExpiryDetails,
   recordCreditSnapshot,
   summarizeCreditDeltas,
   queryModelCreditRates,
   queryModelCostRates,
-  accumulateCreditDaily,
   queryDailyCredits,
   ensureCreditLedgersBackfilled,
   queryCreditsPeriodSummary,
@@ -134,6 +141,7 @@ import {
   type RequestLogFilter,
   type RequestLogJson,
   type RequestLogQueryResult,
+  type SqlStorage,
   type CreditDeltaSummary,
   type ModelCreditRate,
   type ModelCostRateStat,
@@ -824,6 +832,127 @@ function prunedCopy(state: AccountState, now: number): AccountState {
   return copy
 }
 
+/** 媒体路由允许零余额兜底。受锁永久号不能通过展示观测变成零余额或临期号。 */
+function wouldBypassPermanentLock(state: AccountState, display: NonNullable<AccountState['displayBalance']>, now: number): boolean {
+  const trusted = resolveEffectiveCredits(state, now)
+  if (trusted.credits <= 0 || trusted.expiring > 0) return false
+  const shown = resolveEffectiveCredits(display, now)
+  return shown.credits <= 0 || shown.expiring > 0
+}
+
+type HistoricalBalance = {
+  at: number; credits: number; expiring: number; earliest_expiry: number; expiry_buckets: string; unit: string; provider: string
+}
+
+function historicalBuckets(row: HistoricalBalance): ExpiryBucket[] | undefined {
+  const buckets = parseExpiryBuckets(row.expiry_buckets)
+  if (buckets.length) return buckets
+  if (row.expiring > 0 && row.earliest_expiry > 0) return [{ expiry: row.earliest_expiry, amount: row.expiring }]
+  return row.expiring === 0 && row.expiry_buckets === '[]' ? [] : undefined
+}
+
+/** 覆盖当前余额前先恢复旧采样和独立峰值，再用扣费后的剩余量限制历史批次。 */
+function restoreExpiryBaselines(sql: SqlStorage, state: AccountState): void {
+  const missing = state.samples.filter(s => s.expiryBuckets === undefined)
+  const peak = state.ceilingPeakCredits
+  const missingPeak = peak !== undefined && state.ceilingPeakExpiryBuckets === undefined
+  if (!missing.length && !missingPeak) return
+  const unit = normalizeBalanceUnit(state.balanceUnit, state.provider)
+  const held = state.expiryBuckets ?? (state.creditsExpiring > 0 && state.creditsEarliestExpiry > 0
+    ? [{ expiry: state.creditsEarliestExpiry, amount: state.creditsExpiring }] : [])
+  if (missing.length) {
+    const rows = sql.exec<HistoricalBalance>(
+      `SELECT at, credits, expiring, earliest_expiry, expiry_buckets, unit, provider FROM credit_snapshots
+       WHERE realm = ? AND uid = ? AND at IN (${missing.map(() => '?').join(',')}) ORDER BY id DESC`,
+      state.realm, state.uid, ...missing.map(s => s.at),
+    ).toArray()
+    // 仅无批次信息的旧点参与配对。已确认的空桶也不能消耗同毫秒的快照。
+    for (const sample of missing.reverse()) {
+      const index = rows.findIndex(r => r.at === sample.at && round6(r.credits) === sample.credits &&
+        normalizeBalanceUnit(r.unit, r.provider) === unit)
+      if (index < 0) continue
+      const buckets = historicalBuckets(rows.splice(index, 1)[0]!)
+      if (buckets) sample.expiryBuckets = buckets
+    }
+    const last = state.samples.at(-1)
+    if (last && last.expiryBuckets === undefined && last.credits === state.credits) {
+      last.expiryBuckets = held
+    }
+  }
+  if (missingPeak && state.samples.length) {
+    // 六条风控采样可能已滚过峰值。旧版无重置时间时，用最后采样之前最近的同单位峰值快照。
+    const resetAt = state.ceilingPeakResetAt ?? 0
+    const sample = state.samples.find(s => s.at >= resetAt && s.credits === peak)
+    if (sample?.expiryBuckets !== undefined) {
+      state.ceilingPeakExpiryBuckets = sample.expiryBuckets
+    } else {
+      const row = sql.exec<HistoricalBalance>(
+        `SELECT at, credits, expiring, earliest_expiry, expiry_buckets, unit, provider FROM credit_snapshots
+         WHERE realm = ? AND uid = ? AND at >= ? AND at <= ? AND credits >= ?
+           AND (unit = ? OR (unit = '' AND provider = ?)) ORDER BY at DESC, id DESC LIMIT 1`,
+        state.realm, state.uid, resetAt, state.samples.at(-1)!.at, peak, unit, state.provider,
+      ).toArray()[0]
+      if (row && normalizeBalanceUnit(row.unit, row.provider) === unit) {
+        const buckets = historicalBuckets(row)
+        if (buckets) state.ceilingPeakExpiryBuckets = buckets
+      }
+    }
+  }
+  const restored = new Set<number>()
+  for (const sample of missing) for (const b of sample.expiryBuckets ?? []) restored.add(b.expiry)
+  if (missingPeak) for (const b of state.ceilingPeakExpiryBuckets ?? []) restored.add(b.expiry)
+  for (const expiry of restored) {
+    limitExpiryResidue(state, expiry, held.find(b => b.expiry === expiry)?.amount ?? 0)
+  }
+}
+
+/** 消费掉的旧额度不可能再到期，即使随后补发同一到期时刻的新额度。 */
+function limitExpiryResidue(state: AccountState, expiry: number, left: number): void {
+  const limit = (buckets: ExpiryBucket[]) => buckets
+    .map(b => b.expiry === expiry && b.amount > left ? { expiry, amount: left } : b)
+    .filter(b => b.amount > 0)
+  for (const sample of state.samples) {
+    if (sample.expiryBuckets) sample.expiryBuckets = limit(sample.expiryBuckets)
+    if (sample.expiryRounding?.expiry === expiry) delete sample.expiryRounding
+  }
+  if (state.ceilingPeakExpiryBuckets) state.ceilingPeakExpiryBuckets = limit(state.ceilingPeakExpiryBuckets)
+  if (state.ceilingPeakExpiryRounding?.expiry === expiry) delete state.ceilingPeakExpiryRounding
+}
+
+/** 到期桶被刷新或扣费移除时，同步调整风控基线，避免下次刷新再把同一笔过期当作消费。 */
+function settleExpiredBaseline(
+  sql: SqlStorage, state: AccountState, expired: number, now: number, adjusted?: ReturnType<typeof codeArtsExpiryAdjustment>,
+): void {
+  restoreExpiryBaselines(sql, state)
+  if (adjusted && adjusted.expired > expired && state.expiryBuckets) {
+    const extra = { expiry: adjusted.expiry, amount: round6(adjusted.expired - expired) }
+    // 只为本次结算还原已确认的到期量。若首批原已归零，必须有该批的独立持有证据。
+    const held = state.expiryBuckets.find(b => b.expiry === extra.expiry)
+    const restore = (buckets: ExpiryBucket[], rounding?: ExpiryBucket) => {
+      if (!held) return rounding?.expiry === extra.expiry ? [extra, ...buckets] : buckets
+      return buckets.map(b => b.expiry === held.expiry && b.amount === held.amount
+        ? { expiry: b.expiry, amount: round6(b.amount + extra.amount) } : b)
+    }
+    for (const s of state.samples) if (s.expiryBuckets) s.expiryBuckets = restore(s.expiryBuckets, s.expiryRounding)
+    if (state.ceilingPeakExpiryBuckets) {
+      state.ceilingPeakExpiryBuckets = restore(state.ceilingPeakExpiryBuckets, state.ceilingPeakExpiryRounding)
+    }
+    state.expiryBuckets = restore(state.expiryBuckets, extra)
+  }
+  expired = adjusted?.expired ?? expired
+  if (expired <= 0) return
+  const due = state.expiryBuckets?.filter(b => b.expiry <= now) ??
+    [{ expiry: state.creditsEarliestExpiry, amount: expired }]
+  // 缺失快照且无法确认批次归属的高余额旧点，不能作为消费起点。
+  const baseline = round6(state.credits - expired)
+  const known = state.samples.filter(s => s.expiryBuckets !== undefined || s.credits <= baseline)
+  state.samples = adjustSamplesForExpiredDrop(known, expired, now, due)
+  if (state.ceilingPeakCredits !== undefined) {
+    state.ceilingPeakCredits = round6(state.ceilingPeakCredits - expiredPeakDrop(state, now, expired))
+  }
+  for (const b of due) limitExpiryResidue(state, b.expiry, 0)
+}
+
 export class AccountPoolDO extends DurableObject<Env> {
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env)
@@ -894,12 +1023,17 @@ export class AccountPoolDO extends DurableObject<Env> {
         )
         continue
       }
-      const state = normalizeAccountState(parsed)
-      if (state !== undefined) index.set(state)
-      else index.skippedRows += 1
+      const state = normalizeAccountState(parsed, realm)
+      if (state !== undefined) {
+        if (realm === this.realm) this.restorePeakOnRead(state)
+        index.set(state)
+      } else index.skippedRows += 1
     }
     // 非本分片仍由所属 DO 管理。无有效 uid 或损坏的历史行照旧计入 total、跳过选号，不缓存残缺索引。
     if (realm === this.realm && rows.length === index.byUid.size) {
+      // 旧峰值补全可能在加载过程中推进了本分片的写入版本。
+      index.version = this.versions.get(realm) ?? index.version
+      index.sqlVersion = accountTableVersion(this.ctx.storage.sql, realm)
       this.versions.set(realm, index.version)
       this.accountIndex = index
     }
@@ -941,11 +1075,22 @@ export class AccountPoolDO extends DurableObject<Env> {
 
   private writeAccount(state: AccountState, now: number): void {
     // 强制对齐分片 realm，防止外部传入错位 realm 污染跨分片数据。
-    const aligned: AccountState = state.realm === this.realm ? state : { ...state, realm: this.realm }
+    let aligned: AccountState = state.realm === this.realm ? state : { ...state, realm: this.realm }
+    if (aligned.coolKind !== 'hard' && aligned.hardBalancePendingSince !== undefined) {
+      aligned = { ...aligned, hardBalancePendingSince: undefined }
+    }
     const raw = JSON.stringify(aligned)
     const prevSqlVersion = accountTableVersion(this.ctx.storage.sql, this.realm)
     persistAccount(this.ctx.storage.sql, aligned.uid, this.realm, raw, now)
     this.accountChanged(this.realm, aligned.uid, prevSqlVersion, raw)
+  }
+
+  /** 仅补全旧字段或更新展示余额时，不改写上一笔可信操作的时间。 */
+  private writeWithoutAdvancingTime(state: AccountState): void {
+    const row = this.ctx.storage.sql.exec<{ updated_at: number }>(
+      'SELECT updated_at FROM accounts WHERE realm = ? AND uid = ?', this.realm, state.uid,
+    ).one()
+    this.writeAccount(state, row.updated_at)
   }
 
   /** 写入 / 覆盖一个账号的完整状态。 */
@@ -954,7 +1099,15 @@ export class AccountPoolDO extends DurableObject<Env> {
   }
 
   async getAccount(uid: string): Promise<AccountState | undefined> {
-    return this.readState(uid)
+    const state = this.readState(uid)
+    if (state) this.restorePeakOnRead(state)
+    return state
+  }
+
+  private restorePeakOnRead(state: AccountState): void {
+    if (state.ceilingPeakCredits === undefined || state.ceilingPeakExpiryBuckets !== undefined) return
+    restoreExpiryBaselines(this.ctx.storage.sql, state)
+    if (state.ceilingPeakExpiryBuckets !== undefined) this.writeWithoutAdvancingTime(state)
   }
 
   /** 所有读改写操作都在独立副本上进行，SQL 写入失败不会污染索引。单条冷读无需预热整个池。 */
@@ -965,7 +1118,7 @@ export class AccountPoolDO extends DurableObject<Env> {
       return state === undefined ? undefined : structuredClone(state)
     }
     const raw = readAccount(this.ctx.storage.sql, uid, realm)
-    return raw === undefined ? undefined : normalizeAccountState(JSON.parse(raw))
+    return raw === undefined ? undefined : normalizeAccountState(JSON.parse(raw), realm)
   }
 
   /**
@@ -1019,13 +1172,25 @@ export class AccountPoolDO extends DurableObject<Env> {
     // 放在这里而不是启动钩子：DO 没有可靠的「启动」时机，而 listAccounts
     // 是所有读路径的必经之处，天然覆盖「老数据第一次被访问」。
     const migrated = await this.ctx.storage.get<boolean>('buddyIdMigrated')
-    if (migrated !== true) {
+    // 共享库允许跨分片查看，迁移和完成标记只能由所属分片写入。
+    if (realm === this.realm && migrated !== true) {
       await this.migrateBuddyIds(realm, now)
       await this.ctx.storage.put('buddyIdMigrated', true)
     }
 
     const out: AccountState[] = []
     for (const state of this.accounts(realm).byUid.values()) out.push(prunedCopy(state, now))
+    // 面板和媒体路由共用此列表。未开锁时整组展示，不随旧可信桶的到期切换观测。
+    if (out.some(a => a.displayBalance)) {
+      const locks = await this.getPermanentLocks()
+      for (const a of out) {
+        const display = a.displayBalance
+        if (!display) continue
+        delete a.displayBalance
+        if (locks[a.provider] === true && wouldBypassPermanentLock(a, display, now)) continue
+        Object.assign(a, display)
+      }
+    }
     return out
   }
 
@@ -1751,6 +1916,7 @@ export class AccountPoolDO extends DurableObject<Env> {
         // 现在改由**独立一步**在余额落盘之后显式判定，且**只清这一维**。
         state.until = nextDay4AmUtc8(now)
         state.coolKind = 'hard'
+        state.hardBalancePendingSince = now
         state.reason = input.reason ?? 'credit exhausted'
         break
       }
@@ -2030,9 +2196,14 @@ export class AccountPoolDO extends DurableObject<Env> {
       state.tokenUsage.output += usage.output
     }
 
-    if (typeof costCredits === 'number' && Number.isFinite(costCredits) && costCredits > 0) {
+    // 与请求日志逐笔量化后再扣减，半个微积分不能在两条路径上舍入到不同方向。
+    const cost = round6(costCredits ?? 0)
+    if (cost > 0) {
+      delete state.expiryRounding
+      if (Number.isFinite(now)) state.lastChargeAt = Math.max(state.lastChargeAt ?? now, now)
       // 实时扣减前先对已过期但未刷新的临时额度做惰性归零，避免错把过期额度当有效余额抵扣。
       const eff = resolveEffectiveCredits(state, now)
+      settleExpiredBaseline(this.ctx.storage.sql, state, eff.expiredUnrefreshed, now)
       if (eff.expiredUnrefreshed > 0) {
         state.credits = eff.credits
         state.creditsExpiring = eff.expiring
@@ -2042,7 +2213,7 @@ export class AccountPoolDO extends DurableObject<Env> {
       }
       // 同步按到期升序扣减 expiryBuckets，杜绝已消耗的临期额度在 resolveEffectiveCredits 中复活或被二次扣除
       const hadBuckets = Array.isArray(state.expiryBuckets) && state.expiryBuckets.length > 0
-      let remainingCost = costCredits
+      let remainingCost = cost
       let bucketsEmptied = false
       if (hadBuckets) {
         const nextBuckets: ExpiryBucket[] = []
@@ -2059,8 +2230,9 @@ export class AccountPoolDO extends DurableObject<Env> {
           }
           if (remainingCost > 0) {
             const take = Math.min(bucket.amount, remainingCost)
-            const left = Math.round((bucket.amount - take) * 1e6) / 1e6
-            remainingCost = Math.round((remainingCost - take) * 1e6) / 1e6
+            const left = round6(bucket.amount - take)
+            limitExpiryResidue(state, bucket.expiry, left)
+            remainingCost = round6(remainingCost - take)
             if (left > 0) nextBuckets.push({ expiry: bucket.expiry, amount: left })
           } else {
             nextBuckets.push(bucket)
@@ -2081,13 +2253,17 @@ export class AccountPoolDO extends DurableObject<Env> {
         delete state.expiryBuckets
         state.creditsEarliestExpiry = 0
       } else {
-        state.creditsExpiring = Math.max(0, Math.round((state.creditsExpiring - costCredits) * 1e6) / 1e6)
+        state.creditsExpiring = round6(state.creditsExpiring - cost)
+        if (!hadBuckets && state.creditsEarliestExpiry > 0) {
+          limitExpiryResidue(state, state.creditsEarliestExpiry, state.creditsExpiring)
+        }
         if (state.creditsExpiring === 0) {
           delete state.expiryBuckets
           state.creditsEarliestExpiry = 0
         }
       }
-      state.credits = Math.max(0, Math.round((state.credits - costCredits) * 1e6) / 1e6)
+      state.credits = round6(eff.credits - cost)
+      delete state.displayBalance
     }
 
     // 用「真实成功」反证弱证据的模型冷却（见上方注释）。
@@ -2153,19 +2329,125 @@ export class AccountPoolDO extends DurableObject<Env> {
     },
   ): Promise<boolean> {
     const state = this.readState(uid)
-    if (state === undefined) return false
-
-    // ⚠️ 只改额度、到期桶、采样与可选付费标识。**绝不动** until / breakerUntil / degradeUntil /
-    // modelCooldowns / disabled / fails —— 那是惩罚态，与余额无关。
-    // ⚠️ NaN / Infinity 防护：非有限值一律按 0 落盘。
-    // 余额（credits / expiring）保留 6 位小数，避免上游小数积分被截断为 0 或丢精度。
-    const safe = (v: number): number => (Number.isFinite(v) ? Math.max(0, Math.trunc(v)) : 0)
-    const safeCredits = (v: number): number => (Number.isFinite(v) ? Math.round(Math.max(0, v) * 1e6) / 1e6 : 0)
+    if (state === undefined || !Number.isFinite(now)) return false
+    // 批量刷新传整批起点。倒流时接受余额，但不能借用前一快照的时刻记账或采样。
+    now = Math.trunc(now)
+    const { lastAt, chargeAt } = this.ctx.storage.sql.exec<{ lastAt: number | null; chargeAt: number | null }>(
+      `SELECT (SELECT MAX(at) FROM credit_snapshots WHERE realm = ? AND uid = ?) AS lastAt,
+              (SELECT MAX(time) FROM request_logs WHERE realm = ? AND uid = ? AND time > ? AND credit > 0
+               AND status >= 200 AND status < 300) AS chargeAt`,
+      this.realm, uid, this.realm, uid, now,
+    ).one()
+    const observedAt = Math.max(lastAt ?? now, state.samples.at(-1)?.at ?? now,
+      state.lastChargeAt ?? now, chargeAt ?? now, state.hardBalancePendingSince ?? now)
+    const outOfOrder = now < observedAt
+    const rawEarliestExpiry = Number.isFinite(balance.earliestExpiry) ? Math.trunc(balance.earliestExpiry) : 0
+    const total = round6(balance.credits)
+    const temporary = round6(balance.expiring)
+    let packages = balance.packages
+    const expired = Math.min(total, expiredRefreshAmount(packages, temporary, rawEarliestExpiry, now, state.provider))
+    const credits = round6(total - expired)
+    const unit = normalizeBalanceUnit(balance.unit ?? state.balanceUnit, state.provider)
+    const expiring = round6(temporary - expired)
+    // 扣减与建桶共用原始合计和首批时间。已知期限时，仅以剩余有效桶确定临期额和首批日期。
+    const activeExpiry = () => {
+      const { expiryBuckets, expiryRounding } = extractExpiryDetails(packages, temporary, rawEarliestExpiry, now, {
+        capToExpiring: true, provider: state.provider,
+      })
+      return {
+        expiryBuckets, expiryRounding,
+        creditsExpiring: rawEarliestExpiry > 0 ? round6(expiryBuckets.reduce((sum, b) => sum + b.amount, 0)) : expiring,
+        creditsEarliestExpiry: expiryBuckets[0]?.expiry ?? 0,
+      }
+    }
+    if (outOfOrder) {
+      const display = { credits, balanceUnit: unit, ...activeExpiry() }
+      let blocked = false
+      if (wouldBypassPermanentLock(state, display, observedAt)) {
+        // 已受锁时拒绝保存会放行该账号的旧观测，避免关锁再开锁时重放。
+        const version = accountTableVersion(this.ctx.storage.sql, this.realm)
+        blocked = (await this.getPermanentLocks())[state.provider] === true
+        // 等待配置期间的顺序刷新、删除或扣费具有优先权，不能用旧副本覆盖。
+        if (version !== accountTableVersion(this.ctx.storage.sql, this.realm) &&
+            JSON.stringify(this.readState(uid)) !== JSON.stringify(state)) return true
+      }
+      if (blocked) delete state.displayBalance
+      else state.displayBalance = display
+      this.writeWithoutAdvancingTime(state)
+      return true
+    }
+    delete state.displayBalance
+    delete state.hardBalancePendingSince
 
     // 先按旧状态与当前时刻计算跨越上次到期桶的自然过期滑落量（供峰值扣减与烧分率基线平滑）。
     const prevCredits = state.credits
-    const prevEff = resolveEffectiveCredits(state, now)
-    const expiredDrop = prevEff.expiredUnrefreshed
+    const sameUnit = unit === normalizeBalanceUnit(state.balanceUnit, state.provider)
+    const previous = sameUnit ? resolveEffectiveCredits(state, now) : undefined
+    const summaryOnly = state.provider === 'codearts' && !hasCodeArtsDetails(packages, rawEarliestExpiry, now)
+    let before: ExpiryDetails | undefined
+    if (previous && state.provider === 'codearts' && lastAt !== null && lastAt < now &&
+        (credits < prevCredits || (summaryOnly && credits === prevCredits && !state.expiryRounding)) &&
+        (state.lastChargeAt ?? 0) <= lastAt) {
+      // 与快照差分共用前后两次申报。首批归零时也可能跨过原始到期时刻。
+      const [last] = this.ctx.storage.sql.exec<{ expiry_buckets: string; credits: number }>(
+        `SELECT expiry_buckets, credits FROM credit_snapshots WHERE realm = ? AND uid = ? AND at = ?
+         AND NOT EXISTS (SELECT 1 FROM request_logs WHERE realm = ? AND uid = ? AND time > ? AND time <= ?
+           AND credit > 0 AND status >= 200 AND status < 300) ORDER BY id DESC LIMIT 1`,
+        this.realm, uid, lastAt, this.realm, uid, lastAt, now,
+      ).toArray()
+      if (last?.credits === prevCredits) {
+        before = parseExpiryDetails(last.expiry_buckets)
+        // 旧版仅快照保留舍入差，只向余额和批次均吻合的历史点补回证据。
+        if (before.expiryRounding && !state.expiryRounding) {
+          const held = JSON.stringify(before.expiryBuckets)
+          if (JSON.stringify(state.expiryBuckets) === held) state.expiryRounding = before.expiryRounding
+          for (const s of state.samples) {
+            if (s.at >= lastAt && s.credits === prevCredits && JSON.stringify(s.expiryBuckets) === held) {
+              s.expiryRounding = before.expiryRounding
+            }
+          }
+          if (state.ceilingPeakCredits === prevCredits && JSON.stringify(state.ceilingPeakExpiryBuckets) === held) {
+            state.ceilingPeakExpiryRounding = before.expiryRounding
+          }
+        }
+      }
+    }
+    // 等额汇总没有提供新的分配依据。首批可能已被舍入差完全抵消，仍以其原始日期核对。
+    const keepDetails = summaryOnly && previous?.activeBuckets.length && credits === prevCredits && expiring === previous.expiring &&
+      rawEarliestExpiry > now && (rawEarliestExpiry === previous.earliestExpiry || rawEarliestExpiry === state.expiryRounding?.expiry)
+    if (!keepDetails && !packages?.length && previous?.activeBuckets.length && expiring > 0) {
+      // 任务刷新可能只报合计。余额和临期同步下降时沿用最早到期优先，保留后续批次。
+      const active = previous.activeBuckets
+      const total = round6(active.reduce((sum, b) => sum + b.amount, 0))
+      if (total === expiring || (total > expiring && round6(total - expiring) === round6(previous.credits - credits))) {
+        const kept: ExpiryBucket[] = []
+        let rest = expiring
+        for (let i = active.length - 1; i >= 0 && rest > 0; i--) {
+          const b = active[i]!
+          const amount = Math.min(b.amount, rest)
+          kept.unshift({ expiry: b.expiry, amount })
+          rest = round6(rest - amount)
+        }
+        if (rawEarliestExpiry <= now || kept[0]?.expiry === rawEarliestExpiry) packages = kept
+      }
+    }
+    const next = keepDetails ? {
+      expiryBuckets: previous.activeBuckets, creditsExpiring: previous.expiring, creditsEarliestExpiry: previous.earliestExpiry,
+      expiryRounding: state.expiryRounding && state.expiryRounding.expiry > now ? state.expiryRounding : undefined,
+    } : activeExpiry()
+    const { expiryBuckets: nextBuckets, creditsExpiring, creditsEarliestExpiry, expiryRounding } = next
+    if (!previous) {
+      // 跨单位的余额差没有消费含义。
+      state.samples = []
+      state.ceilingPeakResetAt = now
+      delete state.ceilingPeakCredits
+      delete state.ceilingPeakExpiryBuckets
+      delete state.ceilingPeakExpiryRounding
+    } else {
+      const adjusted = before && codeArtsExpiryAdjustment(before, next,
+        lastAt!, now, round6(prevCredits - credits), previous.expiredUnrefreshed, credits)
+      settleExpiredBaseline(this.ctx.storage.sql, state, previous.expiredUnrefreshed, now, adjusted)
+    }
     const prevPeak =
       typeof state.ceilingPeakCredits === 'number' &&
       Number.isFinite(state.ceilingPeakCredits) &&
@@ -2173,24 +2455,17 @@ export class AccountPoolDO extends DurableObject<Env> {
         ? state.ceilingPeakCredits
         : undefined
 
-    const credits = safeCredits(balance.credits)
-    const expiring = safeCredits(balance.expiring)
-    const rawEarliestExpiry = safe(balance.earliestExpiry)
-    const earliestExpiry =
-      expiring > 0 &&
-      rawEarliestExpiry > now &&
-      rawEarliestExpiry - now <= PERMANENT_PACKAGE_HORIZON_MS
-        ? rawEarliestExpiry
-        : 0
-    const nextBuckets = extractExpiryBuckets(balance.packages, expiring, earliestExpiry, now, {
-      capToExpiring: true,
-    })
-    const unit = normalizeBalanceUnit(balance.unit ?? state.balanceUnit, state.provider)
-
+    if (previous) {
+      for (const b of previous.activeBuckets) {
+        const left = nextBuckets.find(next => next.expiry === b.expiry)?.amount ?? 0
+        if (left < b.amount) limitExpiryResidue(state, b.expiry, left)
+      }
+    }
     state.credits = credits
-    state.creditsExpiring = expiring
-    state.creditsEarliestExpiry = earliestExpiry
+    state.creditsExpiring = creditsExpiring
+    state.creditsEarliestExpiry = creditsEarliestExpiry
     state.balanceUnit = unit
+    state.expiryRounding = expiryRounding
     if (nextBuckets.length > 0) {
       state.expiryBuckets = nextBuckets
     } else {
@@ -2205,24 +2480,17 @@ export class AccountPoolDO extends DurableObject<Env> {
     const significantRefill =
       (prevCredits <= 0 && credits > 0) ||
       (credits - prevCredits >= Math.max(10, prevCredits * 0.5))
-    if (prevPeak === undefined || credits > prevPeak) {
+    if (prevPeak === undefined || credits > prevPeak || (credits < prevPeak && significantRefill)) {
+      if (prevPeak !== undefined && credits < prevPeak) state.ceilingPeakResetAt = now
       state.ceilingPeakCredits = credits
-    } else if (prevPeak > 0 && credits < prevPeak) {
-      if (significantRefill) {
-        state.ceilingPeakCredits = credits
-      } else if (expiredDrop > 0) {
-        state.ceilingPeakCredits = Math.max(credits, Math.round((prevPeak - expiredDrop) * 1e6) / 1e6)
-      } else {
-        state.ceilingPeakCredits = prevPeak
-      }
-    } else {
-      state.ceilingPeakCredits = prevPeak
+      state.ceilingPeakExpiryBuckets = nextBuckets
+      state.ceilingPeakExpiryRounding = expiryRounding
     }
 
     if (typeof balance.isPaid === 'boolean') {
       state.isPaid = balance.isPaid
     }
-    state.samples = appendBalanceSample(state.samples, now, credits)
+    state.samples = appendBalanceSample(state.samples, now, credits, nextBuckets, expiryRounding)
 
     this.writeAccount(state, now)
     // 记录 SQLite 积分快照账本，支撑按日/任意区间精确扣分、过期剥离与签到增分统计
@@ -2235,16 +2503,11 @@ export class AccountPoolDO extends DurableObject<Env> {
       earliestExpiry: state.creditsEarliestExpiry,
       unit,
       expiryBuckets: nextBuckets,
+      expiryRounding,
       at: now,
     })
 
-    // 若跨越上次到期桶产生了自然过期滑落，仅在内存中平滑历史采样基线再判烧分率，
-    // 避免临时积分到期清零误触发 soft 软冷却。
-    const burnCheckState =
-      expiredDrop > 0
-        ? { ...state, samples: adjustSamplesForExpiredDrop(state.samples, expiredDrop, now) }
-        : state
-    await this.enforceBurnRate(burnCheckState, now)
+    await this.enforceBurnRate(state, now)
     return true
   }
 
@@ -2344,6 +2607,7 @@ export class AccountPoolDO extends DurableObject<Env> {
     state.consecutiveFails = 0
     state.sessionDeadFails = 0
     state.modelCooldowns = {}
+    state.modelConfirm = {}
     /**
      * ⚠️ **`restrictedUntil` 必须一起清**（S9，2026-10-22）。
      *
@@ -2372,7 +2636,11 @@ export class AccountPoolDO extends DurableObject<Env> {
     state.authFailStreak = 0
     // ⚠️ **必须一起清空采样历史与周期峰值**：revive 的语义是「人工判定这个号是好的，解冻」。
     state.samples = []
+    delete state.displayBalance
+    state.ceilingPeakResetAt = Math.trunc(now)
     delete state.ceilingPeakCredits
+    delete state.ceilingPeakExpiryBuckets
+    delete state.ceilingPeakExpiryRounding
     if (credits !== undefined) state.credits = credits
 
     this.writeAccount(state, now)
@@ -2425,10 +2693,37 @@ export class AccountPoolDO extends DurableObject<Env> {
     if (state === undefined) return false
     // 只认「因 hard 且在冷却期内」这一种形态。已过期的 hard（等到了次日 04:00）
     // 不需要清 —— 它自己已经失效，动它只会产生一次无意义的写。
-    if (!hardCooldownActive(state, now)) return false
+    if (!Number.isFinite(now) || !hardCooldownActive(state, now)) return false
+    // 旧账号从未采样时的初始 0 代表未知，仍允许调用方直接提供首次余额。
+    // 已有观测时，以硬冷却后的实际写入及当前有效余额为准，防止两步间插入新冷却或零余额。
+    const last = state.samples.at(-1)
+    // 人工复活会清空风控采样，持久化快照仍然可以证明此前余额为零或已经到期。
+    const snapshot = last ? undefined : this.ctx.storage.sql.exec<{
+      at: number; credits: number; expiring: number; earliest_expiry: number; expiry_buckets: string
+    }>(
+      `SELECT at, credits, expiring, earliest_expiry, expiry_buckets FROM credit_snapshots
+       WHERE realm = ? AND uid = ? ORDER BY at DESC, id DESC LIMIT 1`, this.realm, uid,
+    ).toArray()[0]
+    const trusted = last ?? snapshot
+    // 首笔查询若已被隔离，回调即使用较晚的时间，也不能把展示余额当成首次恢复。
+    const observed = trusted !== undefined || state.balanceUnit !== undefined || state.credits !== 0 ||
+      state.displayBalance !== undefined
+    if (state.hardBalancePendingSince !== undefined && (observed || now < state.hardBalancePendingSince)) return false
+    const checkAt = Math.max(now, trusted?.at ?? now, state.lastChargeAt ?? now)
+    if (trusted) {
+      const buckets = last?.expiryBuckets ?? parseExpiryBuckets(snapshot?.expiry_buckets)
+      if (resolveEffectiveCredits({
+        credits: trusted.credits,
+        creditsExpiring: snapshot?.expiring ?? buckets.reduce((sum, b) => sum + b.amount, 0),
+        creditsEarliestExpiry: snapshot?.earliest_expiry ?? buckets[0]?.expiry,
+        expiryBuckets: buckets,
+      }, checkAt).credits <= 0) return false
+    }
+    if (observed && (state.credits <= 0 || resolveEffectiveCredits(state, checkAt).credits <= 0)) return false
 
     state.until = 0
     state.coolKind = ''
+    delete state.hardBalancePendingSince
     // ⚠️ `reason` 是共用字段（冷却原因 + 停用原因）。停用中的账号必须留着它，
     // 否则面板上「停用」那一行的原因变成空白，用户不知道是谁、为什么停的。
     if (!state.disabled) state.reason = ''
@@ -3093,6 +3388,7 @@ export class AccountPoolDO extends DurableObject<Env> {
    * 与 `clearModelCooldowns` 分开：那个清**模型级**，这个清**账号级**。
    */
   async clearCooldowns(realm: string, uid?: string): Promise<number> {
+    if (realm !== this.realm) return 0
     const states = uid === undefined ? this.accounts(realm).byUid.values() : [this.readState(uid)]
     let n = 0
     for (const current of states) {
@@ -3122,6 +3418,8 @@ export class AccountPoolDO extends DurableObject<Env> {
       const hasClearableReason = !current.disabled && current.reason !== ''
       if (
         current.until !== 0
+        || current.coolKind !== ''
+        || current.hardBalancePendingSince !== undefined
         || current.breakerUntil !== 0
         || current.degradeUntil !== 0
         || current.restrictedUntil !== 0
@@ -3238,35 +3536,7 @@ export class AccountPoolDO extends DurableObject<Env> {
    * 追加一条请求日志至 SQLite `request_logs` 索引表（替代原 `log:ring` 整块 JSON 覆写，容量 200 → 10,000）。
    */
   async appendLog(entry: Record<string, unknown>): Promise<void> {
-    insertRequestLog(this.ctx.storage.sql, this.realm, entry)
-    // 同步将成功请求（含免费模型与不回传 usage.credit 渠道的请求数与 Token）累加进当日（UTC+8）聚合表，与明细日志裁剪解耦
-    const credit = typeof entry.credit === 'number' && Number.isFinite(entry.credit) ? entry.credit : 0
-    const status = typeof entry.status === 'number' ? entry.status : 200
-    const type = typeof entry.type === 'string' ? entry.type : status >= 400 ? 'error' : 'api'
-    const t = entry.tokens as { input?: number; output?: number } | undefined
-    const inputTokens = typeof t?.input === 'number' && Number.isFinite(t.input) ? t.input : 0
-    const outputTokens = typeof t?.output === 'number' && Number.isFinite(t.output) ? t.output : 0
-    if (
-      (type === 'api' || type === 'mcp') &&
-      status >= 200 &&
-      status < 300 &&
-      (credit > 0 || inputTokens > 0 || outputTokens > 0)
-    ) {
-      try {
-        accumulateCreditDaily(this.ctx.storage.sql, {
-          realm: this.realm,
-          atMs: typeof entry.time === 'number' && Number.isFinite(entry.time) ? entry.time : Date.now(),
-          model: typeof entry.model === 'string' ? entry.model : 'unknown',
-          uid: typeof entry.uid === 'string' ? entry.uid : '',
-          provider: typeof entry.provider === 'string' ? entry.provider : '',
-          credits: Math.max(0, credit),
-          inputTokens,
-          outputTokens,
-        })
-      } catch (err) {
-        console.error('[credits] 累计当日积分消耗失败：', err instanceof Error ? err.message : String(err))
-      }
-    }
+    appendRequestLogWithUsage(this.ctx.storage, this.realm, entry)
   }
 
   /** 查询指定 UTC+8 自然日的真实积分消耗（按模型/按账号 + 余额快照 burn/gained + 近 7 日趋势）。 */
@@ -3359,6 +3629,7 @@ export class AccountPoolDO extends DurableObject<Env> {
    * @param model 指定模型则只清它；不传则清全部。
    */
   async clearModelCooldowns(realm: string, uid: string | undefined, model?: string): Promise<number> {
+    if (realm !== this.realm) return 0
     const states = uid === undefined ? this.accounts(realm).byUid.values() : [this.readState(uid)]
     let cleared = 0
     for (const current of states) {
