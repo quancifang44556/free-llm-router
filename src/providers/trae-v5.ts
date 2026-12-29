@@ -1893,6 +1893,8 @@ export async function* readTraeV5Events(
   }
 
   for (let round = 0; round < MAX_ROUNDS; round++) {
+    // 下一轮的响应体只能由下次循环消费，最后一轮不能再发起续问。
+    const lastRound = round + 1 === MAX_ROUNDS
     let finish = ''
     let status = 'completed'
     let roundUsage: UsageAccumulator | null = null
@@ -2042,6 +2044,7 @@ export async function* readTraeV5Events(
 
     // 1. ToolSearch 发现轮：自动回传已声明工具 schema 并继续请求同一 v5.url
     if (finish === 'tool_calls' && searchCalls.length > 0 && realCalls.length === 0) {
+      if (lastRound) break
       const results = searchCalls.map((c) => {
         const a = c.args
         const names = Array.isArray(a.tool_names)
@@ -2147,6 +2150,7 @@ export async function* readTraeV5Events(
       && (finish === 'tool_calls' || (roundRejected.length > 0 && !saidText))
       && toolRounds < REJECT_ROUNDS
     ) {
+      if (lastRound) break
       toolRounds++
       const named = roundRejected.slice(0, 3)
       const promptText = named.length > 0
@@ -2167,6 +2171,7 @@ export async function* readTraeV5Events(
       && finish !== 'tool_calls'
       && thinkRounds < THOUGHT_ROUNDS
     ) {
+      if (lastRound) break
       thinkRounds++
       const nextBody = await continueTurn(THINK_ON_PROMPT)
       if (nextBody !== null) {

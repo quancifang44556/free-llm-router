@@ -190,6 +190,45 @@ export async function checkinActivity(
 export const CHECKIN_SECURITY_BLOCKED_RE =
   /blocked\s+for\s+security(?:\s+reasons)?|security\s+reasons|安全原因.{0,8}拦截|签到.{0,8}风控拦截/i
 
+const CHECKIN_DONE_ZH_RE =
+  /^(?:(?:您|用户|账号|当前账号|该账号)?(?:今日|今天|当日)|您|签到[:：]\s*)?已(?:经)?签到(?:了|过)?(?:[，,！!。.;；\s]*(?:请勿重复签到|无需重复签到|不可重复签到|不能重复签到|请明[天日]再来|明[天日]再来|重复签到))?[！!。.]?$/
+const CHECKIN_DONE_EN_RE =
+  /^(?:check[- ]?in\s*:\s*)?(?:(?:you(?:\s+have|'ve)?|user(?:\s+has)?|account(?:\s+has)?)\s+)?already\s+(?:checked|signed)\s*in(?:\s+(?:for\s+)?today)?(?:\s*[,.;!])?(?:\s*please\s+(?:come\s+back\s+tomorrow|try\s+again\s+tomorrow|do\s+not\s+repeat))?[.!]?$/i
+
+/** 记录缺失、查询失败或状态不明时，零码也不能确认签到成功。 */
+function isNegativeOrUncertainCheckinMsg(msg: string): boolean {
+  return /未(?:查询|查[询找]?到|找到|完成|成功)|查不到|没有(?:找到|查到)|无.*记录|失败|异常|错误|超时|(?:查询|检查|获取).*状态/s.test(msg)
+    || /(?:未(?:能|曾)?|没(?:有|能)?|无法|不能|不是|并非)\s*(?:成功|完成|已(?:经)?)?签到/.test(msg)
+    || /(?:无法|不能|未能?|待)确认|不确定|是否.*签到|签到.*(?:未知|不明|吗|[?？])/s.test(msg)
+    || /\b(?:failed|failure|errors?|timeout|timed\s+out|not\s+found|no\s+(?:[\w-]+\s+){0,3}records?)\b|\bquery\b.*\bstatus\b/is.test(msg)
+    || /\b(?:unable\s+to|can\s*not|can['’]t|not)\s+(?:find|confirm(?:ed)?)\b/i.test(msg)
+    || /(?:\bnot|\bnever|n['’]t)\s+(?:yet\s+)?(?:already\s+)?(?:checked|signed)\s*in\b/i.test(msg)
+    || /\b(?:whether|if)\b.*\b(?:checked|signed)\s*in\b|\b(?:checked|signed)\s*in\b.*[?？]/is.test(msg)
+}
+
+function classifyCheckinMessage(message: string): 'already' | 'uncertain' | 'other' {
+  const msg = message.trim()
+  if (CHECKIN_DONE_ZH_RE.test(msg) || CHECKIN_DONE_EN_RE.test(msg)) return 'already'
+  // 仅在引文、从句或记录名称中出现“已签到”时，不能据此确认幂等或放行零码。
+  if (/已(?:经)?签到|\balready\s+(?:checked|signed)\s*in\b/i.test(msg) || isNegativeOrUncertainCheckinMsg(msg)) return 'uncertain'
+  return 'other'
+}
+
+function parseCheckinCode(value: unknown): number | undefined {
+  const code = typeof value === 'string' && /^\d+$/.test(value.trim()) ? Number(value) : value
+  return typeof code === 'number' && Number.isSafeInteger(code) ? code : undefined
+}
+
+/** 外层的 429 或处理中不能掩盖内层明确的请求拒绝。 */
+function hasNestedIllegalCheckinCode(error: unknown): boolean {
+  if (error === null || typeof error !== 'object' || Array.isArray(error)) return false
+  const { code, data } = error as Record<string, unknown>
+  return parseCheckinCode(code) === 11140 || (
+    data !== null && typeof data === 'object' && !Array.isArray(data)
+    && parseCheckinCode((data as Record<string, unknown>).code) === 11140
+  )
+}
+
 const BEIJING_OFFSET_MS = 8 * 60 * 60 * 1000
 const ONE_DAY_MS = 24 * 60 * 60 * 1000
 
@@ -264,7 +303,7 @@ export function isTransientCheckinError(input: {
 /**
  * 执行每日签到。
  *
- * - 幂等：已签到时上游返回业务码 `10001`/`1001`/`14001` 或「已签到」文案，映射为
+ * - 幂等：顶层业务码为 `10001`/`1001`/`14001`，或其他有效业务码配合完整的「已签到」陈述，映射为
  *   `{claimed:false, alreadyDone:true}` —— **不算失败**；
  * - 瞬时重试：国内版签到在整点高峰常遇「请求处理中/稍后重试/429/超时」等短暂抖动，
  *   对非 `11140` 封禁的瞬时错误随机退避 5–10 秒后自动单次重试，避免当天误漏签。
@@ -326,7 +365,28 @@ export async function dailyCheckin(
       throw error
     }
 
-    const code = res.envelope?.code
+    // 通用信封会从页面片段和嵌套错误提取业务码。只有完整 JSON 的顶层自有字段可用于确认签到。
+    let envelope: Record<string, unknown> = {}
+    try {
+      const raw: unknown = JSON.parse(res.raw)
+      if (raw !== null && typeof raw === 'object' && !Array.isArray(raw)) {
+        envelope = raw as Record<string, unknown>
+      }
+    } catch {
+      // 非 JSON 仍走原有的错误分类和瞬时重试，例如纯文本 HTTP 429。
+    }
+    const own = (key: string) => Object.hasOwn(envelope, key) ? envelope[key] : undefined
+    const rawCode = own('code')
+    const code = typeof rawCode === 'string' ? rawCode.trim() : rawCode
+    const messages = [own('msg'), own('message')].filter((v): v is string => typeof v === 'string' && v.trim() !== '')
+    const error = own('error')
+    const hasError = error != null && (typeof error === 'object'
+      ? Object.keys(error).length > 0
+      : typeof error !== 'string' || error.trim() !== '')
+    // 拒签和非空错误优先于成功码及幂等文案。宽松解析得到的消息只用于识别错误。
+    const c = classify(res.httpStatus, res.raw)
+    const errorText = `${messages.join('\n')}\n${res.envelope?.msg ?? ''}\n${c.msg}\n${res.raw}`
+    const blocked = isCheckinSecurityBlockedError(error) || isCheckinSecurityBlockedError(errorText)
 
     // 幂等命中：已签到。
     //
@@ -348,47 +408,80 @@ export async function dailyCheckin(
     //    （与本项目 qoder 那条「把『服务端没下发数据』误报成『今天已领』」同因，
     //    见 `upstream/checkin.ts` 头部第 2 条的同类教训）。
     //    误报「未签」最多让用户多点一次（上游幂等，回业务码，无害）。
-    const msg = res.envelope?.msg ?? ''
-    const alreadyByCode = code === 10001 || code === 1001 || code === 14001
-    const alreadyByMsg = /已签到|already\s+(?:checked|signed)\s*in/i.test(msg)
-    if (alreadyByCode || alreadyByMsg) {
+    const decimalCode = parseCheckinCode(code)
+    const isAlreadyCode = (value: unknown) => value === 10001 || value === 1001 || value === 14001
+    const success = code === 0 || code === '0'
+    const alreadyByCode = isAlreadyCode(decimalCode)
+    const states = messages.map(classifyCheckinMessage)
+    const alreadyByMsg = states.length > 0 && states.every((state) => state === 'already')
+    const contradicted = blocked || hasError || states.includes('uncertain')
+    // 文案兜底必须有有效的顶层业务码，且不能覆盖 4xx/5xx、明确拒签和处理中。
+    const compatibleCode = success || (
+      decimalCode !== undefined && decimalCode > 0
+      && !(decimalCode >= 400 && decimalCode < 600) && ![11140, 4003, 5001].includes(decimalCode)
+    )
+    const allowMessage = compatibleCode && (c.kind === 'unknown' || c.kind === 'already_done')
+      && (res.httpStatus === 400 || (res.httpStatus >= 200 && res.httpStatus < 300))
+    if (!contradicted && (alreadyByCode || (allowMessage && alreadyByMsg))) {
       return { claimed: false, alreadyDone: true, credit: 0 }
     }
 
-    if (!res.ok) {
-      const c = classify(res.httpStatus, res.raw)
-      const effectiveCode = c.code ?? code
-      const fullText = `${msg}\n${c.msg}\n${res.raw}`
-      if (isCheckinSecurityBlockedError(fullText)) {
+    if (contradicted || !res.ok) {
+      // 单独的 14051 保留上游分类。拒签或非空错误与成功、幂等信号冲突时不可再按已签到记账。
+      const conflictingCode = contradicted
+        && (success || alreadyByCode || decimalCode === 14051 || c.kind === 'already_done')
+      const reportedCode = c.code ?? res.envelope?.code
+      const rejected = conflictingCode || reportedCode === 0 || isAlreadyCode(reportedCode)
+      const effectiveCode = rejected ? undefined : reportedCode
+      const kind = conflictingCode || (rejected && c.kind === 'already_done') ? 'unknown' : c.kind
+      if (blocked) {
         throw new UpstreamError({
-          kind: c.kind,
+          kind,
           httpStatus: res.httpStatus,
           code: effectiveCode,
-          message: `签到触发风控安全拦截（当日锁至北京时间次日 00:00）：${msg || c.msg || res.raw.slice(0, 120)}`,
+          message: `签到触发风控拦截（当日锁至北京时间次日 00:00）：${c.msg || res.raw.slice(0, 120)}`,
+          detail: res.raw.slice(0, 400),
+        })
+      }
+      if (!conflictingCode && hasNestedIllegalCheckinCode(error)) {
+        throw new UpstreamError({
+          kind: 'request_illegal',
+          httpStatus: res.httpStatus,
+          code: 11140,
+          message: '签到失败（request_illegal）：上游明确拒绝请求（11140）',
           detail: res.raw.slice(0, 400),
         })
       }
       if (
+        !conflictingCode && !alreadyByMsg &&
         attempt === 0 &&
         isTransientCheckinError({
           httpStatus: res.httpStatus,
           code: effectiveCode,
-          kind: c.kind,
-          text: fullText,
+          kind,
+          text: errorText,
         })
       ) {
         await waitBeforeRetry()
         continue
       }
       throw new UpstreamError({
-        kind: c.kind,
+        kind,
         httpStatus: res.httpStatus,
         code: effectiveCode,
-        message: `签到失败（${c.kind}）：${c.msg || res.raw.slice(0, 120)}`,
+        message: `签到失败（${kind}）：${c.msg || res.raw.slice(0, 120)}`,
         detail: res.raw.slice(0, 400),
       })
     }
 
+    if (!success) {
+      throw new UpstreamError({
+        kind: 'unknown',
+        httpStatus: res.httpStatus,
+        message: '签到响应缺少有效业务码，无法确认是否成功',
+        detail: res.raw.slice(0, 400),
+      })
+    }
     const credit = typeof res.envelope?.data?.credit === 'number' ? res.envelope.data.credit : 0
     return { claimed: true, alreadyDone: false, credit }
   }

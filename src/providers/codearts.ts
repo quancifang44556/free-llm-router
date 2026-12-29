@@ -398,13 +398,15 @@ function readString(source: Record<string, unknown>, key: string): string {
   return ''
 }
 
-/** 从 JSON 安全读取数字（兼容字符串形态的数字；取不到返回 0）。 */
-function readNumber(source: Record<string, unknown>, key: string): number {
-  const value = source[key]
-  if (typeof value === 'number' && Number.isFinite(value)) return value
-  if (typeof value === 'string' && value.trim().length > 0) {
-    const parsed = Number(value)
-    if (Number.isFinite(parsed)) return parsed
+/** 按优先级取首个有效数字，包含数字字符串和零。 */
+function readNumber(source: Record<string, unknown>, ...keys: string[]): number {
+  for (const key of keys) {
+    const value = source[key]
+    if (typeof value === 'number' && Number.isFinite(value)) return value
+    if (typeof value === 'string' && value.trim().length > 0) {
+      const parsed = Number(value)
+      if (Number.isFinite(parsed)) return parsed
+    }
   }
   return 0
 }
@@ -1847,12 +1849,8 @@ export function extractCodeArtsBalance(data: Record<string, unknown>, now = Date
       const status = readString(rec, 'status').toUpperCase()
       if (status === 'EXPIRED' || status === 'DISABLED' || status === 'INVALID') continue
 
-      const remain =
-        readNumber(rec, 'package_credit_remain') ||
-        readNumber(rec, 'remain_amount') ||
-        readNumber(rec, 'remain') ||
-        readNumber(rec, 'balance') ||
-        readNumber(rec, 'amount')
+      // 已用完的包剩余为 0，只有缺少有效剩余字段时才回退到面额。
+      const remain = readNumber(rec, 'package_credit_remain', 'remain_amount', 'remain', 'balance', 'amount')
       const totalAmt = readNumber(rec, 'package_credit_amount') || readNumber(rec, 'total') || remain
       const expiry = readRecordExpiryMs(rec)
       // 已过期的历史包不计入可用或临期
