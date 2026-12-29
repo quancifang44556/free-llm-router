@@ -47,7 +47,9 @@ import { BURN_SAMPLE_LIMIT, type BalanceSample } from './burn-rate.js'
 import {
   type BalanceUnit,
   type ExpiryBucket,
+  normalizeExpiryRounding,
   resolveEffectiveCredits,
+  round6,
 } from './expiry.js'
 
 /** 冷却种类。`hard` 是余额耗尽（到次日 04:00），`soft` 是可恢复的限流。 */
@@ -173,6 +175,8 @@ export interface AccountState {
   until: number
   /** 冷却种类。 */
   coolKind: CoolKind
+  /** 本次硬冷却尚未收到后续余额写入时的起点，按落盘顺序在下一次刷新时移除。 */
+  hardBalancePendingSince?: number
   /** 连续软冷却次数，驱动指数退避。`NoteSuccess` 清零。 */
   softStreak: number
   /** 模型级冷却表。 */
@@ -239,6 +243,8 @@ export interface AccountState {
   successCount: number
   errTotal: number
   lastSuccess: number
+  /** 最近一次实际扣费的时刻，免费请求不推进此时间。 */
+  lastChargeAt?: number
   lastErr: number
   /** 最近一次签到成功的 UTC+8 日期（`YYYY-MM-DD`）。 */
   lastCheckinDay: string
@@ -262,6 +268,14 @@ export interface AccountState {
 
   // ── 积分快照 ──
   credits: number
+  /** 倒流批次的完整展示观测，与用于调度、扣费和解冻的主余额分开保存。 */
+  displayBalance?: {
+    credits: number
+    creditsExpiring: number
+    creditsEarliestExpiry: number
+    balanceUnit: BalanceUnit
+    expiryBuckets: ExpiryBucket[]
+  }
   /** 快过期积分子集（`credits` 的子集）。 */
   creditsExpiring: number
   /** 最早到期时刻（epoch ms）。 */
@@ -270,6 +284,8 @@ export interface AccountState {
   balanceUnit?: BalanceUnit
   /** 有效到期批次桶（按到期时刻升序，最多 8 桶），供跨到期时刻未刷新时实时扣减过期临时额度。 */
   expiryBuckets?: ExpiryBucket[]
+  /** CodeArts 原始申报额中由首批承担的舍入差，独立于正额批次。 */
+  expiryRounding?: ExpiryBucket
   /**
    * 最近 {@link BURN_SAMPLE_LIMIT} 次余额采样（升序，末位最新）。
    *
@@ -345,6 +361,11 @@ export interface AccountState {
   refreshFailSameStreak?: number
   /** `ceiling` 策略的独立周期高水位基线（不随 6 条采样窗口滚出而失忆）。 */
   ceilingPeakCredits?: number
+  /** 峰值中仍可自然到期的余额。空数组表示已知无临期，缺省表示旧版未记录。 */
+  ceilingPeakExpiryBuckets?: ExpiryBucket[]
+  ceilingPeakExpiryRounding?: ExpiryBucket
+  /** 复活或重置水位的时刻，恢复峰值批次时不得引用此前的余额快照。 */
+  ceilingPeakResetAt?: number
 }
 
 /**
@@ -452,7 +473,11 @@ function normalizeSamples(raw: unknown): BalanceSample[] {
     if (typeof s.credits !== 'number' || !Number.isFinite(s.credits)) continue
     if (s.at < previous) ordered = false
     previous = s.at
-    out.push({ at: s.at, credits: s.credits })
+    const sample: BalanceSample = { at: s.at, credits: s.credits }
+    if (Array.isArray(s.expiryBuckets)) sample.expiryBuckets = normalizeExpiryBuckets(s.expiryBuckets) ?? []
+    const rounding = normalizeExpiryRounding(s.expiryRounding)
+    if (rounding) sample.expiryRounding = rounding
+    out.push(sample)
   }
   // 升序：判定依赖「窗口内首/尾」，顺序不可信就必须先排好。
   if (!ordered) out.sort((a, b) => a.at - b.at)
@@ -466,11 +491,11 @@ function normalizeExpiryBuckets(raw: unknown): ExpiryBucket[] | undefined {
   for (const item of raw) {
     if (item === null || typeof item !== 'object' || Array.isArray(item)) continue
     const b = item as Record<string, unknown>
-    if (typeof b.expiry !== 'number' || !Number.isFinite(b.expiry) || b.expiry <= 0) continue
+    if (typeof b.expiry !== 'number' || !Number.isFinite(b.expiry) || Math.trunc(b.expiry) <= 0) continue
     if (typeof b.amount !== 'number' || !Number.isFinite(b.amount) || b.amount <= 0) continue
     out.push({
       expiry: Math.trunc(b.expiry),
-      amount: Math.round(b.amount * 1e6) / 1e6,
+      amount: round6(b.amount),
     })
   }
   if (out.length === 0) return undefined
@@ -481,6 +506,20 @@ function normalizeExpiryBuckets(raw: unknown): ExpiryBucket[] | undefined {
 function parseBalanceUnit(raw: unknown): BalanceUnit | undefined {
   if (raw === 'credit' || raw === 'token' || raw === 'percent' || raw === 'usd') return raw
   return undefined
+}
+
+function normalizeDisplayBalance(raw: unknown): AccountState['displayBalance'] {
+  if (!raw || typeof raw !== 'object') return undefined
+  const b = raw as Record<string, unknown>
+  const balanceUnit = parseBalanceUnit(b.balanceUnit)
+  if (!balanceUnit || typeof b.credits !== 'number' || !Number.isFinite(b.credits) ||
+      typeof b.creditsExpiring !== 'number' || !Number.isFinite(b.creditsExpiring) ||
+      typeof b.creditsEarliestExpiry !== 'number' || !Number.isFinite(b.creditsEarliestExpiry)) return undefined
+  return {
+    credits: round6(b.credits), creditsExpiring: round6(b.creditsExpiring),
+    creditsEarliestExpiry: Math.max(0, Math.trunc(b.creditsEarliestExpiry)),
+    balanceUnit, expiryBuckets: normalizeExpiryBuckets(b.expiryBuckets) ?? [],
+  }
 }
 
 /**
@@ -495,7 +534,7 @@ function parseBalanceUnit(raw: unknown): BalanceUnit | undefined {
  * 故每次从存储读出都过一遍这里，显式补默认值。
  * 这与本项目「不静默接受坏数据」的纪律一致：宁可在这里补，也不要在业务逻辑里猜。
  */
-export function normalizeAccountState(raw: unknown): AccountState | undefined {
+export function normalizeAccountState(raw: unknown, storedRealm?: string): AccountState | undefined {
   if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) return undefined
   const o = raw as Record<string, unknown>
   const uid = typeof o.uid === 'string' ? o.uid : ''
@@ -504,7 +543,8 @@ export function normalizeAccountState(raw: unknown): AccountState | undefined {
   const base = createAccountState({
     uid,
     nickname: typeof o.nickname === 'string' ? o.nickname : '',
-    realm: typeof o.realm === 'string' ? o.realm : 'cn',
+    // 旧 JSON 可能缺少或误存分片，读库时以复合主键中的分片为准。
+    realm: typeof storedRealm === 'string' && storedRealm !== '' ? storedRealm : (typeof o.realm === 'string' ? o.realm : 'cn'),
     // ⚠️ 缺省供应商为国内版默认供应商 buddy
     provider: typeof o.provider === 'string' && o.provider !== '' ? o.provider : 'buddy',
   })
@@ -515,6 +555,9 @@ export function normalizeAccountState(raw: unknown): AccountState | undefined {
   const bool = (k: string, d: boolean): boolean => (typeof o[k] === 'boolean' ? (o[k] as boolean) : d)
   const obj = <T>(k: string, d: T): T =>
     o[k] !== null && typeof o[k] === 'object' && !Array.isArray(o[k]) ? (o[k] as T) : d
+  const displayBalance = normalizeDisplayBalance(o.displayBalance)
+  const expiryRounding = normalizeExpiryRounding(o.expiryRounding)
+  const ceilingPeakExpiryRounding = normalizeExpiryRounding(o.ceilingPeakExpiryRounding)
 
   return {
     ...base,
@@ -522,6 +565,8 @@ export function normalizeAccountState(raw: unknown): AccountState | undefined {
     reason: str('reason', base.reason),
     until: num('until', base.until),
     coolKind: str('coolKind', base.coolKind) as AccountState['coolKind'],
+    ...(o.coolKind === 'hard' && typeof o.hardBalancePendingSince === 'number' && Number.isFinite(o.hardBalancePendingSince)
+      ? { hardBalancePendingSince: o.hardBalancePendingSince } : {}),
     softStreak: num('softStreak', base.softStreak),
     modelCooldowns: obj('modelCooldowns', base.modelCooldowns),
     modelConfirm: obj('modelConfirm', base.modelConfirm),
@@ -540,11 +585,16 @@ export function normalizeAccountState(raw: unknown): AccountState | undefined {
     successCount: num('successCount', base.successCount),
     errTotal: num('errTotal', base.errTotal),
     lastSuccess: num('lastSuccess', base.lastSuccess),
+    ...(typeof o.lastChargeAt === 'number' && Number.isFinite(o.lastChargeAt) ? { lastChargeAt: o.lastChargeAt } : {}),
     lastErr: num('lastErr', base.lastErr),
     lastCheckinDay: str('lastCheckinDay', base.lastCheckinDay),
     tokenUsage: obj('tokenUsage', base.tokenUsage),
     modelCosts: obj('modelCosts', base.modelCosts),
-    credits: num('credits', base.credits),
+    // 兼容仅拆出可信数值的旧记录，原单位和到期桶均属于该数值。
+    credits: num('settledCredits', num('credits', base.credits)),
+    ...(displayBalance ? { displayBalance } : {}),
+    ...(expiryRounding ? { expiryRounding } : {}),
+    ...(ceilingPeakExpiryRounding ? { ceilingPeakExpiryRounding } : {}),
     creditsExpiring: num('creditsExpiring', base.creditsExpiring),
     creditsEarliestExpiry: num('creditsEarliestExpiry', base.creditsEarliestExpiry),
     ...(parseBalanceUnit(o.balanceUnit) !== undefined ? { balanceUnit: parseBalanceUnit(o.balanceUnit)! } : {}),
@@ -612,6 +662,12 @@ export function normalizeAccountState(raw: unknown): AccountState | undefined {
       : {}),
     ...(typeof o.ceilingPeakCredits === 'number' && Number.isFinite(o.ceilingPeakCredits) && o.ceilingPeakCredits >= 0
       ? { ceilingPeakCredits: o.ceilingPeakCredits }
+      : {}),
+    ...(Array.isArray(o.ceilingPeakExpiryBuckets)
+      ? { ceilingPeakExpiryBuckets: normalizeExpiryBuckets(o.ceilingPeakExpiryBuckets) ?? [] }
+      : {}),
+    ...(typeof o.ceilingPeakResetAt === 'number' && Number.isFinite(o.ceilingPeakResetAt)
+      ? { ceilingPeakResetAt: Math.trunc(o.ceilingPeakResetAt) }
       : {}),
   }
 }

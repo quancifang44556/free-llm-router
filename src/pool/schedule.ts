@@ -14,7 +14,7 @@
  */
 
 import type { AccountState } from './state.js'
-import { resolveEffectiveCredits } from './expiry.js'
+import { expiredPeakDrop, resolveEffectiveCredits, round6 } from './expiry.js'
 
 /** 全部受支持的账号池选号策略。 */
 export type RoutingStrategy = 'expiry' | 'roundrobin' | 'random' | 'pace' | 'ceiling'
@@ -123,12 +123,8 @@ export interface CeilingMetrics {
  * - 若尚无下降基线（如新账号首次采样或刚充值）⇒ `usedPct = 0%`，不误伤降级。
  */
 export function computeAccountUsedPct(state: AccountState, now?: number): CeilingMetrics {
-  const current =
-    now !== undefined
-      ? resolveEffectiveCredits(state, now).credits
-      : typeof state.credits === 'number' && Number.isFinite(state.credits)
-        ? Math.max(0, state.credits)
-        : 0
+  const effective = now === undefined ? undefined : resolveEffectiveCredits(state, now)
+  const current = effective?.credits ?? (Number.isFinite(state.credits) ? Math.max(0, state.credits) : 0)
   const hasExplicitPeak =
     typeof state.ceilingPeakCredits === 'number' &&
     Number.isFinite(state.ceilingPeakCredits) &&
@@ -145,6 +141,10 @@ export function computeAccountUsedPct(state: AccountState, now?: number): Ceilin
         if (s.credits > peak) peak = s.credits
       }
     }
+  }
+  // 尚未落盘的自然到期已从当前余额剔除，峰值也要按同一口径比较。
+  if (now !== undefined && effective && effective.expiredUnrefreshed > 0) {
+    peak = Math.max(current, round6(peak - expiredPeakDrop(state, now, effective.expiredUnrefreshed)))
   }
   if (peak <= 0) {
     return { usedPct: 0, peakCredits: 0, hasBaseline: false }

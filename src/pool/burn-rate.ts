@@ -28,22 +28,22 @@
  *
  * 采样只由 `updateBalance` 追加（整点 cron + 面板手动刷新）。6 条足够覆盖
  * 默认 5 分钟窗口内每分钟一次的刷新，同时把每个账号的落盘体积钉死
- * （每条 `{at, credits}` 约 30 字节，6 条 ~180 字节）—— 账号状态是**整条
+ * （每条最多保留 8 个到期桶）—— 账号状态是**整条
  * JSON 重写**的，无上限的采样史会让每次写入线性变贵。
  */
 
-/**
- * 一条余额采样。
- *
- * ⚠️ 只有两个字段：采样时刻与该时刻的**可用总额**。
- * 刻意不存 `expiring` / `earliestExpiry` —— 判据只用总额，
- * 多存一份只会让「两个字段不一致」这种坏数据有机会出现。
- */
+import { round6, type ExpiryBucket } from './expiry.js'
+
+/** 风控余额采样。自然到期只调整包含该批次的基线，原始余额另存于积分快照。 */
 export interface BalanceSample {
   /** 采样时刻（epoch ms）。 */
   at: number
   /** 该时刻的可用总积分（已归一为 ≥0 的整数，与 `AccountState.credits` 同口径）。 */
   credits: number
+  /** 采样中尚可能到期的批次。已耗尽时保留空数组，防止按旧快照复原。 */
+  expiryBuckets?: ExpiryBucket[]
+  /** 记录归零首批的舍入差，跨期结算只追溯持有该批的采样。 */
+  expiryRounding?: ExpiryBucket
 }
 
 /** 每个账号最多保留的采样条数（满则挤掉最旧的一条）。 */
@@ -108,7 +108,12 @@ export function appendBalanceSample(
   samples: readonly BalanceSample[],
   at: number,
   credits: number,
+  expiryBuckets?: ExpiryBucket[],
+  expiryRounding?: ExpiryBucket,
 ): BalanceSample[] {
+  const sample: BalanceSample = { at, credits }
+  if (Array.isArray(expiryBuckets)) sample.expiryBuckets = expiryBuckets
+  if (expiryRounding) sample.expiryRounding = expiryRounding
   // 常规写入已按时序排列，直接复制保留区间。旧数据乱序或时钟回拨才需要稳定排序。
   let ordered = true
   let previous = -Infinity
@@ -121,10 +126,10 @@ export function appendBalanceSample(
   }
   if (ordered && at >= previous) {
     const next = samples.slice(1 - BURN_SAMPLE_LIMIT)
-    next.push({ at, credits })
+    next.push(sample)
     return next
   }
-  const next = [...samples, { at, credits }]
+  const next = [...samples, sample]
   next.sort((a, b) => a.at - b.at)
   return next.length > BURN_SAMPLE_LIMIT ? next.slice(-BURN_SAMPLE_LIMIT) : next
 }
@@ -203,14 +208,36 @@ export function adjustSamplesForExpiredDrop(
   samples: readonly BalanceSample[],
   expiredDrop: number,
   currentSampleAt?: number,
+  expiredBuckets?: readonly ExpiryBucket[],
 ): BalanceSample[] {
-  if (!(expiredDrop > 0) || !Number.isFinite(expiredDrop) || samples.length < 2) {
+  if (!(expiredDrop > 0) || !Number.isFinite(expiredDrop)) {
     return [...samples]
   }
-  return samples.map((s, idx) => {
-    const isCurrent =
-      currentSampleAt !== undefined ? s.at >= currentSampleAt : idx === samples.length - 1
-    if (isCurrent) return s
-    return { at: s.at, credits: Math.max(0, Math.round((s.credits - expiredDrop) * 1e6) / 1e6) }
-  })
+  if (expiredBuckets !== undefined) {
+    // 在追加新采样之前结算，数组内同毫秒的记录也都是旧采样。
+    // 逆序追溯每个批次，曾耗尽或尚未领取时即停止，避免同一到期时间的后续赠送冲减旧余额。
+    const next = [...samples]
+    let remaining = expiredDrop
+    for (const bucket of expiredBuckets) {
+      let amount = Math.min(bucket.amount, remaining)
+      remaining = round6(remaining - amount)
+      for (let i = next.length - 1; i >= 0 && amount > 0; i--) {
+        const s = next[i]!
+        const held = s.expiryBuckets?.find(b => b.expiry === bucket.expiry)?.amount
+        if (held === undefined) break
+        amount = Math.min(amount, held)
+        next[i] = { ...s, credits: round6(s.credits - amount) }
+      }
+    }
+    return next
+  }
+  // 兼容只传合计且已追加当前采样的旧调用，缺少批次时最多只能追溯到相邻的前一个点。
+  const next = [...samples]
+  let i = next.length - 1
+  if (currentSampleAt !== undefined) {
+    while (i >= 0 && next[i]!.at > currentSampleAt) i--
+  }
+  if (currentSampleAt === undefined || next[i]?.at === currentSampleAt) i--
+  if (i >= 0) next[i] = { ...next[i]!, credits: round6(next[i]!.credits - expiredDrop) }
+  return next
 }

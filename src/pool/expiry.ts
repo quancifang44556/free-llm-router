@@ -16,12 +16,27 @@ export interface ExpiryBucket {
   amount: number
 }
 
+/** 舍入差可能耗尽首批，因此单独保存其原始到期时刻。 */
+export interface ExpiryDetails {
+  expiryBuckets: ExpiryBucket[]
+  expiryRounding?: ExpiryBucket
+}
+
+export function normalizeExpiryRounding(raw: unknown): ExpiryBucket | undefined {
+  const r = raw as ExpiryBucket | undefined
+  if (!r || !Number.isSafeInteger(r.expiry) || r.expiry <= 0 ||
+      !Number.isFinite(r.amount) || r.amount > 0.05 || !round6(r.amount)) return undefined
+  return { expiry: r.expiry, amount: round6(r.amount) }
+}
+
 /** 供应商余额展示与统计口径单位。 */
 export type BalanceUnit = 'credit' | 'token' | 'percent' | 'usd'
 
 /** 实时有效余额计算输入。 */
 export interface EffectiveCreditsInput {
   credits: number
+  /** 兼容历史记录中与当前到期桶对应的可信余额。 */
+  settledCredits?: number
   creditsExpiring?: number
   creditsEarliestExpiry?: number
   expiryBuckets?: ExpiryBucket[]
@@ -48,8 +63,10 @@ const MAX_EXPIRY_BUCKETS = 8
 export const PERMANENT_PACKAGE_HORIZON_MS = 366 * 24 * 60 * 60 * 1000
 
 /** 保留 6 位小数，并将非有限数/负值/负零统一归一为 0。 */
-function round6(value: number): number {
+export function round6(value: number): number {
   if (!Number.isFinite(value) || value <= 0) return 0
+  // 大数已没有微单位精度，继续放大反而可能溢出。
+  if (value >= Number.MAX_SAFE_INTEGER / 1_000_000) return value
   const rounded = Math.round(value * 1_000_000) / 1_000_000
   return rounded === 0 ? 0 : rounded
 }
@@ -67,51 +84,259 @@ export function normalizeBalanceUnit(unit: unknown, provider?: string): BalanceU
   return 'credit'
 }
 
+/** 峰值只扣当时已有且本次确实到期的部分。旧版峰值没有批次记录，沿用合计估算。 */
+export function expiredPeakDrop(
+  input: EffectiveCreditsInput & { ceilingPeakExpiryBuckets?: ExpiryBucket[] },
+  now: number,
+  expired: number,
+): number {
+  if (!input.ceilingPeakExpiryBuckets) return expired
+  let total = 0
+  for (const held of input.ceilingPeakExpiryBuckets) {
+    if (held.expiry > now) continue
+    const due = input.expiryBuckets?.length
+      ? input.expiryBuckets.find(b => b.expiry === held.expiry)?.amount ?? 0
+      : input.creditsEarliestExpiry === held.expiry ? expired : 0
+    total += Math.min(held.amount, due)
+  }
+  return Math.min(expired, round6(total))
+}
+
+const EXPIRING_WINDOW_MS = 7 * 86_400_000
+
+export function hasCodeArtsDetails(
+  packages: readonly (ExpiryBucket & { name?: string })[] | undefined, earliest: number, now: number,
+): boolean {
+  return !!packages?.some(p => p?.name !== '总积分包' && Number.isFinite(p?.amount) && p.amount >= 0 &&
+    Math.trunc(p.expiry) >= earliest && Math.trunc(p.expiry) > now && Math.trunc(p.expiry) <= now + EXPIRING_WINDOW_MS)
+}
+
+/** CodeArts 与国内、国际版 WorkBuddy 从观测时刻起算七天。其他渠道按各自的限时包合计封顶。 */
+function usesSevenDayWindow(provider?: string): boolean {
+  return provider === 'codearts' || provider === 'buddy' || provider === 'workbuddy' || provider === 'buddy-global'
+}
+
+function hasTraeUndated(provider: string | undefined, packages: readonly ExpiryBucket[] | undefined): boolean {
+  return (provider === 'trae' || provider === 'trae-v5') &&
+    !!packages?.some(p => p?.expiry === 0 && p.amount > 0 && Number.isFinite(p.amount))
+}
+
+export function normalizeRefreshPackages(
+  packages: readonly (ExpiryBucket & { name?: string })[] | undefined,
+  earliestExpiry: number,
+  expiring: number,
+  now: number,
+  provider?: string,
+): readonly ExpiryBucket[] | undefined {
+  return packages && normalizePackageDetails(packages, earliestExpiry, expiring, now, provider).expiryBuckets
+}
+
+/** 汇总包只提供上限。保留统计窗口内的真实子包，仅把未解释的临期差额归到首批。 */
+function normalizePackageDetails(
+  packages: readonly (ExpiryBucket & { name?: string })[] | undefined,
+  earliestExpiry: number, expiring: number, now: number, provider?: string,
+): ExpiryDetails {
+  if (!packages?.length) return { expiryBuckets: [] }
+  const total = packages.find(p => p?.name === '总积分包')
+  // 全限时包渠道的合计也含超长期包。先分摊，再由建桶时的 366 天上限剔除，避免把它们补给首批。
+  const end = usesSevenDayWindow(provider) ? Math.trunc(now) + EXPIRING_WINDOW_MS : Infinity
+  if (earliestExpiry > end) return { expiryBuckets: [] }
+  const undated = hasTraeUndated(provider, packages)
+  if (!(earliestExpiry > 0) || (!(expiring > 0) && !undated)) {
+    return { expiryBuckets: packages.filter(p => p?.name !== '总积分包' && Math.trunc(p?.expiry) <= end) }
+  }
+  const target = round6(Math.min(expiring, total?.amount ?? expiring))
+  const grouped = new Map<number, number>()
+  // 这些渠道保留原始子包精度，每次刷新仅将剩余总额舍入到两位。
+  const raw: ExpiryBucket[] | undefined =
+    provider === 'trae' || provider === 'trae-v5' || provider === 'lobsterai' ? [] : undefined
+  let exhaustedFirst = false
+  let subCent = false
+  let dated = 0
+  let permanent = 0
+  for (const p of packages) {
+    if (p?.name === '总积分包' || !Number.isFinite(p?.amount) || !Number.isFinite(p.expiry)) continue
+    const expiry = Math.trunc(p.expiry)
+    if ((expiry < earliestExpiry && !(undated && expiry === 0)) || expiry > end) continue
+    if (expiry === earliestExpiry && p.amount === 0) exhaustedFirst = true
+    if (p.amount <= 0) continue
+    if (raw) {
+      raw.push(p)
+      if (Math.round(p.amount * 100) / 100 !== p.amount) subCent = true
+    }
+    if (expiry === 0) {
+      permanent += p.amount
+      continue
+    }
+    dated += p.amount
+    grouped.set(expiry, (grouped.get(expiry) ?? 0) + p.amount)
+  }
+  const roundedTotal = Math.round(dated * 100) / 100
+  const roundSuffix = subCent && roundedTotal === target
+  // 后续包已覆盖合计却缺失首批时，以明确的首批日期为准。零额首包是已耗尽的证据。
+  if (!exhaustedFirst && !grouped.has(earliestExpiry) && (round6(dated) >= target || roundSuffix)) {
+    return { expiryBuckets: [{ expiry: earliestExpiry, amount: target }] }
+  }
+  const ordered = [...grouped].sort(([a], [b]) => a - b)
+  const buckets: ExpiryBucket[] = []
+  // 相邻两次剩余额之差才是到期量。
+  if (raw && roundSuffix) {
+    // 无日期包始终留在总余额内。单独舍入的临期合计可能比实际降幅多或少一分。
+    let suffix = permanent
+    let later = Math.round(permanent * 100)
+    for (let i = ordered.length - 1; i >= 0; i--) {
+      const [expiry, value] = ordered[i]!
+      suffix += value
+      let cents = suffix * 100
+      // 加法顺序可能影响半分边界。浮点误差界只决定是否按上游原顺序复算，不参与金额舍入。
+      const error = cents * (raw.length + 2) * Number.EPSILON
+      if (Math.round(cents - error) !== Math.round(cents + error)) {
+        cents = raw.reduce((sum, p) => p.expiry === 0 || p.expiry >= expiry ? sum + p.amount : sum, 0) * 100
+      }
+      const remaining = Math.round(cents)
+      const amount = (remaining - later) / 100
+      if (amount > 0) buckets.push({ expiry, amount })
+      later = remaining
+    }
+    return { expiryBuckets: buckets.reverse() }
+  }
+  // CodeArts 子包逐笔舍入，合计独立舍入。小额超差由首批承担，大额冲突仍按到期顺序封顶。
+  const excess = round6(round6(dated) - target)
+  const head = ordered[0]
+  let expiryRounding: ExpiryBucket | undefined
+  if ((provider === 'codearts' || total) && head && head[1] >= excess &&
+      excess > 0 && excess <= Math.min(0.05, 0.01 * ordered.length)) {
+    if (provider === 'codearts') expiryRounding = { expiry: head[0], amount: excess }
+    head[1] = round6(head[1] - excess)
+  }
+  let left = target
+  let sum = 0
+  for (const [expiry, value] of ordered) {
+    sum += value
+    const rest = round6(target - round6(sum))
+    const amount = round6(left - rest)
+    if (amount > 0) buckets.push({ expiry, amount })
+    left = rest
+    if (!left) break
+  }
+  if (left > 0) {
+    const first = buckets[0]
+    // 零额首包不能因舍入尾差重新产生余额。
+    if (first && (first.expiry === earliestExpiry || (exhaustedFirst && roundedTotal === target))) {
+      first.amount = round6(first.amount + left)
+    } else {
+      buckets.unshift({ expiry: earliestExpiry, amount: left })
+    }
+  }
+  return { expiryBuckets: buckets, expiryRounding }
+}
+
+/** 仅在无扣费日志的跨期刷新中使用。先扣除存活子包可证实的消耗，再用前后两次舍入差的较大值封顶。 */
+export function codeArtsExpiryAdjustment(
+  before: ExpiryDetails, after: ExpiryDetails, from: number, now: number,
+  drop: number, expired: number, credits: number,
+): { expiry: number; expired: number } | undefined {
+  const prev = before.expiryRounding
+  const next = after.expiryRounding
+  const due = (b: ExpiryBucket) => b.expiry > from && b.expiry <= now
+  const crossed = prev && due(prev) ? prev : undefined
+  const first = crossed ?? before.expiryBuckets.find(due)
+  if (!first || drop <= 0) return
+  const cap = Math.max(crossed?.amount ?? 0, next && next.expiry > now ? next.amount : 0)
+  if (!cap) return
+  let surviving = 0, reported = 0
+  for (const b of before.expiryBuckets) {
+    if (b.expiry <= now) continue
+    surviving += b.amount
+    reported += after.expiryBuckets.find(p => p.expiry === b.expiry)?.amount ?? 0
+    // 还原本次未削减的申报额，即使该日期已无正额桶。
+    if (next?.expiry === b.expiry) reported += next.amount
+  }
+  const confirmedBurn = round6(surviving - reported - (credits === 0 ? crossed?.amount ?? 0 : 0))
+  const natural = Math.min(round6(drop - confirmedBurn), round6(expired + cap))
+  return { expiry: first.expiry, expired: natural }
+}
+
+/** 仅结算从本轮最早到期时刻到写入时刻的额度，忽略供应商附带的历史展示项。 */
+export function expiredRefreshAmount(
+  packages: readonly ExpiryBucket[] | undefined,
+  expiring: number,
+  earliestExpiry: number,
+  now: number,
+  provider?: string,
+): number {
+  if (!(earliestExpiry > 0 && earliestExpiry <= now)) return 0
+  const buckets = normalizeRefreshPackages(packages, earliestExpiry, expiring, now, provider)
+  if (!buckets?.length) return hasTraeUndated(provider, packages) ? 0 : expiring
+  let expired = 0
+  for (const pkg of buckets) {
+    if (!Number.isFinite(pkg?.expiry)) continue
+    const expiry = Math.trunc(pkg.expiry)
+    if (expiry < earliestExpiry || expiry > now || !Number.isFinite(pkg.amount) || pkg.amount <= 0) continue
+    // 正额明细可能小于一个微积分，先求和再舍入，不能把它误判为没有明细。
+    expired += pkg.amount
+  }
+  return round6(expiring > 0 && !hasTraeUndated(provider, packages) ? Math.min(expiring, expired) : expired)
+}
+
 /**
  * 从资源包列表中提取仍未过期的临期到期桶（按 `expiry` 升序合并，最多保留 8 桶）。
  *
  * - 始终忽略已过期（`expiry <= now`）、非正额度及超过 366 天（永久/超长期）的包；
  * - 当 `options?.capToExpiring === true` 时：
- *   - 若 `fallbackExpiring <= 0`，直接返回空数组；
+ *   - TRAE 同时含无日期包时，以总余额的实际降幅为准；
+ *   - 其他情形若 `fallbackExpiring <= 0`，直接返回空数组；
  *   - 若 `fallbackExpiring > 0`，按到期升序累计截取，总额封顶为 `fallbackExpiring`，
  *     精准剔除超出供应商临期窗口的长期包（如国际版 WorkBuddy 80 天包）。
- * - 若 `packages` 未产出任何有效桶：
- *   - 当 `fallbackExpiring > 0 && now < fallbackEarliestExpiry <= now + 366d` 时回退为单桶；
- *   - 其他情况返回空数组。
+ * - 只有缺失明细且首批时间在供应商窗口内时，才用临期合计补单桶。
  */
 export function extractExpiryBuckets(
   packages: ReadonlyArray<{ amount: number; expiry: number }> | undefined,
   fallbackExpiring: number,
   fallbackEarliestExpiry: number,
   now: number,
-  options?: { capToExpiring?: boolean },
+  options?: { capToExpiring?: boolean; provider?: string },
 ): ExpiryBucket[] {
+  return extractExpiryDetails(packages, fallbackExpiring, fallbackEarliestExpiry, now, options).expiryBuckets
+}
+
+export function extractExpiryDetails(
+  packages: readonly (ExpiryBucket & { name?: string })[] | undefined,
+  fallbackExpiring: number, fallbackEarliestExpiry: number, now: number,
+  options?: { capToExpiring?: boolean; provider?: string },
+): ExpiryDetails {
   const safeFallbackExpiring = round6(fallbackExpiring)
-  if (options?.capToExpiring === true && safeFallbackExpiring <= 0) {
-    return []
+  const byTotal = fallbackEarliestExpiry > 0 && hasTraeUndated(options?.provider, packages)
+  if (!byTotal && options?.capToExpiring === true && safeFallbackExpiring <= 0) {
+    return { expiryBuckets: [] }
   }
 
+  const safeFallbackExpiry = Number.isFinite(fallbackEarliestExpiry) ? Math.trunc(fallbackEarliestExpiry) : 0
+  const horizon = usesSevenDayWindow(options?.provider) ? EXPIRING_WINDOW_MS : PERMANENT_PACKAGE_HORIZON_MS
+  if (safeFallbackExpiry - now > horizon) return { expiryBuckets: [] }
+  const { expiryBuckets: normalized, expiryRounding: rounding } =
+    normalizePackageDetails(packages, safeFallbackExpiry, safeFallbackExpiring, now, options?.provider)
+  const expiryRounding = rounding && rounding.expiry > now ? rounding : undefined
   const merged = new Map<number, number>()
-  if (Array.isArray(packages)) {
-    for (const pkg of packages) {
-      if (pkg === null || pkg === undefined) continue
-      const expiry = pkg.expiry
+  if (Array.isArray(normalized)) {
+    for (const pkg of normalized) {
+      if (pkg === null || pkg === undefined || !Number.isFinite(pkg.expiry)) continue
+      const expiry = Math.trunc(pkg.expiry)
       const amount = pkg.amount
-      if (!Number.isFinite(expiry) || expiry <= now) continue
-      if (expiry - now > PERMANENT_PACKAGE_HORIZON_MS) continue
+      if (expiry <= now || expiry < safeFallbackExpiry) continue
+      if (expiry - now > horizon) continue
       if (!Number.isFinite(amount) || amount <= 0) continue
-      const key = Math.trunc(expiry)
-      merged.set(key, (merged.get(key) ?? 0) + amount)
+      merged.set(expiry, (merged.get(expiry) ?? 0) + amount)
     }
   }
 
   if (merged.size > 0) {
-    let sorted = [...merged.entries()]
+    let sorted: ExpiryBucket[] = [...merged.entries()]
       .map(([expiry, amount]) => ({ expiry, amount: round6(amount) }))
       .filter((b) => b.amount > 0)
       .sort((a, b) => a.expiry - b.expiry)
 
-    if (options?.capToExpiring === true && safeFallbackExpiring > 0) {
+    if (!byTotal && options?.capToExpiring === true && safeFallbackExpiring > 0) {
       let rem = safeFallbackExpiring
       const capped: ExpiryBucket[] = []
       for (const bucket of sorted) {
@@ -126,7 +351,7 @@ export function extractExpiryBuckets(
     }
 
     if (sorted.length <= MAX_EXPIRY_BUCKETS) {
-      return sorted
+      return { expiryBuckets: sorted, expiryRounding }
     }
     // 超出上限时保留前 7 桶，把第 8 桶及之后合并至最晚到期时刻（保守策略：绝不提前误扣未过期桶）。
     const head = sorted.slice(0, MAX_EXPIRY_BUCKETS - 1)
@@ -136,33 +361,21 @@ export function extractExpiryBuckets(
       expiry: tail[tail.length - 1]!.expiry,
       amount: mergedTailAmount,
     })
-    return head
+    return { expiryBuckets: head, expiryRounding }
   }
 
-  const safeFallbackExpiry =
-    Number.isFinite(fallbackEarliestExpiry) && fallbackEarliestExpiry > 0
-      ? Math.trunc(fallbackEarliestExpiry)
-      : 0
-  if (safeFallbackExpiry > 0 && safeFallbackExpiry <= now) {
-    return []
+  if (!byTotal && !normalized?.length && safeFallbackExpiring > 0 && safeFallbackExpiry > now) {
+    return { expiryBuckets: [{ expiry: safeFallbackExpiry, amount: safeFallbackExpiring }] }
   }
-  if (safeFallbackExpiry > 0 && safeFallbackExpiry - now > PERMANENT_PACKAGE_HORIZON_MS) {
-    return []
-  }
-  if (safeFallbackExpiring > 0 && safeFallbackExpiry > now) {
-    return [{ expiry: safeFallbackExpiry, amount: safeFallbackExpiring }]
-  }
-  return []
+  return { expiryBuckets: [], expiryRounding }
 }
 
-/**
- * 实时计算剔除已过期但尚未刷新清除的临时额度后的有效余额视图。
- */
+/** 风控、调度与扣费始终使用和临期桶配套的可信余额。 */
 export function resolveEffectiveCredits(
   input: EffectiveCreditsInput,
   now: number,
 ): EffectiveCreditsView {
-  const safeCredits = round6(input.credits)
+  const safeCredits = round6(input.settledCredits ?? input.credits)
   const safeExpiring = round6(input.creditsExpiring ?? 0)
   const earliest =
     typeof input.creditsEarliestExpiry === 'number' &&
@@ -177,8 +390,8 @@ export function resolveEffectiveCredits(
       if (bucket === null || bucket === undefined) continue
       if (
         !Number.isFinite(bucket.expiry) ||
-        bucket.expiry <= 0 ||
-        bucket.expiry - now > PERMANENT_PACKAGE_HORIZON_MS ||
+        Math.trunc(bucket.expiry) <= 0 ||
+        Math.trunc(bucket.expiry) - now > PERMANENT_PACKAGE_HORIZON_MS ||
         !Number.isFinite(bucket.amount) ||
         bucket.amount <= 0
       ) {
