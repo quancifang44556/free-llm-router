@@ -94,12 +94,16 @@ test('空池预热、创建与重复创建、覆盖供应商、删除、重建�
   await checkStored(open().pool, db)
 })
 
-test('同 uid 分片隔离，旧记录缺字段按默认值归一，损坏 JSON 显式失败且不发布半份索引', async (t) => {
+test('同 uid 分片隔离，旧记录缺字段按默认值归一，损坏 JSON 计入 skippedRows 且不打挂整分片', async (t) => {
   const { pool, sql, open } = setup(t)
   const other = open('global').pool
   writeAccount(sql, 'a', realm, JSON.stringify({ uid: 'a' }), now)
   writeAccount(sql, 'bad', realm, '{', now)
-  await assert.rejects(pool.counts(realm, now), SyntaxError)
+  // 损坏 JSON 计入 total(skippedRows) 并在控制台告警，不打挂整分片 healthy 查询
+  const cWithBad = await pool.counts(realm, now)
+  assert.equal(cWithBad.total, 2)
+  assert.equal(cWithBad.healthy, 1)
+  assert.deepEqual((await pool.pick(request))?.state, account('a', { nickname: '' }))
   await pool.removeAccount('bad')
   assert.deepEqual((await pool.pick(request))?.state, account('a', { nickname: '' }))
   await other.upsertAccount(account('a', { realm: 'global', credits: 88 }), now)
@@ -564,7 +568,8 @@ test('pace 时长下限、过期瞬间、无余额与配置上下界，微单位
   assert.deepEqual([0, 1, 720, 721, NaN].map((v) => sanitizePaceWindowHours(v)), [24, 1, 720, 24, 24])
   const a = account('a', { credits: 12, creditsExpiring: 5, creditsEarliestExpiry: now + 1 })
   assert.deepEqual(computeAccountPace(a, now), { tier: 0, pace: 20, remainingCredits: 5, remainingHours: 0.25 })
-  assert.deepEqual(computeAccountPace(a, now + 1, 3), { tier: 1, pace: 4, remainingCredits: 12, remainingHours: 3 })
+  // now + 1 时临期 5 已过期并从有效余额 12 中剔除 ⇒ 有效余额为 7，按 3h 窗计算速率 7/3
+  assert.deepEqual(computeAccountPace(a, now + 1, 3), { tier: 1, pace: 7 / 3, remainingCredits: 7, remainingHours: 3 })
   assert.equal(computeAccountPace(account('e'), now).tier, 2)
   const states = [account('d', { credits: 10.0000004 }), account('c', { credits: 10 }), account('b', { credits: 10 }), a]
   const ranked = rankAccountsByPace(states, now, (uid) => uid === 'b' ? 1 : 0, 1)
@@ -600,7 +605,7 @@ test('多组候选的 pace / ceiling 单遍首选等价于完整排名，不在�
       const states = pool.slice(step)
       const ranked = strategy === 'pace'
         ? rankAccountsByPace(states, at, picked, 4)
-        : rankAccountsByCeiling(states, picked, 60)
+        : rankAccountsByCeiling(states, picked, 60, at)
       const winner = withoutSorting(() => selectScheduledAccount(
         states, { strategy, now: at, paceWindowHours: 4, ceilingPct: 60 }, picked, () => 0,
       ))
@@ -609,7 +614,7 @@ test('多组候选的 pace / ceiling 单遍首选等价于完整排名，不在�
   }
 })
 
-test('同一运行时跨分片写入、批量重置和同分片实例交替写入时，旧索引先失效再使用', async (t) => {
+test('同一运行时同分片实例交替写入与批量重置时，旧索引先失效再使用（跨分片写入强制隔离）', async (t) => {
   const { pool, open } = setup(t)
   const global = open('global').pool
   const second = open().pool
@@ -617,16 +622,21 @@ test('同一运行时跨分片写入、批量重置和同分片实例交替写�
   await pool.counts(realm, now)
   await second.counts(realm, now)
   await global.counts('global', now)
+  // global 分片写入自动强制对齐到 global，不得污染 cn 分片
   await global.upsertAccount(account('a', { until: now + hour }), now)
+  assert.equal((await pool.pick(request))?.uid, 'a')
+  assert.equal((await global.counts('global', now)).cooling, 1)
+  // 同分片 second 实例写入冷却后，pool 立即失效重读
+  await second.upsertAccount(account('a', { until: now + hour }), now)
   assert.equal(await pool.pick(request), undefined)
   assert.equal((await second.counts(realm, now)).cooling, 1)
-  assert.equal(await global.clearCooldowns(realm), 1)
+  assert.equal(await second.clearCooldowns(realm), 1)
   assert.equal((await pool.pick(request))?.uid, 'a')
   await second.noteSuccess('a', now)
   assert.equal((await pool.getAccount('a'))?.successCount, 1)
   await pool.removeAccount('a')
   assert.equal(await second.getAccount('a'), undefined)
-  assert.equal((await global.counts('global', now)).total, 0)
+  assert.equal((await global.counts('global', now)).total, 1)
 })
 
 test('有限大额积分的百分比中间值不溢出', () => {

@@ -158,6 +158,11 @@ export function planGrowth(options?: { includeRealChat?: boolean }): TaskStep[] 
     steps.push({ code, action, delayMs: GAP.report })
   }
 
+  // 在日常活动领奖后、真实对话任务前补一次余额采样，隔离「活动增分」与「对话扣分」。
+  if (includeRealChat) {
+    steps.push({ code: '_probe', action: 'balance', delayMs: GAP.report })
+  }
+
   for (const { code, action } of actions) {
     // 双保险：零消耗计划里绝不出现需要真实对话的任务
     if (!includeRealChat && NEEDS_REAL_CHAT.has(code)) continue
@@ -184,7 +189,11 @@ export function planGrowth(options?: { includeRealChat?: boolean }): TaskStep[] 
  * ⚠️ 这一步会消耗极少量配额（钉到免费模型，见 `upstream/webagent.ts`）。
  */
 export function planIntlDaily(): TaskStep[] {
-  return [{ code: 'web_daily_chat', action: 'webDailyChat', delayMs: 0 }]
+  return [
+    { code: 'web_daily_chat', action: 'webDailyChat', delayMs: GAP.report },
+    // 打卡完成后刷新一次余额并回写账号池，便于面板与账本及时体现增分
+    { code: '_probe', action: 'balance', delayMs: 0 },
+  ]
 }
 
 /** 计划名。 */
@@ -286,5 +295,17 @@ export function pruneQueueByTaskSnapshot(
     kept.push(step)
   }
 
-  return { queue: kept, skippedSteps, skippedTasks: skippedTaskCodes.size }
+  // 折叠连续的 `_probe:balance`（例如剪枝去掉全部成长任务后，中段采样与末尾采样相邻，无需重复打两次余额接口）
+  const deduped: TaskStep[] = []
+  for (const step of kept) {
+    const prev = deduped[deduped.length - 1]
+    if (prev !== undefined && prev.action === 'balance' && step.action === 'balance') {
+      skippedSteps += 1
+      deduped[deduped.length - 1] = step
+      continue
+    }
+    deduped.push(step)
+  }
+
+  return { queue: deduped, skippedSteps, skippedTasks: skippedTaskCodes.size }
 }

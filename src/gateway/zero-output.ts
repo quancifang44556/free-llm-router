@@ -368,7 +368,15 @@ export async function screenZeroOutputStream(
         probe.sawAborted = true
         break
       }
-      if (result.done || probe.sawDone || probe.sawLength || probe.sawOutput || probe.sawError) {
+      if (result.done || probe.sawDone || probe.sawOutput || probe.sawError) {
+        decided = true
+        break
+      }
+      if (probe.sawLength) {
+        // 已见 length 截断但尚无可见产出、也未读到 [DONE]：
+        // 若仍有剩余预算则继续读完紧随其后的 usage 尾帧（使 completion_tokens > 0 防误杀生效）；
+        // 若恰好抵达预算上限则保持原语义直接收口判定。
+        if (bytes < maxBytes && probe.frames < maxFrames) continue
         decided = true
         break
       }

@@ -871,11 +871,42 @@ export async function balance(
   const expiring =
     typeof rawExpiring === 'number' && Number.isFinite(rawExpiring) ? rawExpiring : Number(rawExpiring) || 0
 
+  let earliestExpiry = 0
+  if (expiring > 0) {
+    // 若上游明确返回过期/重置时间戳字段则解析（秒级自动乘 1000）；无则保持 0，不编造时间戳。
+    for (const key of ['expire_at', 'expireAt', 'reset_at', 'resetTime', 'expiring_at', 'expiringAt'] as const) {
+      const candidate = data[key]
+      if (typeof candidate === 'number' && Number.isFinite(candidate) && candidate > 0) {
+        const ms = candidate < 1e12 ? Math.round(candidate * 1000) : Math.round(candidate)
+        if (ms > Date.now()) {
+          earliestExpiry = ms
+          break
+        }
+      } else if (typeof candidate === 'string' && candidate.trim() !== '') {
+        const trimmed = candidate.trim()
+        if (/^\d{10,13}$/.test(trimmed)) {
+          const num = Number(trimmed)
+          const ms = num < 1e12 ? num * 1000 : num
+          if (ms > Date.now()) {
+            earliestExpiry = ms
+            break
+          }
+        } else {
+          const parsed = Date.parse(trimmed)
+          if (Number.isFinite(parsed) && parsed > Date.now()) {
+            earliestExpiry = parsed
+            break
+          }
+        }
+      }
+    }
+  }
+
   return {
     total,
     expiring,
-    earliestExpiry: 0,
-    packages: [{ name: '魔搭算力豆余额', amount: total, expiry: 0 }],
+    earliestExpiry,
+    packages: [{ name: '魔搭算力豆余额', amount: total, expiry: earliestExpiry }],
   }
 }
 

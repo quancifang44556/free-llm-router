@@ -456,5 +456,5 @@ export async function fetchBalance(
   const expiries = live.map((p) => p.expiresAt).filter((t) => t > 0)
   const earliestExpiry = expiries.length === 0 ? 0 : Math.min(...expiries)
 
-  return { packages, total, expiring, earliestExpiry }
+  return { packages: live, total, expiring, earliestExpiry }
 }

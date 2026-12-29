@@ -640,7 +640,7 @@ function ImageTab() {
   )
 }
 
-// 同一任务串行查询，切换标签或任务时同时取消在途请求和下一次调度。
+// 同一任务串行查询，切换标签或任务时同时取消在途请求和下一次调度；页面切至后台时暂停高频轮询。
 function useMediaPolling<T>(
   check: (id: string, signal: AbortSignal) => Promise<T>,
   interval: number,
@@ -652,28 +652,50 @@ function useMediaPolling<T>(
     if (id === null) return
     const controller = new AbortController()
     const { signal } = controller
-    let timer: number
+    let timer: number | undefined
     let retrying = false
+    let inFlight = false
+    const schedule = () => {
+      if (signal.aborted || document.visibilityState === 'hidden') return
+      if (timer !== undefined) window.clearTimeout(timer)
+      timer = window.setTimeout(() => void tick(), interval)
+    }
     const tick = async () => {
+      if (signal.aborted || inFlight || document.visibilityState === 'hidden') return
+      inFlight = true
       let task: T
       try {
         task = await check(id, signal)
       } catch (error) {
+        inFlight = false
         if (signal.aborted) return
         if (!retrying) toast.error('查询任务进度失败，将自动重试', { description: String(error) })
         retrying = true
-        timer = window.setTimeout(tick, interval)
+        schedule()
         return
       }
+      inFlight = false
       if (signal.aborted) return
       retrying = false
       if (finished(task)) poll(null)
-      else timer = window.setTimeout(tick, interval)
+      else schedule()
     }
+    const onVisibility = () => {
+      if (document.visibilityState === 'hidden') {
+        if (timer !== undefined) {
+          window.clearTimeout(timer)
+          timer = undefined
+        }
+      } else {
+        void tick()
+      }
+    }
+    document.addEventListener('visibilitychange', onVisibility)
     void tick()
     return () => {
+      document.removeEventListener('visibilitychange', onVisibility)
       controller.abort()
-      window.clearTimeout(timer)
+      if (timer !== undefined) window.clearTimeout(timer)
     }
   }, [id, check, interval])
   return { polling: id !== null, poll }

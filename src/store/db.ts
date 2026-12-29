@@ -15,6 +15,12 @@
  *    （那样每次选号都要反序列化全池，10ms CPU 预算吃不消）。
  */
 
+import {
+  normalizeBalanceUnit,
+  type BalanceUnit,
+  type ExpiryBucket,
+} from '../pool/expiry.js'
+
 /**
  * DO SQLite 的类型别名。
  *
@@ -170,10 +176,12 @@ export function migrate(sql: SqlStorage): void {
       credits         REAL NOT NULL,
       expiring        REAL NOT NULL DEFAULT 0,
       earliest_expiry INTEGER NOT NULL DEFAULT 0,
+      unit            TEXT NOT NULL DEFAULT 'credit',
+      expiry_buckets  TEXT NOT NULL DEFAULT '[]',
       at              INTEGER NOT NULL
     )
   `)
-  // 幂等升级老库：为既有 credit_snapshots 补齐 earliest_expiry 列以识别过期清零跳变。
+  // 幂等升级老库：补齐 earliest_expiry / unit / expiry_buckets 列。
   const snapCols = sql
     .exec<{ name?: string }>('PRAGMA table_info(credit_snapshots)')
     .toArray()
@@ -181,27 +189,72 @@ export function migrate(sql: SqlStorage): void {
   if (!snapCols.includes('earliest_expiry')) {
     sql.exec('ALTER TABLE credit_snapshots ADD COLUMN earliest_expiry INTEGER NOT NULL DEFAULT 0')
   }
+  if (!snapCols.includes('unit')) {
+    sql.exec("ALTER TABLE credit_snapshots ADD COLUMN unit TEXT NOT NULL DEFAULT 'credit'")
+  }
+  if (!snapCols.includes('expiry_buckets')) {
+    sql.exec("ALTER TABLE credit_snapshots ADD COLUMN expiry_buckets TEXT NOT NULL DEFAULT '[]'")
+  }
   sql.exec(`CREATE INDEX IF NOT EXISTS idx_csnap_realm_uid_at ON credit_snapshots(realm, uid, at DESC)`)
   sql.exec(`CREATE INDEX IF NOT EXISTS idx_csnap_realm_at ON credit_snapshots(realm, at DESC)`)
 
   // 按自然日（UTC+8）累计的积分消耗表：按 (day, model, uid) 一行聚合，不受 request_logs 1 万行滚动裁剪影响。
-  // 仅累加上游明确返回的单次扣费 credit（实测扣费），与余额快照 burn/gained 互补、互不被签到入账抵消。
+  // 永久保留日聚合；支持记录有 token 但上游未返 credit 的请求（credit_requests 单独计次）。
   sql.exec(`
     CREATE TABLE IF NOT EXISTS credit_usage_daily (
-      realm         TEXT NOT NULL DEFAULT 'cn',
-      day           TEXT NOT NULL,
-      model         TEXT NOT NULL DEFAULT '',
-      uid           TEXT NOT NULL DEFAULT '',
-      provider      TEXT NOT NULL DEFAULT '',
-      credits       REAL NOT NULL DEFAULT 0,
-      requests      INTEGER NOT NULL DEFAULT 0,
-      input_tokens  INTEGER NOT NULL DEFAULT 0,
-      output_tokens INTEGER NOT NULL DEFAULT 0,
-      updated_at    INTEGER NOT NULL DEFAULT 0,
+      realm           TEXT NOT NULL DEFAULT 'cn',
+      day             TEXT NOT NULL,
+      model           TEXT NOT NULL DEFAULT '',
+      uid             TEXT NOT NULL DEFAULT '',
+      provider        TEXT NOT NULL DEFAULT '',
+      credits         REAL NOT NULL DEFAULT 0,
+      credit_requests INTEGER NOT NULL DEFAULT 0,
+      requests        INTEGER NOT NULL DEFAULT 0,
+      input_tokens    INTEGER NOT NULL DEFAULT 0,
+      output_tokens   INTEGER NOT NULL DEFAULT 0,
+      updated_at      INTEGER NOT NULL DEFAULT 0,
       PRIMARY KEY (realm, day, model, uid)
     )
   `)
+  const dailyCols = sql
+    .exec<{ name?: string }>('PRAGMA table_info(credit_usage_daily)')
+    .toArray()
+    .map((r) => r.name)
+  if (!dailyCols.includes('credit_requests')) {
+    sql.exec('ALTER TABLE credit_usage_daily ADD COLUMN credit_requests INTEGER NOT NULL DEFAULT 0')
+  }
   sql.exec(`CREATE INDEX IF NOT EXISTS idx_credit_daily_realm_day ON credit_usage_daily(realm, day)`)
+
+  // 按自然日（UTC+8）与账号聚合的快照变动账本：永久保留每日 burned / gained / expired / net_delta。
+  sql.exec(`
+    CREATE TABLE IF NOT EXISTS credit_account_daily (
+      realm         TEXT NOT NULL DEFAULT 'cn',
+      day           TEXT NOT NULL,
+      uid           TEXT NOT NULL,
+      provider      TEXT NOT NULL DEFAULT 'buddy',
+      unit          TEXT NOT NULL DEFAULT 'credit',
+      burned        REAL NOT NULL DEFAULT 0,
+      gained        REAL NOT NULL DEFAULT 0,
+      expired       REAL NOT NULL DEFAULT 0,
+      net_delta     REAL NOT NULL DEFAULT 0,
+      start_credits REAL NOT NULL DEFAULT 0,
+      end_credits   REAL NOT NULL DEFAULT 0,
+      samples       INTEGER NOT NULL DEFAULT 0,
+      updated_at    INTEGER NOT NULL DEFAULT 0,
+      PRIMARY KEY (realm, day, uid)
+    )
+  `)
+  sql.exec(`CREATE INDEX IF NOT EXISTS idx_credit_acc_daily_realm_day ON credit_account_daily(realm, day)`)
+
+  // 账本一次性回填完成标志表（避免老库升级后首条余额刷新占掉 accCount===0 窗口导致永久漏回填历史快照）。
+  sql.exec(`
+    CREATE TABLE IF NOT EXISTS credit_ledger_meta (
+      realm   TEXT NOT NULL,
+      key     TEXT NOT NULL,
+      done_at INTEGER NOT NULL,
+      PRIMARY KEY (realm, key)
+    )
+  `)
 }
 
 // ─────────────────────────── 凭据 ───────────────────────────
@@ -351,22 +404,28 @@ export function listAccounts(sql: SqlStorage, realm: string): string[] {
     .map((row) => row.state)
 }
 
-// 按 SqlStorage 实例与 realm 追踪 accounts 表写入版本号，
+/** 统一提取底层 db 引用作为 WeakMap 键，使包装后的 SqlStorage 共享同一缓存/版本号状态。 */
+function accountVersionKey(sql: SqlStorage): object {
+  return (sql as { __rawDb?: object }).__rawDb ?? sql
+}
+
+// 按底层 db 实例与 realm 追踪 accounts 表写入版本号，
 // 避免直接调用 writeAccount / deleteAccount 后上层内存索引读到过期快照。
-const sqlAccountVersions = new WeakMap<SqlStorage, Map<string, number>>()
+const sqlAccountVersions = new WeakMap<object, Map<string, number>>()
 
 function bumpSqlAccountVersion(sql: SqlStorage, realm: string): void {
-  let versions = sqlAccountVersions.get(sql)
+  const key = accountVersionKey(sql)
+  let versions = sqlAccountVersions.get(key)
   if (!versions) {
     versions = new Map()
-    sqlAccountVersions.set(sql, versions)
+    sqlAccountVersions.set(key, versions)
   }
   versions.set(realm, (versions.get(realm) ?? 0) + 1)
 }
 
 /** 返回指定 SqlStorage 与 realm 下 accounts 表的写入版本号（无写入时为 0）。 */
 export function accountTableVersion(sql: SqlStorage, realm: string): number {
-  return sqlAccountVersions.get(sql)?.get(realm) ?? 0
+  return sqlAccountVersions.get(accountVersionKey(sql))?.get(realm) ?? 0
 }
 
 /** 写入（upsert）单条账号状态。 */
@@ -503,7 +562,92 @@ export interface CreditSnapshotInput {
   credits: number
   expiring?: number
   earliestExpiry?: number
+  unit?: BalanceUnit
+  expiryBuckets?: ExpiryBucket[]
   at: number
+}
+
+export type CreditsPeriodMode = 'day' | 'week' | 'month' | 'all'
+export type CreditsWindowKind = 'rolling' | 'calendar'
+
+export interface CreditCrossRow {
+  model: string
+  uid: string
+  provider: string
+  credits: number
+  creditRequests: number
+  requests: number
+  inputTokens: number
+  outputTokens: number
+}
+
+export interface CreditPeriodAccountDelta {
+  uid: string
+  provider: string
+  unit: 'credit' | 'token' | 'percent' | 'usd'
+  startCredits: number
+  endCredits: number
+  burned: number
+  gained: number
+  expired: number
+  netDelta: number
+  samples: number
+}
+
+export interface CreditPeriodTrendPoint {
+  bucket: string
+  day: string
+  credits: number
+  snapshotBurned: number
+  requests: number
+  inputTokens: number
+  outputTokens: number
+}
+
+export interface CreditsPeriodQueryResult {
+  rows: CreditCrossRow[]
+  byModel: Array<{
+    model: string
+    credits: number
+    creditRequests: number
+    requests: number
+    inputTokens: number
+    outputTokens: number
+  }>
+  byAccount: Array<{
+    uid: string
+    provider: string
+    credits: number
+    creditRequests: number
+    requests: number
+    inputTokens: number
+    outputTokens: number
+  }>
+  deltas: {
+    accounts: CreditPeriodAccountDelta[]
+    totalBurned: number
+    totalGained: number
+    totalExpired: number
+    totalNetDelta: number
+  }
+  trendGranularity: 'hour' | 'day'
+  trend: CreditPeriodTrendPoint[]
+  activeDays: number
+  earliestDay: string | null
+}
+
+export interface SnapshotDeltaPoint {
+  credits: number
+  expiring: number
+  earliestExpiry: number
+  at: number
+  expiryBuckets?: ExpiryBucket[] | string
+}
+
+export interface SnapshotStepDelta {
+  burned: number
+  gained: number
+  expired: number
 }
 
 export interface AccountCreditDelta {
@@ -538,7 +682,7 @@ export function utc8DayString(atMs: number): string {
   return new Date(atMs + 8 * 60 * 60 * 1000).toISOString().slice(0, 10)
 }
 
-/** 累加一笔真实扣分记录到当日（UTC+8）积分聚合表（按模型 + 账号维度）。 */
+/** 累加一笔成功调用记录到当日（UTC+8）积分聚合表（永久保留日聚合，不按 30 天清理）。 */
 export function accumulateCreditDaily(
   sql: SqlStorage,
   input: {
@@ -552,15 +696,21 @@ export function accumulateCreditDaily(
     outputTokens?: number
   },
 ): void {
-  if (!Number.isFinite(input.credits) || input.credits <= 0) return
+  const safeCredits = Number.isFinite(input.credits) && input.credits > 0 ? input.credits : 0
+  const safeIn = Math.max(0, Math.trunc(input.inputTokens ?? 0))
+  const safeOut = Math.max(0, Math.trunc(input.outputTokens ?? 0))
+  if (safeCredits <= 0 && safeIn <= 0 && safeOut <= 0) return
+
+  const creditReqInc = safeCredits > 0 ? 1 : 0
   const day = utc8DayString(input.atMs)
   sql.exec(
     `INSERT INTO credit_usage_daily (
-       realm, day, model, uid, provider, credits, requests, input_tokens, output_tokens, updated_at
-     ) VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?, ?)
+       realm, day, model, uid, provider, credits, credit_requests, requests, input_tokens, output_tokens, updated_at
+     ) VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?)
      ON CONFLICT(realm, day, model, uid) DO UPDATE SET
-       provider = excluded.provider,
+       provider = CASE WHEN excluded.provider <> '' THEN excluded.provider ELSE provider END,
        credits = ROUND(credits + excluded.credits, 6),
+       credit_requests = credit_requests + excluded.credit_requests,
        requests = requests + 1,
        input_tokens = input_tokens + excluded.input_tokens,
        output_tokens = output_tokens + excluded.output_tokens,
@@ -570,16 +720,12 @@ export function accumulateCreditDaily(
     input.model || 'unknown',
     input.uid,
     input.provider,
-    input.credits,
-    Math.max(0, Math.trunc(input.inputTokens ?? 0)),
-    Math.max(0, Math.trunc(input.outputTokens ?? 0)),
+    safeCredits,
+    creditReqInc,
+    safeIn,
+    safeOut,
     Math.trunc(input.atMs),
   )
-  // 惰性清理 30 天以前的老聚合行（相比当日日期键字符串比较即可，极少触发）
-  if (Math.random() < 0.05) {
-    const cutoffDay = utc8DayString(input.atMs - 30 * 86_400_000)
-    sql.exec('DELETE FROM credit_usage_daily WHERE realm = ? AND day < ?', input.realm, cutoffDay)
-  }
 }
 
 export interface DailyCreditModelRow {
@@ -729,7 +875,7 @@ const REQUEST_LOG_CORE_KEYS = new Set([
   'error',
 ])
 
-const CREDIT_SNAPSHOT_RETENTION_MS = 30 * 24 * 60 * 60 * 1000
+const CREDIT_SNAPSHOT_RETENTION_MS = 90 * 24 * 60 * 60 * 1000
 
 /** 进程内轻量自增序号，避免同一毫秒缺省 id 碰撞。 */
 let requestLogSeq = 0
@@ -832,10 +978,10 @@ export function insertRequestLog(
   const cap = Number.isFinite(maxRows) ? Math.max(0, Math.trunc(maxRows)) : 10_000
   // 进程内按 SqlStorage 实例 + realm 缓存行数，避免每次写日志都做一次 COUNT(*) 扫描；
   // 首次未知时 COUNT 一次初始化，裁剪/清空时同步回写缓存。
-  let counts = requestLogCountCache.get(sql)
+  let counts = requestLogCountCache.get(accountVersionKey(sql))
   if (counts === undefined) {
     counts = new Map<string, number>()
-    requestLogCountCache.set(sql, counts)
+    requestLogCountCache.set(accountVersionKey(sql), counts)
   }
   if (cap === 0) {
     sql.exec('DELETE FROM request_logs WHERE realm = ?', realm)
@@ -1013,13 +1159,176 @@ export function queryRequestLogs(
 /** 清空指定 `realm` 的请求日志（不影响其他 `realm`）。 */
 export function clearRequestLogs(sql: SqlStorage, realm: string): void {
   sql.exec('DELETE FROM request_logs WHERE realm = ?', realm)
-  requestLogCountCache.get(sql)?.set(realm, 0)
+  requestLogCountCache.get(accountVersionKey(sql))?.set(realm, 0)
 }
 
 // ─────────────────────────── 积分快照与账本统计 ───────────────────────────
 
+/** 将到期桶输入规范化并过滤非法项，按 expiry 升序序列化。 */
+function parseExpiryBuckets(raw: ExpiryBucket[] | string | undefined): ExpiryBucket[] {
+  if (raw === undefined) return []
+  let list: unknown = raw
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim()
+    if (trimmed === '' || trimmed === '[]') return []
+    try {
+      list = JSON.parse(trimmed)
+    } catch {
+      return []
+    }
+  }
+  if (!Array.isArray(list)) return []
+  const out: ExpiryBucket[] = []
+  for (const item of list) {
+    if (item === null || typeof item !== 'object') continue
+    const rec = item as { expiry?: unknown; amount?: unknown }
+    const expiry = typeof rec.expiry === 'number' && Number.isFinite(rec.expiry) ? Math.trunc(rec.expiry) : 0
+    const amount = typeof rec.amount === 'number' && Number.isFinite(rec.amount) ? roundCredit(rec.amount) : 0
+    if (expiry > 0 && amount > 0) {
+      out.push({ expiry, amount })
+    }
+  }
+  out.sort((a, b) => a.expiry - b.expiry)
+  return out
+}
+
+function serializeExpiryBuckets(buckets: ExpiryBucket[] | undefined): string {
+  const clean = parseExpiryBuckets(buckets)
+  return clean.length === 0 ? '[]' : JSON.stringify(clean)
+}
+
 /**
- * 记录单次账号积分快照（带时间间隔 + 余额未变化节流去重，以及 30 天惰性淘汰）。
+ * 解析两个连续快照间的真实消耗、入账与自然过期量。
+ *
+ * - 若前一条快照带有效 `expiryBuckets`：仅累加 `prev.at < b.expiry <= curr.at` 的到期批次，
+ *   再扣除同窗 `request_logs` 已明确记录的消耗 `loggedConsumedInWindow`，得出可归因的自然过期上限；
+ * - 若无 `expiryBuckets`（兼容存量快照）：仅当 `prev.expiring > 0 && prev.earliestExpiry > 0 && prev.earliestExpiry <= curr.at`
+ *   时估算自然过期；绝不在 `prev.expiring === 0` 时把普通消费误吞为过期；
+ * - 保留旧版缺少 `earliest_expiry` 的 ZCode 整百万赠包清零兼容兜底。
+ */
+export function computeSnapshotStepDelta(
+  prev: SnapshotDeltaPoint,
+  curr: SnapshotDeltaPoint,
+  provider: string,
+  loggedConsumedInWindow = 0,
+): SnapshotStepDelta {
+  const diff = curr.credits - prev.credits
+  if (!Number.isFinite(diff) || diff === 0) {
+    return { burned: 0, gained: 0, expired: 0 }
+  }
+  if (diff > 0) {
+    return { burned: 0, gained: roundCredit(diff), expired: 0 }
+  }
+
+  const drop = -diff
+  const safeLogged = Number.isFinite(loggedConsumedInWindow) && loggedConsumedInWindow > 0
+    ? loggedConsumedInWindow
+    : 0
+  const buckets = parseExpiryBuckets(prev.expiryBuckets)
+  let expiredDrop = 0
+
+  if (buckets.length > 0) {
+    let dueAmount = 0
+    for (const bucket of buckets) {
+      if (bucket.expiry > prev.at && bucket.expiry <= curr.at) {
+        dueAmount += bucket.amount
+      }
+    }
+    const maxNaturalExpired = Math.max(0, dueAmount - safeLogged)
+    expiredDrop = Math.min(drop, maxNaturalExpired)
+  } else if (prev.expiring > 0 && prev.earliestExpiry > 0 && prev.earliestExpiry <= curr.at) {
+    const rawExpDrop = prev.expiring - curr.expiring > 0 ? prev.expiring - curr.expiring : prev.expiring
+    const maxNaturalExpired = Math.max(0, rawExpDrop - safeLogged)
+    expiredDrop = Math.min(drop, maxNaturalExpired)
+  } else if (
+    prev.earliestExpiry === 0 &&
+    provider === 'zcode' &&
+    drop >= 1_000_000 &&
+    drop % 1_000_000 === 0
+  ) {
+    expiredDrop = drop
+  }
+
+  const roundedExpired = roundCredit(expiredDrop)
+  const roundedBurned = Math.max(0, roundCredit(drop - roundedExpired))
+  return { burned: roundedBurned, gained: 0, expired: roundedExpired }
+}
+
+/** 查指定账号在 `(fromAt, toAt]` 时间窗内 `request_logs` 已记录的积分消耗合计。 */
+function sumLoggedCreditInWindow(
+  sql: SqlStorage,
+  realm: string,
+  uid: string,
+  fromAt: number,
+  toAt: number,
+): number {
+  if (!Number.isFinite(fromAt) || !Number.isFinite(toAt) || fromAt >= toAt) return 0
+  const row = firstRow(
+    sql.exec<{ s: number | null }>(
+      `SELECT SUM(credit) AS s
+       FROM request_logs
+       WHERE realm = ? AND uid = ? AND time > ? AND time <= ? AND credit > 0`,
+      realm,
+      uid,
+      Math.trunc(fromAt),
+      Math.trunc(toAt),
+    ),
+  )
+  const val = Number(row?.s) || 0
+  return val > 0 ? val : 0
+}
+
+/** 将一条快照步长增量实时 upsert 到 `credit_account_daily`。 */
+function upsertAccountDailyDelta(
+  sql: SqlStorage,
+  input: {
+    realm: string
+    day: string
+    uid: string
+    provider: string
+    unit: BalanceUnit
+    startCredits: number
+    endCredits: number
+    burned: number
+    gained: number
+    expired: number
+    updatedAt: number
+  },
+): void {
+  const netDelta = roundCredit(input.gained - input.burned)
+  sql.exec(
+    `INSERT INTO credit_account_daily (
+       realm, day, uid, provider, unit, burned, gained, expired, net_delta,
+       start_credits, end_credits, samples, updated_at
+     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)
+     ON CONFLICT(realm, day, uid) DO UPDATE SET
+       provider = excluded.provider,
+       unit = excluded.unit,
+       burned = ROUND(burned + excluded.burned, 6),
+       gained = ROUND(gained + excluded.gained, 6),
+       expired = ROUND(expired + excluded.expired, 6),
+       net_delta = ROUND(net_delta + excluded.net_delta, 6),
+       end_credits = excluded.end_credits,
+       samples = samples + 1,
+       updated_at = excluded.updated_at`,
+    input.realm,
+    input.day,
+    input.uid,
+    input.provider,
+    input.unit,
+    roundCredit(input.burned),
+    roundCredit(input.gained),
+    roundCredit(input.expired),
+    netDelta,
+    roundCredit(input.startCredits),
+    roundCredit(input.endCredits),
+    Math.trunc(input.updatedAt),
+  )
+}
+
+/**
+ * 记录单次账号积分快照（带时间间隔 + 余额未变化节流去重，以及 90 天惰性淘汰），
+ * 并实时将步长变动 upsert 到永久日账本 `credit_account_daily`。
  *
  * 返回 `true` 表示实际落盘了新快照，`false` 表示命中节流跳过或入参非法。
  */
@@ -1037,13 +1346,27 @@ export function recordCreditSnapshot(
   }
 
   const at = Math.trunc(input.at)
+  const provider = input.provider || 'buddy'
+  const unit = normalizeBalanceUnit(input.unit, provider)
+  const bucketsJson = serializeExpiryBuckets(input.expiryBuckets)
   const earliestExpiry =
     typeof input.earliestExpiry === 'number' && Number.isFinite(input.earliestExpiry) && input.earliestExpiry > 0
       ? Math.trunc(input.earliestExpiry)
       : 0
+  const expiring =
+    typeof input.expiring === 'number' && Number.isFinite(input.expiring) ? input.expiring : 0
+
   const last = firstRow(
-    sql.exec<{ credits: number; earliest_expiry: number; at: number }>(
-      `SELECT credits, earliest_expiry, at FROM credit_snapshots
+    sql.exec<{
+      credits: number
+      expiring: number
+      earliest_expiry: number
+      unit: string
+      expiry_buckets: string
+      at: number
+    }>(
+      `SELECT credits, expiring, earliest_expiry, unit, expiry_buckets, at
+       FROM credit_snapshots
        WHERE realm = ? AND uid = ?
        ORDER BY at DESC, id DESC
        LIMIT 1`,
@@ -1056,29 +1379,80 @@ export function recordCreditSnapshot(
     const gapMs = Math.abs(at - last.at)
     const unchanged =
       Math.abs(last.credits - input.credits) < 0.001 &&
-      (last.earliest_expiry ?? 0) === earliestExpiry
+      (last.earliest_expiry ?? 0) === earliestExpiry &&
+      (last.expiry_buckets ?? '[]') === bucketsJson &&
+      normalizeBalanceUnit(last.unit, provider) === unit
     if (minGapMs > 0 && gapMs < minGapMs && unchanged) {
       return false
     }
   }
 
-  const expiring =
-    typeof input.expiring === 'number' && Number.isFinite(input.expiring) ? input.expiring : 0
-  const provider = input.provider || 'buddy'
-
   sql.exec(
-    `INSERT INTO credit_snapshots (realm, uid, provider, credits, expiring, earliest_expiry, at)
-     VALUES (?, ?, ?, ?, ?, ?, ?)`,
+    `INSERT INTO credit_snapshots (
+       realm, uid, provider, credits, expiring, earliest_expiry, unit, expiry_buckets, at
+     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     input.realm,
     input.uid,
     provider,
     input.credits,
     expiring,
     earliestExpiry,
+    unit,
+    bucketsJson,
     at,
   )
 
-  // 惰性淘汰超过 30 天的历史快照（走 idx_csnap_realm_at 范围定位，无过期行时近零开销）。
+  const day = utc8DayString(at)
+  if (last !== undefined && (at > last.at || (at === last.at && input.credits !== last.credits))) {
+    const prevPoint: SnapshotDeltaPoint = {
+      credits: last.credits,
+      expiring: Number(last.expiring) || 0,
+      earliestExpiry: Number(last.earliest_expiry) || 0,
+      at: last.at,
+      expiryBuckets: last.expiry_buckets ?? '[]',
+    }
+    const currPoint: SnapshotDeltaPoint = {
+      credits: input.credits,
+      expiring,
+      earliestExpiry,
+      at,
+      expiryBuckets: bucketsJson,
+    }
+    const logged =
+      currPoint.credits < prevPoint.credits
+        ? sumLoggedCreditInWindow(sql, input.realm, input.uid, prevPoint.at, currPoint.at)
+        : 0
+    const step = computeSnapshotStepDelta(prevPoint, currPoint, provider, logged)
+    upsertAccountDailyDelta(sql, {
+      realm: input.realm,
+      day,
+      uid: input.uid,
+      provider,
+      unit,
+      startCredits: last.credits,
+      endCredits: input.credits,
+      burned: step.burned,
+      gained: step.gained,
+      expired: step.expired,
+      updatedAt: at,
+    })
+  } else if (last === undefined) {
+    upsertAccountDailyDelta(sql, {
+      realm: input.realm,
+      day,
+      uid: input.uid,
+      provider,
+      unit,
+      startCredits: input.credits,
+      endCredits: input.credits,
+      burned: 0,
+      gained: 0,
+      expired: 0,
+      updatedAt: at,
+    })
+  }
+
+  // 惰性淘汰超过 90 天的历史快照（走 idx_csnap_realm_at 范围定位，日账本永久保留）。
   const cutoff = at - CREDIT_SNAPSHOT_RETENTION_MS
   if (cutoff > 0) {
     sql.exec('DELETE FROM credit_snapshots WHERE realm = ? AND at < ?', input.realm, cutoff)
@@ -1087,51 +1461,12 @@ export function recordCreditSnapshot(
   return true
 }
 
-interface SnapshotPoint {
-  credits: number
-  expiring: number
-  earliestExpiry: number
-  at: number
-}
-
-/**
- * 计算相邻快照之间的有效真实消耗（排除限时积分自然过期清零）：
- * 1. 若跨越了前一条快照记录的最早到期时刻，优先扣除限时桶下降量（不误伤同窗真实消耗）；
- * 2. 兼容老库升级前缺少 `earliest_expiry` 的历史 ZCode 整百万赠包清零（如 1 亿次日过期）。
- */
-function effectiveBurnedDelta(prev: SnapshotPoint, curr: SnapshotPoint, provider: string): number {
-  const drop = prev.credits - curr.credits
-  if (!Number.isFinite(drop) || drop <= 0) return 0
-
-  if (prev.earliestExpiry > 0 && prev.earliestExpiry <= curr.at) {
-    let expiredDrop: number
-    if (prev.expiring > 0) {
-      const expiringDrop = prev.expiring - curr.expiring
-      expiredDrop = expiringDrop > 0 ? Math.min(drop, expiringDrop) : Math.min(drop, prev.expiring)
-    } else {
-      expiredDrop = drop
-    }
-    return Math.max(0, roundCredit(drop - expiredDrop))
-  }
-
-  if (
-    prev.earliestExpiry === 0 &&
-    provider === 'zcode' &&
-    drop >= 1_000_000 &&
-    drop % 1_000_000 === 0
-  ) {
-    return 0
-  }
-
-  return drop
-}
-
 /**
  * 汇总 `[sinceMs, untilMs]` 区间内各账号及全池的精确积分消耗与增量。
  *
  * 算法要点：
  * - 对区间内出现的每个账号，若区间前（`at < sinceMs`）存在历史快照，取其最近一条作为基线；
- * - 对相邻观测点逐段求差：`diff < 0` 经 {@link effectiveBurnedDelta} 排除过期清零后计入 `burned`，`diff > 0` 计入 `gained`；
+ * - 对相邻观测点逐段调用 {@link computeSnapshotStepDelta}（排除过期清零后计入 `burned`）；
  * - 即使区间内发生了签到/充值（`+100`），也不会把同日真实扣分抵消算少，同时恒满足 `netDelta = gained - burned`。
  */
 export function summarizeCreditDeltas(
@@ -1148,8 +1483,16 @@ export function summarizeCreditDeltas(
   const until = Math.trunc(untilMs)
 
   const windowRows = sql
-    .exec<{ uid: string; provider: string; credits: number; expiring: number; earliest_expiry: number; at: number }>(
-      `SELECT uid, provider, credits, expiring, earliest_expiry, at
+    .exec<{
+      uid: string
+      provider: string
+      credits: number
+      expiring: number
+      earliest_expiry: number
+      expiry_buckets: string
+      at: number
+    }>(
+      `SELECT uid, provider, credits, expiring, earliest_expiry, expiry_buckets, at
        FROM credit_snapshots
        WHERE realm = ? AND at >= ? AND at <= ?
        ORDER BY uid ASC, at ASC, id ASC`,
@@ -1163,7 +1506,7 @@ export function summarizeCreditDeltas(
     return { accounts: [], totalBurned: 0, totalGained: 0, totalNetDelta: 0 }
   }
 
-  const grouped = new Map<string, Array<SnapshotPoint & { provider: string }>>()
+  const grouped = new Map<string, Array<SnapshotDeltaPoint & { provider: string }>>()
   for (const row of windowRows) {
     let list = grouped.get(row.uid)
     if (list === undefined) {
@@ -1175,14 +1518,22 @@ export function summarizeCreditDeltas(
       credits: row.credits,
       expiring: Number(row.expiring) || 0,
       earliestExpiry: Number(row.earliest_expiry) || 0,
+      expiryBuckets: row.expiry_buckets ?? '[]',
       at: row.at,
     })
   }
 
   // 一次性取回该 realm 在 since 之前各账号的最近一条基线快照（无 N+1 查询）。
   const baselineRows = sql
-    .exec<{ uid: string; credits: number; expiring: number; earliest_expiry: number; at: number }>(
-      `SELECT s.uid, s.credits, s.expiring, s.earliest_expiry, s.at
+    .exec<{
+      uid: string
+      credits: number
+      expiring: number
+      earliest_expiry: number
+      expiry_buckets: string
+      at: number
+    }>(
+      `SELECT s.uid, s.credits, s.expiring, s.earliest_expiry, s.expiry_buckets, s.at
        FROM credit_snapshots s
        INNER JOIN (
          SELECT uid, MAX(at) AS max_at
@@ -1199,13 +1550,14 @@ export function summarizeCreditDeltas(
     )
     .toArray()
 
-  const baselineByUid = new Map<string, SnapshotPoint>()
+  const baselineByUid = new Map<string, SnapshotDeltaPoint>()
   for (const row of baselineRows) {
     if (!baselineByUid.has(row.uid)) {
       baselineByUid.set(row.uid, {
         credits: row.credits,
         expiring: Number(row.expiring) || 0,
         earliestExpiry: Number(row.earliest_expiry) || 0,
+        expiryBuckets: row.expiry_buckets ?? '[]',
         at: row.at,
       })
     }
@@ -1218,12 +1570,13 @@ export function summarizeCreditDeltas(
 
   for (const [uid, rows] of grouped.entries()) {
     const baseline = baselineByUid.get(uid)
-    const series: SnapshotPoint[] = baseline !== undefined ? [baseline] : []
+    const series: SnapshotDeltaPoint[] = baseline !== undefined ? [baseline] : []
     for (const r of rows) {
       series.push({
         credits: r.credits,
         expiring: r.expiring,
         earliestExpiry: r.earliestExpiry,
+        expiryBuckets: r.expiryBuckets,
         at: r.at,
       })
     }
@@ -1236,9 +1589,13 @@ export function summarizeCreditDeltas(
     for (let i = 1; i < series.length; i += 1) {
       const prev = series[i - 1]!
       const curr = series[i]!
-      const diff = curr.credits - prev.credits
-      if (diff < 0) burned += effectiveBurnedDelta(prev, curr, lastRow.provider)
-      else if (diff > 0) gained += diff
+      const logged =
+        curr.credits < prev.credits
+          ? sumLoggedCreditInWindow(sql, realm, uid, prev.at, curr.at)
+          : 0
+      const step = computeSnapshotStepDelta(prev, curr, lastRow.provider, logged)
+      burned += step.burned
+      gained += step.gained
     }
 
     const roundedBurned = roundCredit(burned)
@@ -1349,13 +1706,13 @@ export interface ModelCostRateStat {
 
 /** `queryModelCostRates` 进程内缓存 TTL：防止高频 N×M 嵌套查询阻塞 DO 串行队列。 */
 const MODEL_COST_RATE_CACHE_TTL_MS = 5 * 60 * 1000
-/** 按 SqlStorage 实例隔离缓存，保证测试内存库之间互不串扰。 */
-const modelCostRateCache = new WeakMap<SqlStorage, Map<string, { at: number; value: ModelCostRateStat[] }>>()
+/** 按底层 db 实例隔离缓存，保证测试内存库之间互不串扰。 */
+const modelCostRateCache = new WeakMap<object, Map<string, { at: number; value: ModelCostRateStat[] }>>()
 
 /**
  * 从近 `days` 天的 `credit_snapshots` 与 `request_logs` 交叉统计单模型真实扣分速率：
- * 仅采纳 `prev.credits - curr.credits > 0` 且窗口内只调用过单一模型（总 Token ≥ 1000）的样本，
- * 以排除签到加分与多模型混跑干扰。表缺失或异常时安全返回 `[]`。
+ * 仅采纳 `computeSnapshotStepDelta(...).burned > 0` 且窗口内只调用过单一模型（总 Token ≥ 1000）的样本，
+ * 以排除签到加分、过期清零与多模型混跑干扰。表缺失或异常时安全返回 `[]`。
  */
 export function queryModelCostRates(
   sql: SqlStorage,
@@ -1365,7 +1722,8 @@ export function queryModelCostRates(
 ): ModelCostRateStat[] {
   const safeDays = Number.isFinite(days) && days > 0 ? Math.min(Math.trunc(days), 90) : 30
   const cacheKey = `${realm}:${safeDays}`
-  const cache = modelCostRateCache.get(sql)
+  const dbKey = accountVersionKey(sql)
+  const cache = modelCostRateCache.get(dbKey)
   const hit = cache?.get(cacheKey)
   if (hit !== undefined && Date.now() - hit.at < MODEL_COST_RATE_CACHE_TTL_MS) return hit.value
   try {
@@ -1387,8 +1745,14 @@ export function queryModelCostRates(
 
     for (const { uid, provider } of uids) {
       const snaps = sql
-        .exec<{ credits: number; expiring: number; earliest_expiry: number; at: number }>(
-          `SELECT credits, expiring, earliest_expiry, at
+        .exec<{
+          credits: number
+          expiring: number
+          earliest_expiry: number
+          expiry_buckets: string
+          at: number
+        }>(
+          `SELECT credits, expiring, earliest_expiry, expiry_buckets, at
            FROM credit_snapshots
            WHERE realm = ? AND uid = ? AND at >= ?
            ORDER BY at ASC, id ASC`,
@@ -1401,26 +1765,21 @@ export function queryModelCostRates(
       for (let i = 1; i < snaps.length; i += 1) {
         const prev = snaps[i - 1]!
         const curr = snaps[i]!
-        const delta = effectiveBurnedDelta(
-          {
-            credits: prev.credits,
-            expiring: Number(prev.expiring) || 0,
-            earliestExpiry: Number(prev.earliest_expiry) || 0,
-            at: prev.at,
-          },
-          {
-            credits: curr.credits,
-            expiring: Number(curr.expiring) || 0,
-            earliestExpiry: Number(curr.earliest_expiry) || 0,
-            at: curr.at,
-          },
-          provider,
-        )
-        if (!Number.isFinite(delta) || delta <= 0) continue
+        if (curr.credits >= prev.credits) continue
 
         const reqs = sql
-          .exec<{ model: string; n: number; in_tok: number | null; out_tok: number | null }>(
-            `SELECT model, COUNT(*) AS n, SUM(COALESCE(input_tokens, 0)) AS in_tok, SUM(COALESCE(output_tokens, 0)) AS out_tok
+          .exec<{
+            model: string
+            n: number
+            in_tok: number | null
+            out_tok: number | null
+            cred: number | null
+          }>(
+            `SELECT model,
+                    COUNT(*) AS n,
+                    SUM(COALESCE(input_tokens, 0)) AS in_tok,
+                    SUM(COALESCE(output_tokens, 0)) AS out_tok,
+                    SUM(COALESCE(credit, 0)) AS cred
              FROM request_logs
              WHERE realm = ? AND uid = ? AND time > ? AND time <= ? AND status >= 200 AND status < 300
              GROUP BY model`,
@@ -1436,6 +1795,27 @@ export function queryModelCostRates(
         const tot = (Number(row.in_tok) || 0) + (Number(row.out_tok) || 0)
         if (tot < 1000) continue
 
+        const loggedCred = Math.max(0, Number(row.cred) || 0)
+        const step = computeSnapshotStepDelta(
+          {
+            credits: prev.credits,
+            expiring: Number(prev.expiring) || 0,
+            earliestExpiry: Number(prev.earliest_expiry) || 0,
+            expiryBuckets: prev.expiry_buckets ?? '[]',
+            at: prev.at,
+          },
+          {
+            credits: curr.credits,
+            expiring: Number(curr.expiring) || 0,
+            earliestExpiry: Number(curr.earliest_expiry) || 0,
+            expiryBuckets: curr.expiry_buckets ?? '[]',
+            at: curr.at,
+          },
+          provider,
+          loggedCred,
+        )
+        if (!Number.isFinite(step.burned) || step.burned <= 0) continue
+
         const prov = provider || (row.model.includes('/') ? row.model.slice(0, row.model.indexOf('/')) : 'buddy')
         const key = `${prov}|${row.model}`
         const cur = agg.get(key) ?? {
@@ -1449,7 +1829,7 @@ export function queryModelCostRates(
         cur.windows += 1
         cur.requests += Number(row.n) || 0
         cur.totalTokens += tot
-        cur.deltaCredits += delta
+        cur.deltaCredits += step.burned
         agg.set(key, cur)
       }
     }
@@ -1467,14 +1847,621 @@ export function queryModelCostRates(
         creditsPer100M,
       })
     }
-    let map = modelCostRateCache.get(sql)
+    let map = modelCostRateCache.get(dbKey)
     if (map === undefined) {
       map = new Map()
-      modelCostRateCache.set(sql, map)
+      modelCostRateCache.set(dbKey, map)
     }
     map.set(cacheKey, { at: Date.now(), value: out })
     return out
   } catch {
     return []
+  }
+}
+
+// ──────────────────── 永久日账本回填与周期查询 ────────────────────
+
+const creditLedgerBackfillDone = new WeakMap<object, Set<string>>()
+
+/** 将 UTC+8 日期键 `YYYY-MM-DD` 偏移指定天数。 */
+function shiftUtc8Day(day: string, deltaDays: number): string {
+  const parsed = Date.parse(`${day}T00:00:00+08:00`)
+  if (!Number.isFinite(parsed)) return day
+  return utc8DayString(parsed + deltaDays * 86_400_000)
+}
+
+/** 将 UTC+8 自然日键 `YYYY-MM-DD` 转换为当日 `[00:00:00.000, 24:00:00.000)` 毫秒边界。 */
+function utc8DayBounds(day: string): { startMs: number; endMs: number } {
+  const startMs = Date.parse(`${day}T00:00:00+08:00`)
+  if (!Number.isFinite(startMs)) return { startMs: 0, endMs: 0 }
+  return { startMs, endMs: startMs + 86_400_000 }
+}
+
+/**
+ * 幂等一次性回填 `credit_usage_daily` 与 `credit_account_daily`（按底层 db 实例 + realm 记忆）。
+ *
+ * - 从 `request_logs`（成功 `api`/`mcp`）按 UTC+8 `(day, model, uid)` 补齐缺失行或用 `MAX` 补齐计数，
+ *   绝不覆盖已有 `credits` 避免虚增或归零；
+ * - 若 `credit_account_daily` 在该 `realm` 为空而 `credit_snapshots` 有历史记录，
+ *   按账号时间序调用 {@link computeSnapshotStepDelta} 全量重建日账本。
+ */
+export function ensureCreditLedgersBackfilled(sql: SqlStorage, realm: string): void {
+  const dbKey = accountVersionKey(sql)
+  let doneSet = creditLedgerBackfillDone.get(dbKey)
+  if (doneSet?.has(realm)) return
+
+  // 1) 从 request_logs 回填 credit_usage_daily（绝不覆盖已有 credits）
+  sql.exec(
+    `INSERT INTO credit_usage_daily (
+       realm, day, model, uid, provider, credits, credit_requests, requests, input_tokens, output_tokens, updated_at
+     )
+     SELECT
+       realm,
+       strftime('%Y-%m-%d', time / 1000 + 28800, 'unixepoch') AS day,
+       CASE WHEN model = '' THEN 'unknown' ELSE model END AS model,
+       uid,
+       MAX(provider) AS provider,
+       ROUND(SUM(CASE WHEN credit > 0 THEN credit ELSE 0 END), 6) AS credits,
+       SUM(CASE WHEN credit > 0 THEN 1 ELSE 0 END) AS credit_requests,
+       COUNT(*) AS requests,
+       SUM(CASE WHEN input_tokens > 0 THEN input_tokens ELSE 0 END) AS input_tokens,
+       SUM(CASE WHEN output_tokens > 0 THEN output_tokens ELSE 0 END) AS output_tokens,
+       MAX(time) AS updated_at
+     FROM request_logs
+     WHERE realm = ?
+       AND (type = 'api' OR type = 'mcp')
+       AND status >= 200
+       AND status < 300
+     GROUP BY realm, day, CASE WHEN model = '' THEN 'unknown' ELSE model END, uid
+     ON CONFLICT(realm, day, model, uid) DO UPDATE SET
+       provider = CASE WHEN credit_usage_daily.provider = '' THEN excluded.provider ELSE credit_usage_daily.provider END,
+       credit_requests = MAX(credit_usage_daily.credit_requests, excluded.credit_requests),
+       requests = MAX(credit_usage_daily.requests, excluded.requests),
+       input_tokens = MAX(credit_usage_daily.input_tokens, excluded.input_tokens),
+       output_tokens = MAX(credit_usage_daily.output_tokens, excluded.output_tokens),
+       updated_at = MAX(credit_usage_daily.updated_at, excluded.updated_at)`,
+    realm,
+  )
+
+  // 2) 使用持久化标志位判断是否已完成历史 credit_snapshots 回填（避免升级后首条新刷新导致永久漏回填）。
+  const backfillFlag = firstRow(
+    sql.exec<{ done_at: number }>(
+      `SELECT done_at FROM credit_ledger_meta WHERE realm = ? AND key = 'account_daily_backfilled'`,
+      realm,
+    ),
+  )
+  if (backfillFlag === undefined) {
+    const snaps = sql
+      .exec<{
+        uid: string
+        provider: string
+        credits: number
+        expiring: number
+        earliest_expiry: number
+        unit: string
+        expiry_buckets: string
+        at: number
+      }>(
+        `SELECT uid, provider, credits, expiring, earliest_expiry, unit, expiry_buckets, at
+         FROM credit_snapshots
+         WHERE realm = ?
+         ORDER BY uid ASC, at ASC, id ASC`,
+        realm,
+      )
+      .toArray()
+
+    if (snaps.length > 0) {
+      // 一次性拉取该 realm 所有带 credit 的日志，内存双指针统计窗口内消耗，避免 N+1 SQL 查询。
+      const loggedRows = sql
+        .exec<{ uid: string; time: number; credit: number }>(
+          `SELECT uid, time, credit
+           FROM request_logs
+           WHERE realm = ? AND credit > 0
+           ORDER BY uid ASC, time ASC`,
+          realm,
+        )
+        .toArray()
+      const logsByUid = new Map<string, Array<{ time: number; credit: number }>>()
+      for (const lr of loggedRows) {
+        let list = logsByUid.get(lr.uid)
+        if (list === undefined) {
+          list = []
+          logsByUid.set(lr.uid, list)
+        }
+        list.push({ time: lr.time, credit: lr.credit })
+      }
+
+      // 若升级后已有实时写入记录，仅回填严格早于表内最早 day 的历史快照区间，防止同日双算。
+      const existingMin = firstRow(
+        sql.exec<{ min_day: string | null }>(
+          'SELECT MIN(day) AS min_day FROM credit_account_daily WHERE realm = ?',
+          realm,
+        ),
+      )?.min_day ?? null
+
+      let prevUid = ''
+      let prevPoint: SnapshotDeltaPoint | undefined
+      let logIdx = 0
+      for (const snap of snaps) {
+        const provider = snap.provider || 'buddy'
+        const unit = normalizeBalanceUnit(snap.unit, provider)
+        const currPoint: SnapshotDeltaPoint = {
+          credits: snap.credits,
+          expiring: Number(snap.expiring) || 0,
+          earliestExpiry: Number(snap.earliest_expiry) || 0,
+          expiryBuckets: snap.expiry_buckets ?? '[]',
+          at: snap.at,
+        }
+        const day = utc8DayString(snap.at)
+        const shouldWrite = existingMin === null || day < existingMin
+        if (snap.uid !== prevUid || prevPoint === undefined) {
+          prevUid = snap.uid
+          prevPoint = currPoint
+          logIdx = 0
+          if (shouldWrite) {
+            upsertAccountDailyDelta(sql, {
+              realm,
+              day,
+              uid: snap.uid,
+              provider,
+              unit,
+              startCredits: snap.credits,
+              endCredits: snap.credits,
+              burned: 0,
+              gained: 0,
+              expired: 0,
+              updatedAt: snap.at,
+            })
+          }
+          continue
+        }
+        let logged = 0
+        const uidLogs = logsByUid.get(snap.uid)
+        if (uidLogs !== undefined) {
+          while (logIdx < uidLogs.length && uidLogs[logIdx]!.time <= prevPoint.at) {
+            logIdx += 1
+          }
+          let scan = logIdx
+          while (scan < uidLogs.length && uidLogs[scan]!.time <= currPoint.at) {
+            logged += uidLogs[scan]!.credit
+            scan += 1
+          }
+          logIdx = scan
+        }
+        if (shouldWrite) {
+          const step = computeSnapshotStepDelta(prevPoint, currPoint, provider, logged)
+          upsertAccountDailyDelta(sql, {
+            realm,
+            day,
+            uid: snap.uid,
+            provider,
+            unit,
+            startCredits: prevPoint.credits,
+            endCredits: currPoint.credits,
+            burned: step.burned,
+            gained: step.gained,
+            expired: step.expired,
+            updatedAt: snap.at,
+          })
+        }
+        prevPoint = currPoint
+      }
+    }
+    sql.exec(
+      `INSERT OR REPLACE INTO credit_ledger_meta (realm, key, done_at) VALUES (?, 'account_daily_backfilled', ?)`,
+      realm,
+      Date.now(),
+    )
+  }
+
+  if (doneSet === undefined) {
+    doneSet = new Set()
+    creditLedgerBackfillDone.set(dbKey, doneSet)
+  }
+  doneSet.add(realm)
+}
+
+/**
+ * 统一查询任意周期（日/周/月/全量）的积分交叉明细、模型汇总、账号汇总、快照净变动与趋势。
+ *
+ * `deltas.totalBurned / totalGained / totalExpired / totalNetDelta` 仅汇总
+ * `normalizeBalanceUnit(a.unit, a.provider) === 'credit'` 的标准积分账号，避免与 Token/百分比/USD 混加。
+ */
+export function queryCreditsPeriodSummary(
+  sql: SqlStorage,
+  realm: string,
+  opts: {
+    sinceDay?: string
+    untilDay: string
+    trendGranularity: 'hour' | 'day'
+    dayStartMs?: number
+    dayEndMs?: number
+  },
+): CreditsPeriodQueryResult {
+  ensureCreditLedgersBackfilled(sql, realm)
+
+  const earliestUsage = firstRow(
+    sql.exec<{ d: string | null }>('SELECT MIN(day) AS d FROM credit_usage_daily WHERE realm = ?', realm),
+  )?.d
+  const earliestAcc = firstRow(
+    sql.exec<{ d: string | null }>('SELECT MIN(day) AS d FROM credit_account_daily WHERE realm = ?', realm),
+  )?.d
+  const earliestCandidates = [earliestUsage, earliestAcc].filter(
+    (d): d is string => typeof d === 'string' && d.length > 0,
+  )
+  earliestCandidates.sort()
+  const earliestDay: string | null = earliestCandidates[0] ?? null
+
+  const untilDay = opts.untilDay
+  const sinceDay = opts.sinceDay ?? earliestDay ?? untilDay
+
+  // 1) (model, uid) 交叉明细
+  const crossRowsRaw = sql
+    .exec<{
+      model: string
+      uid: string
+      provider: string
+      credits: number | null
+      credit_requests: number | null
+      requests: number | null
+      input_tokens: number | null
+      output_tokens: number | null
+    }>(
+      `SELECT model,
+              uid,
+              MAX(provider) AS provider,
+              SUM(credits) AS credits,
+              SUM(credit_requests) AS credit_requests,
+              SUM(requests) AS requests,
+              SUM(input_tokens) AS input_tokens,
+              SUM(output_tokens) AS output_tokens
+       FROM credit_usage_daily
+       WHERE realm = ? AND day >= ? AND day <= ?
+       GROUP BY model, uid
+       ORDER BY credits DESC, requests DESC, model ASC, uid ASC`,
+      realm,
+      sinceDay,
+      untilDay,
+    )
+    .toArray()
+
+  const rows: CreditCrossRow[] = crossRowsRaw.map((r) => ({
+    model: r.model,
+    uid: r.uid,
+    provider: r.provider || '',
+    credits: roundCredit(Number(r.credits) || 0),
+    creditRequests: Number(r.credit_requests) || 0,
+    requests: Number(r.requests) || 0,
+    inputTokens: Number(r.input_tokens) || 0,
+    outputTokens: Number(r.output_tokens) || 0,
+  }))
+
+  // 2) 按模型汇总
+  const byModelMap = new Map<
+    string,
+    {
+      model: string
+      credits: number
+      creditRequests: number
+      requests: number
+      inputTokens: number
+      outputTokens: number
+    }
+  >()
+  const byAccountMap = new Map<
+    string,
+    {
+      uid: string
+      provider: string
+      credits: number
+      creditRequests: number
+      requests: number
+      inputTokens: number
+      outputTokens: number
+    }
+  >()
+
+  for (const r of rows) {
+    const m = byModelMap.get(r.model) ?? {
+      model: r.model,
+      credits: 0,
+      creditRequests: 0,
+      requests: 0,
+      inputTokens: 0,
+      outputTokens: 0,
+    }
+    m.credits = roundCredit(m.credits + r.credits)
+    m.creditRequests += r.creditRequests
+    m.requests += r.requests
+    m.inputTokens += r.inputTokens
+    m.outputTokens += r.outputTokens
+    byModelMap.set(r.model, m)
+
+    const a = byAccountMap.get(r.uid) ?? {
+      uid: r.uid,
+      provider: r.provider,
+      credits: 0,
+      creditRequests: 0,
+      requests: 0,
+      inputTokens: 0,
+      outputTokens: 0,
+    }
+    if (a.provider === '' && r.provider !== '') a.provider = r.provider
+    a.credits = roundCredit(a.credits + r.credits)
+    a.creditRequests += r.creditRequests
+    a.requests += r.requests
+    a.inputTokens += r.inputTokens
+    a.outputTokens += r.outputTokens
+    byAccountMap.set(r.uid, a)
+  }
+
+  const byModel = [...byModelMap.values()].sort(
+    (a, b) => b.credits - a.credits || b.requests - a.requests || a.model.localeCompare(b.model),
+  )
+  const byAccount = [...byAccountMap.values()].sort(
+    (a, b) => b.credits - a.credits || b.requests - a.requests || a.uid.localeCompare(b.uid),
+  )
+
+  // 3) 账号快照日账本聚合（仅汇总 unit === 'credit' 到全池总计）
+  const accDailyRows = sql
+    .exec<{
+      day: string
+      uid: string
+      provider: string
+      unit: string
+      burned: number
+      gained: number
+      expired: number
+      net_delta: number
+      start_credits: number
+      end_credits: number
+      samples: number
+    }>(
+      `SELECT day, uid, provider, unit, burned, gained, expired, net_delta,
+              start_credits, end_credits, samples
+       FROM credit_account_daily
+       WHERE realm = ? AND day >= ? AND day <= ?
+       ORDER BY day ASC, uid ASC`,
+      realm,
+      sinceDay,
+      untilDay,
+    )
+    .toArray()
+
+  const deltaMap = new Map<string, CreditPeriodAccountDelta>()
+  const snapshotBurnedByDay = new Map<string, number>()
+  const activeDaySet = new Set<string>()
+
+  for (const row of accDailyRows) {
+    activeDaySet.add(row.day)
+    const unit = normalizeBalanceUnit(row.unit, row.provider)
+    const existing = deltaMap.get(row.uid)
+    if (existing === undefined) {
+      deltaMap.set(row.uid, {
+        uid: row.uid,
+        provider: row.provider,
+        unit,
+        startCredits: roundCredit(Number(row.start_credits) || 0),
+        endCredits: roundCredit(Number(row.end_credits) || 0),
+        burned: roundCredit(Number(row.burned) || 0),
+        gained: roundCredit(Number(row.gained) || 0),
+        expired: roundCredit(Number(row.expired) || 0),
+        netDelta: roundCredit(Number(row.net_delta) || 0),
+        samples: Number(row.samples) || 0,
+      })
+    } else {
+      existing.provider = row.provider || existing.provider
+      existing.unit = unit
+      existing.endCredits = roundCredit(Number(row.end_credits) || 0)
+      existing.burned = roundCredit(existing.burned + (Number(row.burned) || 0))
+      existing.gained = roundCredit(existing.gained + (Number(row.gained) || 0))
+      existing.expired = roundCredit(existing.expired + (Number(row.expired) || 0))
+      existing.netDelta = roundCredit(existing.netDelta + (Number(row.net_delta) || 0))
+      existing.samples += Number(row.samples) || 0
+    }
+    if (unit === 'credit') {
+      snapshotBurnedByDay.set(
+        row.day,
+        roundCredit((snapshotBurnedByDay.get(row.day) ?? 0) + (Number(row.burned) || 0)),
+      )
+    }
+  }
+
+  const deltaAccounts = [...deltaMap.values()].sort(
+    (a, b) => b.burned - a.burned || a.uid.localeCompare(b.uid),
+  )
+  let totalBurned = 0
+  let totalGained = 0
+  let totalExpired = 0
+  let totalNetDelta = 0
+  for (const a of deltaAccounts) {
+    if (normalizeBalanceUnit(a.unit, a.provider) !== 'credit') continue
+    totalBurned += a.burned
+    totalGained += a.gained
+    totalExpired += a.expired
+    totalNetDelta += a.netDelta
+  }
+
+  // 统计活跃天数（合并 usage 日表与 account 日表）
+  const usageDays = sql
+    .exec<{ day: string }>(
+      'SELECT DISTINCT day FROM credit_usage_daily WHERE realm = ? AND day >= ? AND day <= ?',
+      realm,
+      sinceDay,
+      untilDay,
+    )
+    .toArray()
+  for (const d of usageDays) activeDaySet.add(d.day)
+
+  // 4) 趋势构建（单日 24 小时桶，若不在 request_logs 范围且近 7 日有汇总则自动退化为日趋势）
+  let trendGranularity: 'hour' | 'day' = opts.trendGranularity
+  let trend: CreditPeriodTrendPoint[] = []
+
+  const buildDayTrend = (tSinceDay: string, tUntilDay: string): CreditPeriodTrendPoint[] => {
+    const usageTrend = sql
+      .exec<{
+        day: string
+        credits: number | null
+        requests: number | null
+        input_tokens: number | null
+        output_tokens: number | null
+      }>(
+        `SELECT day,
+                SUM(credits) AS credits,
+                SUM(requests) AS requests,
+                SUM(input_tokens) AS input_tokens,
+                SUM(output_tokens) AS output_tokens
+         FROM credit_usage_daily
+         WHERE realm = ? AND day >= ? AND day <= ?
+         GROUP BY day
+         ORDER BY day ASC`,
+        realm,
+        tSinceDay,
+        tUntilDay,
+      )
+      .toArray()
+
+    const snapTrend =
+      tSinceDay >= sinceDay && tUntilDay <= untilDay
+        ? snapshotBurnedByDay
+        : (() => {
+            const m = new Map<string, number>()
+            const sr = sql
+              .exec<{ day: string; provider: string; unit: string; burned: number }>(
+                `SELECT day, provider, unit, burned
+                 FROM credit_account_daily
+                 WHERE realm = ? AND day >= ? AND day <= ?`,
+                realm,
+                tSinceDay,
+                tUntilDay,
+              )
+              .toArray()
+            for (const s of sr) {
+              if (normalizeBalanceUnit(s.unit, s.provider) !== 'credit') continue
+              m.set(s.day, roundCredit((m.get(s.day) ?? 0) + (Number(s.burned) || 0)))
+            }
+            return m
+          })()
+
+    const map = new Map<string, CreditPeriodTrendPoint>()
+    for (const u of usageTrend) {
+      map.set(u.day, {
+        bucket: u.day,
+        day: u.day,
+        credits: roundCredit(Number(u.credits) || 0),
+        snapshotBurned: snapTrend.get(u.day) ?? 0,
+        requests: Number(u.requests) || 0,
+        inputTokens: Number(u.input_tokens) || 0,
+        outputTokens: Number(u.output_tokens) || 0,
+      })
+    }
+    for (const [day, burned] of snapTrend.entries()) {
+      if (!map.has(day)) {
+        map.set(day, {
+          bucket: day,
+          day,
+          credits: 0,
+          snapshotBurned: burned,
+          requests: 0,
+          inputTokens: 0,
+          outputTokens: 0,
+        })
+      }
+    }
+    return [...map.values()].sort((a, b) => a.day.localeCompare(b.day))
+  }
+
+  if (trendGranularity === 'hour') {
+    const defaultBounds = utc8DayBounds(untilDay)
+    const dayStartMs =
+      typeof opts.dayStartMs === 'number' && Number.isFinite(opts.dayStartMs)
+        ? Math.trunc(opts.dayStartMs)
+        : defaultBounds.startMs
+    const dayEndMs =
+      typeof opts.dayEndMs === 'number' && Number.isFinite(opts.dayEndMs)
+        ? Math.trunc(opts.dayEndMs)
+        : defaultBounds.endMs
+
+    const hourRows = sql
+      .exec<{
+        h: string
+        credits: number | null
+        requests: number | null
+        input_tokens: number | null
+        output_tokens: number | null
+      }>(
+        `SELECT strftime('%H', time / 1000 + 28800, 'unixepoch') AS h,
+                SUM(CASE WHEN credit > 0 THEN credit ELSE 0 END) AS credits,
+                COUNT(*) AS requests,
+                SUM(CASE WHEN input_tokens > 0 THEN input_tokens ELSE 0 END) AS input_tokens,
+                SUM(CASE WHEN output_tokens > 0 THEN output_tokens ELSE 0 END) AS output_tokens
+         FROM request_logs
+         WHERE realm = ?
+           AND time >= ?
+           AND time < ?
+           AND (type = 'api' OR type = 'mcp')
+           AND status >= 200
+           AND status < 300
+         GROUP BY h
+         ORDER BY h ASC`,
+        realm,
+        dayStartMs,
+        dayEndMs,
+      )
+      .toArray()
+
+    if (hourRows.length === 0) {
+      const weekSinceDay = shiftUtc8Day(untilDay, -6)
+      const fallbackCnt =
+        firstRow(
+          sql.exec<{ n: number }>(
+            'SELECT COUNT(*) AS n FROM credit_usage_daily WHERE realm = ? AND day >= ? AND day <= ?',
+            realm,
+            weekSinceDay,
+            untilDay,
+          ),
+        )?.n ?? 0
+      if (fallbackCnt > 0) {
+        trendGranularity = 'day'
+        trend = buildDayTrend(weekSinceDay, untilDay)
+      }
+    }
+
+    if (trendGranularity === 'hour') {
+      const byHour = new Map(hourRows.map((r) => [r.h, r]))
+      trend = []
+      for (let h = 0; h < 24; h += 1) {
+        const hh = String(h).padStart(2, '0')
+        const r = byHour.get(hh)
+        trend.push({
+          bucket: `${hh}:00`,
+          day: untilDay,
+          credits: roundCredit(Number(r?.credits) || 0),
+          snapshotBurned: 0,
+          requests: Number(r?.requests) || 0,
+          inputTokens: Number(r?.input_tokens) || 0,
+          outputTokens: Number(r?.output_tokens) || 0,
+        })
+      }
+    }
+  } else {
+    trend = buildDayTrend(sinceDay, untilDay)
+  }
+
+  return {
+    rows,
+    byModel,
+    byAccount,
+    deltas: {
+      accounts: deltaAccounts,
+      totalBurned: roundCredit(totalBurned),
+      totalGained: roundCredit(totalGained),
+      totalExpired: roundCredit(totalExpired),
+      totalNetDelta: roundCredit(totalNetDelta),
+    },
+    trendGranularity,
+    trend,
+    activeDays: activeDaySet.size,
+    earliestDay,
   }
 }

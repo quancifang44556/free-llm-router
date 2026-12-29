@@ -93,8 +93,10 @@ import type { Provider, ProviderModel } from './providers/types.js'
 import {
   isRefreshRevokedError,
   isRefreshUnsureError,
+  refreshWithSingleflight,
   type LoginCredential,
 } from './upstream/auth.js'
+import { normalizeBalanceUnit, resolveEffectiveCredits } from './pool/expiry.js'
 import { shouldRefreshRaccoonCredential } from './providers/raccoon.js'
 
 /** 安全回写凭据 extras：优先走 patchCredentialExtras 合并到库内最新令牌，防慢请求覆写刚刷新的 refreshToken。 */
@@ -197,7 +199,6 @@ import {
   authenticate,
   clientIpOf,
   constantTimeEqual,
-  countUse,
   isDataPlaneAuthPath,
   registerSubkeyUsage,
   resolveRequestApiKey,
@@ -595,7 +596,7 @@ async function withRefreshRetry<T>(
 
     let fresh: ProviderCredential
     try {
-      fresh = await provider.refresh(credential, AbortSignal.timeout(30_000))
+      fresh = await refreshWithSingleflight(provider, writeUid, credential, AbortSignal.timeout(30_000))
     } catch (refreshErr) {
       const reason = refreshErr instanceof Error ? refreshErr.message : String(refreshErr)
       if (shouldMarkNeedsReloginForRefresh(providerId, refreshErr)) {
@@ -729,6 +730,8 @@ async function persistProviderCredential(
         credits: bal.total,
         expiring: bal.expiring,
         earliestExpiry: bal.earliestExpiry,
+        packages: bal.packages,
+        unit: bal.unit,
       }).catch(() => undefined)
       await pool.clearHardIfRecovered(storageUid, bal.total, now).catch(() => undefined)
     }
@@ -1881,7 +1884,8 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
    * 所以误伤面最小；且鉴权成功会把该 IP 的计数清零（防爆破不能变成拒绝服务）。
    */
   const clientIp = clientIpOf(request)
-  const blocked = authBlocked(clientIp)
+  const limitScope = isDataPlane ? 'data' : 'admin'
+  const blocked = authBlocked(clientIp, undefined, limitScope)
   if (blocked.limited) {
     return json(
       {
@@ -1899,7 +1903,7 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
   if (!(await authorized(request, env))) {
     // 不是主密钥 ⇒ 只有在 `/v1/*` 与 `/mcp` 数据面上才尝试子密钥（同时兼容 Bearer 与 `x-api-key`）。
     if (!isDataPlane) {
-      noteAuthFailure(clientIp)
+      noteAuthFailure(clientIp, undefined, 'admin')
       return json({ error: { message: 'Missing or invalid API key', type: 'authentication_error' } }, 401)
     }
     // ⚠️ 此时还不知道模型，先传空串跳过模型检查；真正的模型校验在
@@ -1909,30 +1913,27 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
     const sub = await authenticate(request, env, '', {
       allowXApiKey: true,
       allowQueryKey: isBalanceSummaryGet,
+      // 非只读查询在 DO 串行临界区内原子校验并预占一次请求名额（消除并发 TOCTOU 击穿 maxRequests）。
+      reserveRequest: !isBalanceSummaryGet,
     })
     if (sub.kind === 'none') {
-      noteAuthFailure(clientIp)
+      noteAuthFailure(clientIp, undefined, 'data')
       return json({ error: { message: 'Missing or invalid API key', type: 'authentication_error' } }, 401)
     }
-    // 鉴权成功 ⇒ 清掉该 IP 的失败计数（否则同事的合法请求会被一起锁住）
-    noteAuthSuccess(clientIp)
     if (sub.kind === 'subkey-denied') {
-      // ⚠️ 429 用于配额（可重试），403 用于 IP/模型范围（换 Key 才行）——
-      // 两者对调用方的运维含义完全不同，不能合并成一个状态码。
+      // 严禁被拒子密钥（disabled/expired/ip/quota）清零失败计数，避免攻击者借此无限绕过限流。
+      // ⚠️ 429 用于配额（可重试），403 用于 IP/模型范围（换 Key 才行）。
       return json({ error: { message: sub.reason, type: 'permission_error' } }, sub.status)
     }
-    // 放行：占住请求数名额（token 在流结束时补）。
-    // ⚠️ `GET /v1/balance-summary` 是零上游开销的状态栏只读缓存查询，不扣减对话请求数配额。
-    // ⚠️ 不 await —— 它不该拖慢首字节；失败只记日志。
+    // 仅子密钥鉴权且放行成功后清零 `'data'` 桶，绝不清零 `'admin'` 桶。
+    noteAuthSuccess(clientIp, 'data')
     if (sub.kind === 'subkey') {
       subkeyRecord = sub.record
       registerSubkeyUsage(ctx, sub.record, clientIpOf(request))
-      if (!isBalanceSummaryGet) {
-        ctx.waitUntil(countUse(env, sub.record, request, ''))
-      }
     }
   } else {
-    noteAuthSuccess(clientIp)
+    noteAuthSuccess(clientIp, 'admin')
+    noteAuthSuccess(clientIp, 'data')
   }
 
   // ── 登录：发起（返回授权 URL 给前端/用户） ──
@@ -2198,6 +2199,8 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
             credits: b.total,
             expiring: b.expiring,
             earliestExpiry: b.earliestExpiry,
+            packages: b.packages,
+            unit: b.unit,
             ...(typeof paid === 'boolean' ? { isPaid: paid } : {}),
           })
           // 🔴 余额恢复 ⇒ 解冻 `hard`（402 余额耗尽）冷却。**必须显式调用**：
@@ -3790,7 +3793,7 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
             } catch (err) {
               if (isCheckinAuthFailure(err) && boundIntl.refresh !== undefined && credential.refreshToken !== '') {
                 try {
-                  credential = await boundIntl.refresh(credential, AbortSignal.timeout(20_000))
+                  credential = await refreshWithSingleflight(boundIntl, account.uid, credential, AbortSignal.timeout(20_000))
                   await pool.putCredential(account.uid, credential, Date.now()).catch(() => {})
                 } catch (refreshErr) {
                   const msg = refreshErr instanceof Error ? refreshErr.message : String(refreshErr)
@@ -3823,6 +3826,22 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
               const at = Date.now()
               await pool.noteCheckinDone(account.uid, at).catch(() => {})
               await pool.noteSuccess(account.uid, at).catch(() => {})
+              // 国际版新签到成功后即时刷新余额快照，避免面板积分延迟
+              if (!r.alreadyDone && boundIntl.capabilities.balance && boundIntl.balance !== undefined) {
+                try {
+                  const bal = await boundIntl.balance(credential, AbortSignal.timeout(15_000))
+                  await pool.updateBalance(account.uid, at, {
+                    credits: bal.total,
+                    expiring: bal.expiring,
+                    earliestExpiry: bal.earliestExpiry,
+                    packages: bal.packages,
+                    unit: bal.unit,
+                  })
+                  await pool.clearHardIfRecovered(account.uid, bal.total, at).catch(() => {})
+                } catch {
+                  // 余额刷新失败不影响已成功的签到结果
+                }
+              }
             }
           } catch (error) {
             const errMsg = error instanceof Error ? error.message : String(error)
@@ -3895,7 +3914,7 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
           // 与 cron 同口径：凭据刚好过期时 401/403（含 UpstreamError 与 Raccoon 业务码）自动续期后重签一次
           if (isCheckinAuthFailure(err) && bound.refresh !== undefined && credential.refreshToken !== '') {
             try {
-              credential = await bound.refresh(credential, AbortSignal.timeout(20_000))
+              credential = await refreshWithSingleflight(bound, account.uid, credential, AbortSignal.timeout(20_000))
               await pool.putCredential(account.uid, credential, Date.now()).catch(() => {})
             } catch (refreshErr) {
               if (shouldMarkNeedsReloginForRefresh(providerId, refreshErr)) {
@@ -3939,14 +3958,16 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
           const at = Date.now()
           await pool.noteCheckinDone(account.uid, at).catch(() => {})
           await pool.noteSuccess(account.uid, at).catch(() => {})
-          // 领到新积分后立刻刷新余额快照，免用户再手动点刷新
-          if (r.gained > 0 && bound.capabilities.balance && bound.balance !== undefined) {
+          // 领到新积分或首次签到完成后立刻刷新余额快照，免用户再手动点刷新
+          if (!r.alreadyDone && bound.capabilities.balance && bound.balance !== undefined) {
             try {
               const bal = await bound.balance(credential, AbortSignal.timeout(15_000))
               await pool.updateBalance(account.uid, at, {
                 credits: bal.total,
                 expiring: bal.expiring,
                 earliestExpiry: bal.earliestExpiry,
+                packages: bal.packages,
+                unit: bal.unit,
               })
               await pool.clearHardIfRecovered(account.uid, bal.total, at).catch(() => {})
             } catch {
@@ -4868,6 +4889,8 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
           credits: bal.total,
           expiring: bal.expiring,
           earliestExpiry: bal.earliestExpiry,
+          packages: bal.packages,
+          unit: bal.unit,
         })
         await pool.clearHardIfRecovered(uid, bal.total, at)
         balanceUpdated = true
@@ -5049,6 +5072,149 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
       timezone: 'UTC+8',
       since: sinceMs,
       until: Math.max(sinceMs, untilMs),
+      ...res,
+    })
+  }
+
+  // 多周期积分消耗汇总（主密钥保护）：GET /admin/credits/summary?realm=cn&period=day|week|month|all&window=rolling|calendar&anchor=YYYY-MM-DD|YYYY-MM
+  if (path === '/admin/credits/summary' && request.method === 'GET') {
+    const realm = (url.searchParams.get('realm') ?? 'cn').trim()
+    if (realm !== 'cn' && realm !== 'global') {
+      return json({ ok: false, error: 'invalid realm, expected cn|global' }, 400)
+    }
+    const rawPeriod = (url.searchParams.get('period') ?? 'day').trim().toLowerCase()
+    const rawWindow = (url.searchParams.get('window') ?? 'rolling').trim().toLowerCase()
+    if (rawPeriod !== 'day' && rawPeriod !== 'week' && rawPeriod !== 'month' && rawPeriod !== 'all') {
+      return json({ ok: false, error: 'invalid period, expected day|week|month|all' }, 400)
+    }
+    if (rawWindow !== 'rolling' && rawWindow !== 'calendar') {
+      return json({ ok: false, error: 'invalid window, expected rolling|calendar' }, 400)
+    }
+    const CST_OFFSET = 8 * 60 * 60 * 1000
+    const DAY_MS = 86_400_000
+    const now = Date.now()
+    const todayUtc8 = new Date(now + CST_OFFSET).toISOString().slice(0, 10)
+    const fmtDay = (ms: number): string => new Date(ms + CST_OFFSET).toISOString().slice(0, 10)
+    const parseDayMs = (d: string): number | undefined => {
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(d)) return undefined
+      const ms = Date.parse(`${d}T00:00:00+08:00`)
+      if (!Number.isFinite(ms)) return undefined
+      return fmtDay(ms) === d ? ms : undefined
+    }
+    const parseMonthYm = (m: string): { year: number; month: number; ym: string } | undefined => {
+      const match = /^(\d{4})-(\d{2})$/.exec(m)
+      if (match === null) return undefined
+      const year = Number(match[1])
+      const month = Number(match[2])
+      if (!Number.isInteger(year) || !Number.isInteger(month) || month < 1 || month > 12) return undefined
+      return { year, month, ym: `${match[1]}-${match[2]}` }
+    }
+
+    const rawAnchor = (url.searchParams.get('anchor') ?? '').trim()
+    let anchor = rawAnchor === '' ? todayUtc8 : rawAnchor
+    let anchorDay = ''
+    let anchorStartMs = 0
+
+    if (rawPeriod === 'month' && rawWindow === 'calendar' && /^\d{4}-\d{2}$/.test(anchor)) {
+      const ymParsed = parseMonthYm(anchor)
+      if (ymParsed === undefined) {
+        return json({ ok: false, error: 'invalid anchor month, expected YYYY-MM or YYYY-MM-DD' }, 400)
+      }
+      anchorDay = `${ymParsed.ym}-01`
+      anchorStartMs = parseDayMs(anchorDay)!
+    } else {
+      const ms = parseDayMs(anchor)
+      if (ms === undefined) {
+        return json({ ok: false, error: 'invalid anchor date, expected YYYY-MM-DD (or YYYY-MM for month+calendar)' }, 400)
+      }
+      anchorDay = anchor
+      anchorStartMs = ms
+      // 未来日期锚点统一夹紧到今日 UTC+8，避免返回倒挂或虚假未来区间
+      if (anchorDay > todayUtc8) {
+        anchorDay = todayUtc8
+        anchorStartMs = parseDayMs(todayUtc8)!
+      }
+    }
+
+    let sinceDay: string | undefined
+    let untilDay = anchorDay
+    let trendGranularity: 'hour' | 'day' = 'day'
+    let dayStartMs: number | undefined
+    let dayEndMs: number | undefined
+    let since = 0
+    let until = now
+
+    if (rawPeriod === 'day') {
+      sinceDay = anchorDay
+      untilDay = anchorDay
+      trendGranularity = 'hour'
+      dayStartMs = anchorStartMs
+      dayEndMs = anchorStartMs + DAY_MS
+      since = dayStartMs
+      until = Math.max(since, Math.min(anchorDay === todayUtc8 ? dayEndMs : dayEndMs - 1, now))
+    } else if (rawPeriod === 'week') {
+      if (rawWindow === 'calendar') {
+        const dow = new Date(anchorStartMs + CST_OFFSET).getUTCDay()
+        const diffToMon = (dow + 6) % 7
+        const monMs = anchorStartMs - diffToMon * DAY_MS
+        const sunMs = monMs + 6 * DAY_MS
+        sinceDay = fmtDay(monMs)
+        untilDay = fmtDay(sunMs)
+        since = monMs
+        until = Math.max(since, Math.min(sunMs + DAY_MS - 1, now))
+      } else {
+        const startMs = anchorStartMs - 6 * DAY_MS
+        sinceDay = fmtDay(startMs)
+        untilDay = anchorDay
+        since = startMs
+        until = Math.max(since, Math.min(anchorStartMs + DAY_MS - 1, now))
+      }
+    } else if (rawPeriod === 'month') {
+      if (rawWindow === 'calendar') {
+        const ymParsed = parseMonthYm(anchorDay.slice(0, 7))!
+        const lastDate = new Date(Date.UTC(ymParsed.year, ymParsed.month, 0)).getUTCDate()
+        const monthFirst = `${ymParsed.ym}-01`
+        const monthLast = `${ymParsed.ym}-${String(lastDate).padStart(2, '0')}`
+        sinceDay = monthFirst
+        // 该自然月末日且不超今日（未来月则夹到月初以免 sinceDay > untilDay）
+        untilDay = monthLast > todayUtc8 ? (todayUtc8 >= monthFirst ? todayUtc8 : monthFirst) : monthLast
+        since = parseDayMs(sinceDay)!
+        const untilEndMs = parseDayMs(untilDay)! + DAY_MS - 1
+        until = Math.max(since, Math.min(untilEndMs, now))
+      } else {
+        const startMs = anchorStartMs - 29 * DAY_MS
+        sinceDay = fmtDay(startMs)
+        untilDay = anchorDay
+        since = startMs
+        until = Math.max(since, Math.min(anchorStartMs + DAY_MS - 1, now))
+      }
+    } else {
+      // all：不传 sinceDay
+      sinceDay = undefined
+      untilDay = anchorDay
+      since = 0
+      until = Math.max(0, Math.min(anchorStartMs + DAY_MS - 1, now))
+    }
+
+    const pool = env.ACCOUNT_POOL.get(env.ACCOUNT_POOL.idFromName(realm))
+    const res = await pool.getCreditsSummary({
+      ...(sinceDay !== undefined ? { sinceDay } : {}),
+      untilDay,
+      trendGranularity,
+      ...(dayStartMs !== undefined ? { dayStartMs } : {}),
+      ...(dayEndMs !== undefined ? { dayEndMs } : {}),
+    })
+    return json({
+      ok: true,
+      realm,
+      period: rawPeriod,
+      window: rawWindow,
+      anchor: anchorDay,
+      sinceDay: sinceDay ?? null,
+      untilDay,
+      timezone: 'UTC+8',
+      since,
+      until,
       ...res,
     })
   }
@@ -5858,16 +6024,25 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
       () => ({}) as Record<string, number | null>,
     )
     // ⚠️ 只回可展示字段，**绝不回凭据**
+    const summaryNow = Date.now()
+    const summary = accounts.reduce(
+      (acc, cur) => {
+        if (cur.disabled || cur.needsRelogin === true) return acc
+        if (normalizeBalanceUnit(cur.balanceUnit, cur.provider ?? DEFAULT_PROVIDER) !== 'credit') return acc
+        const eff = resolveEffectiveCredits(cur, summaryNow)
+        acc.totalCredits += eff.credits
+        acc.totalExpiringCredits += eff.expiring
+        if (eff.earliestExpiry > summaryNow) {
+          acc.earliestExpiry =
+            acc.earliestExpiry === 0 ? eff.earliestExpiry : Math.min(acc.earliestExpiry, eff.earliestExpiry)
+        }
+        return acc
+      },
+      { totalCredits: 0, totalExpiringCredits: 0, earliestExpiry: 0 },
+    )
     return json({
       realm,
-      summary: {
-        totalCredits: accounts.reduce((acc, cur) => acc + (cur.credits || 0), 0),
-        totalExpiringCredits: accounts.reduce((acc, cur) => acc + (cur.creditsExpiring || 0), 0),
-        earliestExpiry: accounts.reduce((min, cur) => {
-          if (!cur.creditsEarliestExpiry || cur.creditsEarliestExpiry <= Date.now()) return min
-          return min === 0 ? cur.creditsEarliestExpiry : Math.min(min, cur.creditsEarliestExpiry)
-        }, 0),
-      },
+      summary,
       accounts: accounts.map((a) => ({
         uid: a.uid,
         // ⚠️ 必须回传 provider：面板靠它把账号分到各家卡片下。
@@ -5904,9 +6079,17 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
           ? { accessTokenLeftSeconds: Math.max(0, Math.floor((expiry[a.uid]! - Date.now()) / 1000)) }
           : {}),
         reason: a.reason,
-        credits: a.credits,
-        creditsExpiring: a.creditsExpiring ?? 0,
-        creditsEarliestExpiry: a.creditsEarliestExpiry ?? 0,
+        ...(() => {
+          const eff = resolveEffectiveCredits(a, summaryNow)
+          return {
+            credits: eff.credits,
+            creditsExpiring: eff.expiring,
+            creditsEarliestExpiry: eff.earliestExpiry,
+            ...(a.balanceUnit !== undefined ? { balanceUnit: a.balanceUnit } : {}),
+            ...(eff.expiredUnrefreshed > 0 ? { expiredUnrefreshed: eff.expiredUnrefreshed } : {}),
+            ...(eff.activeBuckets.length > 0 ? { expiryBuckets: eff.activeBuckets } : {}),
+          }
+        })(),
         ...(typeof a.isPaid === 'boolean' ? { isPaid: a.isPaid } : {}),
         coolKind: a.coolKind,
         until: a.until,
@@ -6472,12 +6655,24 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
 
   // ── OpenAI 兼容语音（TTS / ASR） ──
   if (path === '/v1/audio/speech' && request.method === 'POST') {
-    const denied = checkMediaSubkeyModel(subkeyRecord, ['tts', 'hunyuan-tts-2.5'])
+    const denied = checkMediaSubkeyModel(subkeyRecord, [
+      'tts',
+      'hunyuan-tts-2.5',
+      'workbuddy/hunyuan-tts-2.5',
+      'buddy/hunyuan-tts-2.5',
+      'tts-1',
+    ])
     if (denied !== undefined) return denied
     return await handleAudioSpeech(request, env, ctx)
   }
   if (path === '/v1/audio/transcriptions' && request.method === 'POST') {
-    const denied = checkMediaSubkeyModel(subkeyRecord, ['asr'])
+    const denied = checkMediaSubkeyModel(subkeyRecord, [
+      'asr',
+      'hunyuan-asr',
+      'workbuddy/hunyuan-asr',
+      'buddy/hunyuan-asr',
+      'whisper-1',
+    ])
     if (denied !== undefined) return denied
     return await handleAudioTranscriptions(request, env, ctx)
   }
@@ -6824,17 +7019,21 @@ async function handleBalanceSummary(
         continue
       }
 
-      totalCredits = round4(totalCredits + creditsVal)
-      bucket.totalCredits = round4(bucket.totalCredits + creditsVal)
+      const eff = resolveEffectiveCredits(a, now)
+      const isCreditUnit = normalizeBalanceUnit(a.balanceUnit, providerId) === 'credit'
+      if (isCreditUnit) {
+        totalCredits = round4(totalCredits + eff.credits)
+        expiringCredits = round4(expiringCredits + eff.expiring)
+      }
+      bucket.totalCredits = round4(bucket.totalCredits + eff.credits)
+      bucket.expiringCredits = round4(bucket.expiringCredits + eff.expiring)
 
-      const validExpiring = rawExp > 0 && (rawExpAt === 0 || rawExpAt > now) ? rawExp : 0
-      expiringCredits = round4(expiringCredits + validExpiring)
-      bucket.expiringCredits = round4(bucket.expiringCredits + validExpiring)
-
-      if (rawExpAt > now) {
-        earliestExpiry = earliestExpiry === 0 ? rawExpAt : Math.min(earliestExpiry, rawExpAt)
+      if (eff.earliestExpiry > now) {
+        if (isCreditUnit) {
+          earliestExpiry = earliestExpiry === 0 ? eff.earliestExpiry : Math.min(earliestExpiry, eff.earliestExpiry)
+        }
         bucket.earliestExpiry =
-          bucket.earliestExpiry === 0 ? rawExpAt : Math.min(bucket.earliestExpiry, rawExpAt)
+          bucket.earliestExpiry === 0 ? eff.earliestExpiry : Math.min(bucket.earliestExpiry, eff.earliestExpiry)
       }
     }
   }
@@ -7524,7 +7723,7 @@ export async function refreshExpiringCredentials(
     if (task.tier === 'keepalive') touchedKeepaliveSites.add(providerId)
 
     try {
-      const fresh = await provider.refresh!(credential, AbortSignal.timeout(30_000))
+      const fresh = await refreshWithSingleflight(provider, account.uid, credential, AbortSignal.timeout(30_000))
       await pool.putCredential(account.uid, fresh, Date.now())
       summary.refreshed += 1
       console.log(
@@ -7632,7 +7831,11 @@ async function refreshAccountBalances(env: Env, now: number): Promise<void> {
   // 正常健康账号的整点余额刷新降频门槛：距上次采样不足 2 小时且非 hard 冷却时跳过，
   // 避免多账号每小时整点机械齐刷暴露脚本指纹；hard 冷却号仍每小时探测以尽快解冻。
   const HEALTHY_REFRESH_MIN_GAP_MS = 2 * 60 * 60 * 1000
+  // 单轮软时间预算（4 分钟），防止账号过多时整点刷新无限拖尾。
+  const SOFT_BUDGET_MS = 4 * 60 * 1000
+  const startedAt = Date.now()
 
+  const byProvider = new Map<string, WarmBalanceCandidate[]>()
   for (const realm of ['cn', 'global']) {
     const pool = env.ACCOUNT_POOL.get(env.ACCOUNT_POOL.idFromName(realm))
     const accounts = await pool.listAccounts(realm, now)
@@ -7667,15 +7870,35 @@ async function refreshAccountBalances(env: Env, now: number): Promise<void> {
         continue
       }
 
-      const outcome = await executeAccountBalanceRefresh(
-        { pool, account, providerId, provider, credential },
-        now,
-        { logTag: 'cron' },
-      )
-      if (outcome.ok) refreshed += 1
-      else failed += 1
+      let list = byProvider.get(providerId)
+      if (list === undefined) {
+        list = []
+        byProvider.set(providerId, list)
+      }
+      list.push({ pool, account, providerId, provider, credential })
     }
   }
+
+  // 按 provider 分组做最多 3 路跨供应商并发；同供应商内部严格串行以防同源风控。
+  const queues = [...byProvider.values()]
+  let nextIdx = 0
+  const workerCount = Math.min(3, queues.length)
+  await Promise.all(
+    Array.from({ length: workerCount }, async () => {
+      while (nextIdx < queues.length) {
+        const list = queues[nextIdx++]!
+        for (const candidate of list) {
+          if (Date.now() - startedAt >= SOFT_BUDGET_MS) {
+            skipped += 1
+            continue
+          }
+          const outcome = await executeAccountBalanceRefresh(candidate, now, { logTag: 'cron' })
+          if (outcome.ok) refreshed += 1
+          else failed += 1
+        }
+      }
+    }),
+  )
 
   if (refreshed + failed + skipped > 0) {
     console.log(`[cron] 余额刷新完成：成功 ${refreshed} / 失败 ${failed} / 跳过 ${skipped}`)
@@ -7731,10 +7954,12 @@ export async function executeAccountBalanceRefresh(
         throw error
       }
       console.warn(`[${tag}] ${providerId} ${account.uid} 余额刷新撞鉴权错误，尝试续期：${message}`)
-      const fresh =
-        options.signal === undefined
-          ? await provider.refresh(credential, AbortSignal.timeout(30_000))
-          : await provider.refresh(credential, makeSignal(30_000))
+      const fresh = await refreshWithSingleflight(
+        provider,
+        account.uid,
+        credential,
+        options.signal === undefined ? AbortSignal.timeout(30_000) : makeSignal(30_000),
+      )
       await pool.putCredential(account.uid, fresh, now)
       refreshedInBalance = true
       console.log(`[${tag}] ${providerId} ${account.uid} 续期成功，重试余额查询`)
@@ -7755,6 +7980,8 @@ export async function executeAccountBalanceRefresh(
       credits: b.total,
       expiring: b.expiring,
       earliestExpiry: b.earliestExpiry,
+      packages: b.packages,
+      unit: b.unit,
       ...(typeof paid === 'boolean' ? { isPaid: paid } : {}),
     })
     await pool.clearHardIfRecovered(account.uid, b.total, now).catch((error: unknown) => {
@@ -8032,10 +8259,13 @@ export async function runScheduledProviderCheckins(
   pool: DurableObjectStub<AccountPoolDO>,
 ): Promise<{ checked: number; skipped: number; failed: number }> {
   const today = cstDay(now)
+  const SOFT_BUDGET_MS = 4 * 60 * 1000
+  const startedAt = Date.now()
   let checked = 0
   let skipped = 0
   let failed = 0
 
+  const byProvider = new Map<string, Array<{ account: AccountState; provider: Provider }>>()
   for (const account of accounts) {
     if (account.disabled || account.needsRelogin === true) continue
     const providerId = account.provider ?? DEFAULT_PROVIDER
@@ -8055,123 +8285,149 @@ export async function runScheduledProviderCheckins(
       skipped += 1
       continue
     }
-
-    let credential: ProviderCredential | undefined
-    try {
-      credential = (await pool.getCredential(account.uid)) as ProviderCredential | undefined
-    } catch (error) {
-      // 单个坏凭据（换密钥/密文损坏）不能中断整批签到
-      failed += 1
-      console.warn(
-        `[cron:checkin:${providerId}] ${account.uid} 读取凭据失败：`,
-        error instanceof Error ? error.message : String(error),
-      )
-      continue
+    let list = byProvider.get(providerId)
+    if (list === undefined) {
+      list = []
+      byProvider.set(providerId, list)
     }
-    if (credential === undefined) continue
-
-    try {
-      const beforeCheckinExtras = snapshotCredentialExtras(credential)
-      let result: Awaited<ReturnType<NonNullable<Provider['checkin']>>>
-      try {
-        result = await provider.checkin(credential, AbortSignal.timeout(30_000))
-      } catch (err) {
-        if (isCheckinAuthFailure(err) && provider.refresh !== undefined && credential.refreshToken !== '') {
-          try {
-            credential = await provider.refresh(credential, AbortSignal.timeout(20_000))
-            await pool.putCredential(account.uid, credential, Date.now()).catch(() => {})
-          } catch (refreshErr) {
-            const msg = refreshErr instanceof Error ? refreshErr.message : String(refreshErr)
-            if (shouldMarkNeedsReloginForRefresh(providerId, refreshErr)) {
-              await pool.markNeedsRelogin(
-                account.uid,
-                msg,
-                Date.now(),
-                isRefreshRevokedError(refreshErr) ? { nonRenewable: true, refreshRevoked: true } : { nonRenewable: true },
-              ).catch(() => false)
-            } else if ((providerId === DEFAULT_PROVIDER || providerId === 'workbuddy') && isRefreshUnsureError(refreshErr)) {
-              await pool.noteRefreshTransientFailure?.(account.uid, Date.now(), { kind: 'unsure_refresh', reason: msg })?.catch(() => undefined)
-            }
-            throw refreshErr
-          }
-          result = await provider.checkin(credential, AbortSignal.timeout(30_000))
-        } else {
-          throw err
-        }
-      } finally {
-        if (snapshotCredentialExtras(credential) !== beforeCheckinExtras) {
-          await syncCredentialExtras(pool, account.uid, credential, Date.now())
-        }
-      }
-
-      if (result.requiresManual === true && !result.alreadyDone) {
-        // 只读状态查询 / 需人工处理：未实际领取，不记签到日（否则当天 cron 与面板都谎报已签），
-        // 但单独记录 lastManualCheckinDay，避免当日每个定时窗口重复探测上游与刷屏日志。
-        await pool.noteManualCheckinNotified?.(account.uid, now)?.catch(() => {})
-        // 若本次同时领到其他奖励（如商汤一次性 +3000 登录奖励），仍回写余额快照
-        if (result.gained > 0 && provider.capabilities.balance && provider.balance !== undefined) {
-          try {
-            const bal = await provider.balance(credential, AbortSignal.timeout(15_000))
-            await pool.updateBalance(account.uid, Date.now(), {
-              credits: bal.total,
-              expiring: bal.expiring,
-              earliestExpiry: bal.earliestExpiry,
-            })
-            await pool.clearHardIfRecovered(account.uid, bal.total, Date.now()).catch(() => {})
-          } catch {
-            // 余额刷新失败不影响已完成的手动签到提示
-          }
-        }
-        skipped += 1
-        console.log(
-          `[cron:checkin:${providerId}] ${account.uid} 需人工处理（未记签到日）：`
-            + ` gained=${result.gained} detail=${result.detail}`,
-        )
-        continue
-      }
-
-      if (result.alreadyDone || result.gained >= 0) {
-        const at = Date.now()
-        await pool.noteCheckinDone(account.uid, at).catch(() => {})
-        await pool.noteSuccess(account.uid, at).catch(() => {})
-        checked += 1
-        console.log(
-          `[cron:checkin:${providerId}] ${account.uid} 签到完成`
-            + ` gained=${result.gained} alreadyDone=${result.alreadyDone} detail=${result.detail}`,
-        )
-        // 签到后顺手刷新余额并落入 SQLite 积分快照账本（失败不影响签到结果）
-        if (provider.capabilities.balance && provider.balance !== undefined) {
-          const beforeExtras = snapshotCredentialExtras(credential)
-          try {
-            const bal = await provider.balance(credential, AbortSignal.timeout(15_000))
-            await pool.updateBalance(account.uid, at, {
-              credits: bal.total,
-              expiring: bal.expiring,
-              earliestExpiry: bal.earliestExpiry,
-            })
-            await pool.clearHardIfRecovered(account.uid, bal.total, at).catch(() => {})
-          } catch {
-            // 余额刷新失败不回滚已完成的签到记录
-          } finally {
-            if (snapshotCredentialExtras(credential) !== beforeExtras) {
-              await syncCredentialExtras(pool, account.uid, credential, Date.now())
-            }
-          }
-        }
-      }
-    } catch (error) {
-      failed += 1
-      const errMsg = error instanceof Error ? error.message : String(error)
-      if (isCheckinSecurityBlockedError(error)) {
-        const until = await pool.noteCheckinSecurityBlocked?.(account.uid, now, errMsg)?.catch(() => 0)
-        console.warn(
-          `[cron:checkin:${providerId}] ${account.uid} 签到触发风控安全拦截，已锁定自动签到至 ${until ? new Date(until).toISOString() : '次日 00:00 (UTC+8)'}：${errMsg}`,
-        )
-      } else {
-        console.warn(`[cron:checkin:${providerId}] ${account.uid} 自动签到失败：`, errMsg)
-      }
-    }
+    list.push({ account, provider })
   }
+
+  // 按 provider 分组做最多 3 路跨供应商并发；同供应商内部严格串行以防风控。
+  const queues = [...byProvider.values()]
+  let nextIdx = 0
+  const workerCount = Math.min(3, queues.length)
+  await Promise.all(
+    Array.from({ length: workerCount }, async () => {
+      while (nextIdx < queues.length) {
+        const list = queues[nextIdx++]!
+        for (const { account, provider } of list) {
+          if (Date.now() - startedAt >= SOFT_BUDGET_MS) {
+            skipped += 1
+            continue
+          }
+          const providerId = account.provider ?? DEFAULT_PROVIDER
+          let credential: ProviderCredential | undefined
+          try {
+            credential = (await pool.getCredential(account.uid)) as ProviderCredential | undefined
+          } catch (error) {
+            // 单个坏凭据（换密钥/密文损坏）不能中断整批签到
+            failed += 1
+            console.warn(
+              `[cron:checkin:${providerId}] ${account.uid} 读取凭据失败：`,
+              error instanceof Error ? error.message : String(error),
+            )
+            continue
+          }
+          if (credential === undefined) continue
+
+          try {
+            const beforeCheckinExtras = snapshotCredentialExtras(credential)
+            let result: Awaited<ReturnType<NonNullable<Provider['checkin']>>>
+            try {
+              result = await provider.checkin!(credential, AbortSignal.timeout(30_000))
+            } catch (err) {
+              if (isCheckinAuthFailure(err) && provider.refresh !== undefined && credential.refreshToken !== '') {
+                try {
+                  credential = await refreshWithSingleflight(provider, account.uid, credential, AbortSignal.timeout(20_000))
+                  await pool.putCredential(account.uid, credential, Date.now()).catch(() => {})
+                } catch (refreshErr) {
+                  const msg = refreshErr instanceof Error ? refreshErr.message : String(refreshErr)
+                  if (shouldMarkNeedsReloginForRefresh(providerId, refreshErr)) {
+                    await pool.markNeedsRelogin(
+                      account.uid,
+                      msg,
+                      Date.now(),
+                      isRefreshRevokedError(refreshErr) ? { nonRenewable: true, refreshRevoked: true } : { nonRenewable: true },
+                    ).catch(() => false)
+                  } else if ((providerId === DEFAULT_PROVIDER || providerId === 'workbuddy') && isRefreshUnsureError(refreshErr)) {
+                    await pool.noteRefreshTransientFailure?.(account.uid, Date.now(), { kind: 'unsure_refresh', reason: msg })?.catch(() => undefined)
+                  }
+                  throw refreshErr
+                }
+                result = await provider.checkin!(credential, AbortSignal.timeout(30_000))
+              } else {
+                throw err
+              }
+            } finally {
+              if (snapshotCredentialExtras(credential) !== beforeCheckinExtras) {
+                await syncCredentialExtras(pool, account.uid, credential, Date.now())
+              }
+            }
+
+            if (result.requiresManual === true && !result.alreadyDone) {
+              // 只读状态查询 / 需人工处理：未实际领取，不记签到日，但单独记录 lastManualCheckinDay 防止重复刷屏。
+              await pool.noteManualCheckinNotified?.(account.uid, now)?.catch(() => {})
+              if (result.gained > 0 && provider.capabilities.balance && provider.balance !== undefined) {
+                try {
+                  const bal = await provider.balance(credential, AbortSignal.timeout(15_000))
+                  await pool.updateBalance(account.uid, Date.now(), {
+                    credits: bal.total,
+                    expiring: bal.expiring,
+                    earliestExpiry: bal.earliestExpiry,
+                    packages: bal.packages,
+                    unit: bal.unit,
+                  })
+                  await pool.clearHardIfRecovered(account.uid, bal.total, Date.now()).catch(() => {})
+                } catch {
+                  // 余额刷新失败不影响已完成的手动签到提示
+                }
+              }
+              skipped += 1
+              console.log(
+                `[cron:checkin:${providerId}] ${account.uid} 需人工处理（未记签到日）：`
+                  + ` gained=${result.gained} detail=${result.detail}`,
+              )
+              continue
+            }
+
+            if (result.alreadyDone || result.gained >= 0) {
+              const at = Date.now()
+              await pool.noteCheckinDone(account.uid, at).catch(() => {})
+              await pool.noteSuccess(account.uid, at).catch(() => {})
+              checked += 1
+              console.log(
+                `[cron:checkin:${providerId}] ${account.uid} 签到完成`
+                  + ` gained=${result.gained} alreadyDone=${result.alreadyDone} detail=${result.detail}`,
+              )
+              // 签到后顺手刷新余额并落入 SQLite 积分快照账本（失败不影响签到结果）
+              if (provider.capabilities.balance && provider.balance !== undefined) {
+                const beforeExtras = snapshotCredentialExtras(credential)
+                try {
+                  const bal = await provider.balance(credential, AbortSignal.timeout(15_000))
+                  await pool.updateBalance(account.uid, at, {
+                    credits: bal.total,
+                    expiring: bal.expiring,
+                    earliestExpiry: bal.earliestExpiry,
+                    packages: bal.packages,
+                    unit: bal.unit,
+                  })
+                  await pool.clearHardIfRecovered(account.uid, bal.total, at).catch(() => {})
+                } catch {
+                  // 余额刷新失败不回滚已完成的签到记录
+                } finally {
+                  if (snapshotCredentialExtras(credential) !== beforeExtras) {
+                    await syncCredentialExtras(pool, account.uid, credential, Date.now())
+                  }
+                }
+              }
+            }
+          } catch (error) {
+            failed += 1
+            const errMsg = error instanceof Error ? error.message : String(error)
+            if (isCheckinSecurityBlockedError(error)) {
+              const until = await pool.noteCheckinSecurityBlocked?.(account.uid, now, errMsg)?.catch(() => 0)
+              console.warn(
+                `[cron:checkin:${providerId}] ${account.uid} 签到触发风控安全拦截，已锁定自动签到至 ${until ? new Date(until).toISOString() : '次日 00:00 (UTC+8)'}：${errMsg}`,
+              )
+            } else {
+              console.warn(`[cron:checkin:${providerId}] ${account.uid} 自动签到失败：`, errMsg)
+            }
+          }
+        }
+      }
+    }),
+  )
   return { checked, skipped, failed }
 }
 

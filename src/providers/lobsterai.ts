@@ -662,19 +662,40 @@ function fallbackModels(): ProviderModel[] {
  * ⚠️ **不发 `prompt_cache_key`**：那是腾讯后端的前缀缓存机制，LobsterAI 未
  * 实测支持（`lobsterai-adapter.ts:21` 的差异表）。若调用方带了它，这里删掉。
  */
+/** 对话首帧响应头超时上限（毫秒），拿到响应头立即清除以免掐断长流。 */
+const FIRST_FRAME_TIMEOUT_MS = 120_000
+
 async function chat(credential: ProviderCredential, request: ChatRequest): Promise<Response> {
   const clientVersion = await resolveClientVersion(request.signal)
   const body: Record<string, unknown> = { ...request.body, stream: true }
   // 腾讯侧的前缀缓存字段：此处无意义，删掉以免上游按未知字段处理。
   delete body.prompt_cache_key
+  // 默认开启 include_usage，确保流式响应末尾回传真实 Token 用量供账本统计。
+  if (body.stream_options === undefined) {
+    body.stream_options = { include_usage: true }
+  }
+
+  const controller = new AbortController()
+  const onClientAbort = (): void => controller.abort(request.signal.reason)
+  if (request.signal.aborted) controller.abort(request.signal.reason)
+  else request.signal.addEventListener('abort', onClientAbort, { once: true })
+  const timer = setTimeout(() => {
+    const timeout = new Error(
+      `LobsterAI 首帧超时：${Math.round(FIRST_FRAME_TIMEOUT_MS / 1000)} 秒内没有收到响应头`,
+    )
+    timeout.name = 'TimeoutError'
+    controller.abort(timeout)
+  }, FIRST_FRAME_TIMEOUT_MS)
+  let gotResponse = false
 
   try {
     const res = await fetch(`${LOBSTERAI_API_BASE}${LOBSTERAI_CHAT_PATH}`, {
       method: 'POST',
       headers: lobsteraiChatHeaders(credential, clientVersion),
       body: JSON.stringify(body),
-      signal: request.signal,
+      signal: controller.signal,
     })
+    gotResponse = true
     if (res.status === 403) {
       const errText = await res.text().catch(() => '')
       if (isLobsteraiAccountRestricted(403, errText)) {
@@ -702,6 +723,9 @@ async function chat(credential: ProviderCredential, request: ChatRequest): Promi
       message: `LobsterAI 请求失败（网络层）：${error instanceof Error ? error.message : String(error)}`,
       retryable: true,
     })
+  } finally {
+    clearTimeout(timer)
+    if (!gotResponse) request.signal.removeEventListener('abort', onClientAbort)
   }
 }
 
@@ -923,8 +947,10 @@ async function balance(credential: ProviderCredential, signal: AbortSignal): Pro
   }
 
   const packages: Array<{ name: string; amount: number; expiry: number }> = []
+  const now = Date.now()
   let earliestExpiry = 0
   let expiring = 0
+  let expiredFilteredSum = 0
   const items = envelope.data.creditItems
   if (Array.isArray(items)) {
     for (const item of items) {
@@ -940,7 +966,12 @@ async function balance(credential: ProviderCredential, signal: AbortSignal): Pro
         ? Date.parse(expiresAt.replace(' ', 'T'))
         : Number.NaN
       const expiry = Number.isFinite(parsedExpiry) ? parsedExpiry : 0
-      if (expiry > 0) {
+      // 过滤已过期的积分包，并同步记入 expiredFilteredSum 以便从服务端未清理的 total 中扣减。
+      if (expiry > 0 && expiry <= now) {
+        if (remaining > 0) expiredFilteredSum += remaining
+        continue
+      }
+      if (expiry > now) {
         if (earliestExpiry === 0 || expiry < earliestExpiry) earliestExpiry = expiry
         // 「即将过期」的定义沿用项目的 1 天口径之外不另设阈值：这里如实汇总
         // **所有**已知到期时间下的余额（调用方按需再筛）。
@@ -958,8 +989,9 @@ async function balance(credential: ProviderCredential, signal: AbortSignal): Pro
 
   // 负数一律 clamp 到 0（`lobsterai-credits.ts:390-392`）：服务端在超额扣费/
   // 计量回滚等异常下可能下发负值，原样透出会让卡片显示「-12.5 积分」。
-  const total = Math.max(0, readNumber(envelope.data, 'totalCreditsRemaining'))
-  if (total === 0 && packages.length === 0) {
+  const rawTotal = Math.max(0, readNumber(envelope.data, 'totalCreditsRemaining'))
+  const total = Math.max(0, rawTotal - expiredFilteredSum)
+  if (rawTotal === 0 && packages.length === 0) {
     throw new ProviderError({
       provider: 'lobsterai',
       message: 'LobsterAI 积分查询失败：响应既没有 totalCreditsRemaining 也没有 creditItems 明细',

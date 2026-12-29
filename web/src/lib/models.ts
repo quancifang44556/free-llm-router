@@ -57,15 +57,21 @@ export function useModelCatalog(enabled = true) {
     queryKey: ['models'],
     enabled,
     queryFn: async ({ signal }): Promise<ModelCatalog> => {
-      const [remote, builtin] = await Promise.all([
+      const [remoteRes, builtinRes] = await Promise.allSettled([
         api<{
           data?: GatewayModel[]
           disabledCount?: number
           errors?: { provider: string; error: string }[]
-        }>('/v1/models', { signal }).catch(() => undefined),
-        api<{ data?: BuiltinModel[] }>('/admin/models/builtin', { signal }).catch(() => undefined),
+        }>('/v1/models', { signal }),
+        api<{ data?: BuiltinModel[] }>('/admin/models/builtin', { signal }),
       ])
       signal.throwIfAborted()
+      const remote = remoteRes.status === 'fulfilled' ? remoteRes.value : undefined
+      const builtin = builtinRes.status === 'fulfilled' ? builtinRes.value : undefined
+      // 两个来源都失败时必须抛错，避免把失败当成空目录缓存为成功态
+      if (remoteRes.status === 'rejected' && builtinRes.status === 'rejected') {
+        throw remoteRes.reason ?? builtinRes.reason ?? new Error('无法拉取模型目录')
+      }
       const live = remote?.data ?? []
       // 只有聚合条目 = 没有任何上游真正返回模型（账号未就绪或上游不可达）
       const real = live.filter((m) => !isAggregate(m.id))
@@ -236,7 +242,7 @@ export function useModelCostEstimates(enabled = true) {
   return useQuery({
     queryKey: ['model-cost-estimates'],
     enabled,
-    queryFn: () => api<ModelCostEstimatesResp>('/admin/models/cost-estimates').catch(() => undefined),
+    queryFn: ({ signal }) => api<ModelCostEstimatesResp>('/admin/models/cost-estimates', { signal }),
     staleTime: 120_000,
   })
 }

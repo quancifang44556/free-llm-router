@@ -855,10 +855,16 @@ export function buildDoubaoWorkHeaders(
     || parseCookieString(credential.accessToken)['passport_csrf_token_default']
     || ''
 
+  let cookieHeader = credential.accessToken
+  const extraTtwid = credential.extras?.['ttwid']?.trim() ?? ''
+  if (extraTtwid && !/[\r\n;]/.test(extraTtwid) && !/(?:^|;\s*)ttwid\s*=/.test(cookieHeader)) {
+    cookieHeader = cookieHeader.trim() !== '' ? `${cookieHeader.trim()}; ttwid=${extraTtwid}` : `ttwid=${extraTtwid}`
+  }
+
   const headers: Record<string, string> = {
     Accept: options.accept ?? (options.stream ? 'text/event-stream' : 'application/json, text/plain, */*'),
     'Content-Type': 'application/json',
-    Cookie: credential.accessToken,
+    Cookie: cookieHeader,
     Origin: DOUBAOWORK_BASE_URL,
     Referer: `${DOUBAOWORK_BASE_URL}/chat/`,
     'User-Agent': ua,
@@ -3188,6 +3194,7 @@ function collectQuotaWindows(
   root: Record<string, unknown> | undefined,
   packages: Array<{ name: string; amount: number; expiry: number }>,
   seen: Set<string>,
+  now = Date.now(),
 ): { totalRemain: number; expiringRemain: number; earliestExpiry: number; matchedEntries: number } {
   let totalRemain = 0
   let expiringRemain = 0
@@ -3219,6 +3226,8 @@ function collectQuotaWindows(
     const parsed = resolveWindowRemain(w)
     if (!parsed) return
     const expiry = normalizeEpochMs(w['end_time'] ?? w['expire_time'] ?? w['reset_time'])
+    // 过滤已过期的窗口额度，避免死包虚增可用余额。
+    if (expiry > 0 && expiry <= now) return
     const dedupeKey = `${secKey}|${groupName}|${w['window_type'] ?? idx}|${parsed.total ?? ''}|${parsed.used ?? ''}|${parsed.remain}|${expiry}`
     if (seen.has(dedupeKey)) return
     seen.add(dedupeKey)
@@ -3313,19 +3322,20 @@ export async function balance(
     })
   }
 
+  const now = Date.now()
   const packages: Array<{ name: string; amount: number; expiry: number }> = []
   const seen = new Set<string>()
   let total = 0
   let expiring = 0
   let earliestExpiry = 0
 
-  const accSummary = collectQuotaWindows(summary, packages, seen)
+  const accSummary = collectQuotaWindows(summary, packages, seen, now)
   total += accSummary.totalRemain
   expiring += accSummary.expiringRemain
   earliestExpiry = accSummary.earliestExpiry
 
   // 始终合并 overview 窗口额度（通过 seen 去重），防止 summary 仅含活动额度时漏采订阅额度
-  const accOverview = collectQuotaWindows(overview, packages, seen)
+  const accOverview = collectQuotaWindows(overview, packages, seen, now)
   total += accOverview.totalRemain
   expiring += accOverview.expiringRemain
   if (accOverview.earliestExpiry > 0 && (earliestExpiry === 0 || accOverview.earliestExpiry < earliestExpiry)) {
@@ -3342,10 +3352,11 @@ export async function balance(
       ? (overviewData['current_subscription'] as Record<string, unknown>)
       : undefined
   const subEnd = normalizeEpochMs(currentSub?.['end_time'] ?? currentSub?.['expire_time'])
-  if (subEnd > 0 && (earliestExpiry === 0 || subEnd < earliestExpiry)) {
+  const subExpired = subEnd > 0 && subEnd <= now
+  if (!subExpired && subEnd > 0 && (earliestExpiry === 0 || subEnd < earliestExpiry)) {
     earliestExpiry = subEnd
   }
-  if (currentSub && !packages.some((p) => p.name.includes('订阅'))) {
+  if (currentSub && !subExpired && !packages.some((p) => p.name.includes('订阅'))) {
     const subQuota = resolveWindowRemain(currentSub)
     if (subQuota) {
       const subName = pickString(currentSub, 'plan_name', 'name', 'title') || '订阅额度'
@@ -3386,6 +3397,7 @@ export async function balance(
       ?? asNonNegativeNumber(card['balance'])
     if (remain === undefined) continue
     const cardExpiry = normalizeEpochMs(card['expire_time'] ?? card['end_time'])
+    if (cardExpiry > 0 && cardExpiry <= now) continue
     const labelPrefix = pickString(card, 'source_display_text') || '体验次数卡'
     const cardKey = pickString(card, 'card_key') || '额度卡'
     packages.push({

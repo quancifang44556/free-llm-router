@@ -335,7 +335,8 @@ async function fetchPortalWallet(
     throw new ProviderError({
       provider: BAILUCODE_PROVIDER_ID,
       httpStatus: 403,
-      retryable: true,
+      retryable: false,
+      kind: 'channel_blocked',
       message: CLOUDFLARE_HINT,
     })
   }
@@ -420,7 +421,8 @@ export async function listModels(credential: ProviderCredential, signal: AbortSi
     throw new ProviderError({
       provider: BAILUCODE_PROVIDER_ID,
       httpStatus: 403,
-      retryable: true,
+      retryable: false,
+      kind: 'channel_blocked',
       message: CLOUDFLARE_HINT,
     })
   }
@@ -527,14 +529,17 @@ export async function chat(credential: ProviderCredential, request: ChatRequest)
       throw new ProviderError({
         provider: BAILUCODE_PROVIDER_ID,
         httpStatus: 403,
-        retryable: true,
+        retryable: false,
+        kind: 'channel_blocked',
         message: CLOUDFLARE_HINT,
       })
     }
+    const isBadReq4xx = res.status >= 400 && res.status < 500 && res.status !== 401 && res.status !== 402 && res.status !== 429
     throw new ProviderError({
       provider: BAILUCODE_PROVIDER_ID,
       httpStatus: res.status,
       retryable: res.status === 429 || res.status === 402 || res.status >= 500,
+      ...(isBadReq4xx ? { kind: 'bad_request' } : {}),
       message: `BAILU 推理失败（HTTP ${res.status}）：${text.trim().slice(0, 240)}`,
     })
   }
@@ -544,7 +549,13 @@ export async function chat(credential: ProviderCredential, request: ChatRequest)
   const ct = (res.headers.get('content-type') ?? '').toLowerCase()
   if (ct.includes('text/html')) {
     await res.body?.cancel().catch(() => {})
-    throw new ProviderError({ provider: BAILUCODE_PROVIDER_ID, httpStatus: 502, retryable: true, message: CLOUDFLARE_HINT })
+    throw new ProviderError({
+      provider: BAILUCODE_PROVIDER_ID,
+      httpStatus: 403,
+      retryable: false,
+      kind: 'channel_blocked',
+      message: CLOUDFLARE_HINT,
+    })
   }
   if (ct.includes('application/json')) {
     const text = await res.text().catch(() => '')

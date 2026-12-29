@@ -2541,7 +2541,7 @@ export function toGeminiProviderBalance(
   }
 
   if (packages.length === 0) {
-    return { total: 0, expiring: 0, earliestExpiry: 0, packages: [] }
+    return { total: 0, expiring: 0, earliestExpiry: 0, unit: 'percent', packages: [] }
   }
 
   const sum = packages.reduce((acc, item) => acc + item.amount, 0)
@@ -2550,6 +2550,7 @@ export function toGeminiProviderBalance(
     // 见函数注释：配额窗口没有「即将过期额度」的语义。
     expiring: 0,
     earliestExpiry,
+    unit: 'percent',
     packages,
   }
 }

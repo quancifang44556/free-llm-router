@@ -41,7 +41,8 @@ import {
 import { CLI_VERSION, INTL_CLI_VERSION, deriveDeviceId, referenceChatHeaders } from '../upstream/headers.js'
 import { deriveIntlConversationId, newTurnRequestId } from '../upstream/conversation.js'
 import { deriveStickySessionKey, extractCallerScope, isGenericCallerUser } from '../providers/conversation.js'
-import { KEEPALIVE_FRAME, wrapContinuationStream } from './continuation.js'
+import { BILLED_PROMPT_TOKENS_FIELD, KEEPALIVE_FRAME, wrapContinuationStream } from './continuation.js'
+import { cancelAfterError, StreamReader } from './sse-core.js'
 import {
   cleanupToolPairing,
   injectBuddyClientExtras,
@@ -97,7 +98,7 @@ import {
 import { ProviderError, snapshotCredentialExtras, splitModelName, type ProviderCredential } from '../providers/types.js'
 import { isCodeArtsAuthFailure, isCodeArtsNeedsReloginError } from '../providers/codearts.js'
 import { isTraeAccessRejected } from '../providers/trae.js'
-import { isRefreshRevokedError, isRefreshUnsureError, type LoginCredential } from '../upstream/auth.js'
+import { isRefreshRevokedError, isRefreshUnsureError, refreshWithSingleflight, type LoginCredential } from '../upstream/auth.js'
 import type { AccountPoolDO, PickResult } from '../pool/AccountPoolDO.js'
 import {
   healthyForFreeModel,
@@ -272,8 +273,8 @@ export function recordLog(
 /** 单次请求最多换号次数（Go 侧 `MaxRotate` 默认 3）。 */
 export const MAX_ROTATE = 3
 
-/** 路由配置「单次请求最大换号重试」的进程内缓存（30 秒），省得每个请求多一次 DO 往返。 */
-let maxRotateCache: { value: number; at: number } | undefined
+/** 路由配置「单次请求最大换号重试」的进程内缓存（30 秒，按 poolNs 隔离），省得每个请求多一次 DO 往返。 */
+let maxRotateCache: { poolNs: unknown; value: number; at: number } | undefined
 const MAX_ROTATE_TTL_MS = 30_000
 
 /** 保存路由配置后调用：本进程立即生效（Workers 其余 isolate 最多 10-30 秒后生效）。 */
@@ -289,8 +290,18 @@ export function resetMaxRotateCache(): void {
  *
  * ⚠️ 读失败**绝不**影响请求本身：回落到默认值。
  */
-export async function maxRotateFor(pool: DurableObjectStub<AccountPoolDO>, now = Date.now()): Promise<number> {
-  if (maxRotateCache !== undefined && now - maxRotateCache.at < MAX_ROTATE_TTL_MS) return maxRotateCache.value
+export async function maxRotateFor(
+  pool: DurableObjectStub<AccountPoolDO>,
+  now = Date.now(),
+  poolNs?: unknown,
+): Promise<number> {
+  if (
+    maxRotateCache !== undefined &&
+    maxRotateCache.poolNs === poolNs &&
+    now - maxRotateCache.at < MAX_ROTATE_TTL_MS
+  ) {
+    return maxRotateCache.value
+  }
   let value = MAX_ROTATE
   try {
     const cfg = await pool.getRoutingConfig()
@@ -300,7 +311,7 @@ export async function maxRotateFor(pool: DurableObjectStub<AccountPoolDO>, now =
   } catch {
     // 回落默认值
   }
-  maxRotateCache = { value, at: now }
+  maxRotateCache = { poolNs, value, at: now }
   return value
 }
 
@@ -489,6 +500,7 @@ const CHANNEL_BLOCK_RE = new RegExp(
 const delayed500RefreshDedup = new Map<string, number>()
 const DELAYED_500_REFRESH_DEDUP_MS = 5 * 60 * 1000
 const DELAYED_500_REFRESH_WAIT_MS = 60 * 1000
+const DELAYED_500_REFRESH_DEDUP_MAX = 1024
 
 function scheduleDelayed500Refresh(params: {
   uid: string
@@ -509,6 +521,16 @@ function scheduleDelayed500Refresh(params: {
   const now = Date.now()
   const prev = delayed500RefreshDedup.get(uid) ?? 0
   if (now - prev < DELAYED_500_REFRESH_DEDUP_MS) return
+  if (delayed500RefreshDedup.size >= DELAYED_500_REFRESH_DEDUP_MAX) {
+    for (const [k, at] of delayed500RefreshDedup) {
+      if (now - at >= DELAYED_500_REFRESH_DEDUP_MS) delayed500RefreshDedup.delete(k)
+    }
+    while (delayed500RefreshDedup.size >= DELAYED_500_REFRESH_DEDUP_MAX) {
+      const oldest = delayed500RefreshDedup.keys().next().value
+      if (oldest === undefined) break
+      delayed500RefreshDedup.delete(oldest)
+    }
+  }
   delayed500RefreshDedup.set(uid, now)
 
   const timer = setTimeout(() => {
@@ -528,7 +550,7 @@ function scheduleDelayed500Refresh(params: {
         }
         const latest = (await pool.getCredential(uid)) as ProviderCredential | undefined
         if (latest === undefined || typeof latest.refreshToken !== 'string' || latest.refreshToken.trim() === '') return
-        const fresh = await provider.refresh(latest, AbortSignal.timeout(30_000))
+        const fresh = await refreshWithSingleflight(provider, uid, latest, AbortSignal.timeout(30_000))
         await pool.putCredential(uid, fresh, Date.now())
         console.log(`[http500-refresh] ${providerId} ${uid} 延迟 60s 后台 OAuth 刷新成功`)
       } catch (err) {
@@ -1718,7 +1740,7 @@ export async function handleChatCompletions(
   let conversationId = ''
   let conversationIdOwner = ''
   const pinnedHeader = requestedAccount(request)
-  const maxRotate = await maxRotateFor(pool)
+  const maxRotate = await maxRotateFor(pool, Date.now(), env.ACCOUNT_POOL)
 
   /**
    * 本 provider 在当前 realm 有多少个**可参与轮换**的账号（循环外探一次）。
@@ -2570,7 +2592,7 @@ export async function handleChatCompletions(
           const record = {
             at: Date.now(),
             uid: candidate.uid,
-            model,
+            model: `buddy/${model}`,
             input: usage?.input ?? 0,
             output: usage?.output ?? 0,
             ok: true,
@@ -2731,11 +2753,17 @@ export function streamResponse(
       ? options.keepaliveIntervalMs
       : SSE_IDLE_KEEPALIVE_INTERVAL_MS
 
+  let activeReader: StreamReader | undefined
+  let cancelled = false
+  let streamClosed = false
+  let keepaliveTimer: ReturnType<typeof setInterval> | undefined
+
   const stream = new ReadableStream<Uint8Array>({
     async start(controller) {
       const encoder = new TextEncoder()
       const decoder = new TextDecoder()
-      const reader = effectiveUpstreamBody.getReader()
+      const reader = new StreamReader(effectiveUpstreamBody)
+      activeReader = reader
       let buffer = ''
       let sawChunk = false
       let sawDone = false
@@ -2745,6 +2773,7 @@ export function streamResponse(
       let frameSeq = 0
       // 是否已在流内检出错误帧（检出后立刻终止整条流，见下方 break）。
       let errorDetected = false
+      let errorReason: unknown = 'upstream_error'
       // ⚠️ **有状态**转换器：首帧判断一次，之后全程沿用该决定。
       //
       // 逐帧扫描整帧字符串**必然超预算**（实测 8000 帧的单次 `includes`
@@ -2756,19 +2785,19 @@ export function streamResponse(
       let usage: { input: number; output: number } | undefined
       /** 本次消耗的积分（上游 `usage.credit`；未知时 `undefined`，**不得当成 0**）。 */
       let usageCredit: number | undefined
-      let streamClosed = false
       let lastDownstreamWriteAt = streamStartedAt
 
       /** 写入下游并刷新「最近一次有字节发出」的时间（心跳判据用）。 */
       const write = (text: string): void => {
+        if (cancelled) return
         controller.enqueue(encoder.encode(text))
         lastDownstreamWriteAt = Date.now()
       }
 
       // 上游静默超过 keepaliveIntervalMs 时补发 `: keepalive\n\n` 注释帧。
       // 注释帧不改变 SSE 语义，只保证连接上持续有字节流动。
-      const keepaliveTimer = setInterval(() => {
-        if (streamClosed || errorDetected || hooks.clientGone?.()) return
+      keepaliveTimer = setInterval(() => {
+        if (streamClosed || cancelled || errorDetected || hooks.clientGone?.()) return
         if (Date.now() - lastDownstreamWriteAt < keepaliveIntervalMs) return
         try {
           write(KEEPALIVE_FRAME)
@@ -2780,7 +2809,7 @@ export function streamResponse(
       try {
         for (;;) {
           const { done, value } = await reader.read()
-          if (done) break
+          if (done || cancelled) break
           // ⚠️ `{stream:true}` 必需：多字节字符可能跨 chunk，否则解码出乱码
           buffer += decoder.decode(value, { stream: true })
 
@@ -2822,25 +2851,44 @@ export function streamResponse(
                   // 后续正常帧照发」时，客户端会**同时**收到 error 帧与 choices 帧，
                   // 违反 OpenAI SSE 语义（客户端行为未定义：可能既报错又渲染内容）。
                   errorDetected = true
+                  errorReason = errMsg
                   break
                 }
               }
               sawChunk = true
+              let outboundData = frame.data
               // 只在字面量含 usage 时才解析（省 CPU）
               if (mayHaveUsage(frame.data)) {
                 try {
                   const parsed = JSON.parse(frame.data) as {
-                    usage?: {
-                      prompt_tokens?: number
-                      completion_tokens?: number
-                      credit?: number
-                      credits?: number
-                    } | null
+                    usage?: Record<string, unknown> | null
                   }
                   const u = parsed.usage
-                  if (u !== undefined && u !== null) {
-                    if (typeof u.prompt_tokens === 'number') {
-                      usage = { input: u.prompt_tokens, output: u.completion_tokens ?? 0 }
+                  if (u !== undefined && u !== null && typeof u === 'object') {
+                    const billedPrompt = u[BILLED_PROMPT_TOKENS_FIELD]
+                    const hasBilledPrompt =
+                      typeof billedPrompt === 'number' && Number.isFinite(billedPrompt)
+                    if (hasBilledPrompt) {
+                      delete u[BILLED_PROMPT_TOKENS_FIELD]
+                      outboundData = JSON.stringify(parsed)
+                    }
+                    const promptRaw =
+                      typeof u.prompt_tokens === 'number'
+                        ? u.prompt_tokens
+                        : typeof u.input_tokens === 'number'
+                          ? u.input_tokens
+                          : undefined
+                    const completionRaw =
+                      typeof u.completion_tokens === 'number'
+                        ? u.completion_tokens
+                        : typeof u.output_tokens === 'number'
+                          ? u.output_tokens
+                          : undefined
+                    if (hasBilledPrompt || promptRaw !== undefined || completionRaw !== undefined) {
+                      usage = {
+                        input: hasBilledPrompt ? billedPrompt : (promptRaw ?? 0),
+                        output: completionRaw ?? 0,
+                      }
                     }
                     const rawC = u.credit ?? u.credits
                     if (typeof rawC === 'number' && Number.isFinite(rawC)) {
@@ -2851,24 +2899,29 @@ export function streamResponse(
                   // usage 解析失败不影响转发
                 }
               }
-              const translated = translator.translate(frame.data)
+              const translated = translator.translate(outboundData)
               if (translated !== '') write(translated)
             } else if (frame.kind === 'error') {
               // ⚠️ 非预期形状必须让客户端看到（不静默丢）。
               // 错误帧是**终态**：不再继续读上游，也不补 finish / usage / [DONE]
               // （OpenAI SSE 里 error 之后的内容一律没有语义）。
-              write(errorFrame(frame.error ?? '非预期帧'))
+              const errMsg = frame.error ?? '非预期帧'
+              write(errorFrame(errMsg))
               errorDetected = true
+              errorReason = errMsg
               break
             }
             nl = buffer.indexOf('\n', start)
           }
-          // 检出错误帧：终止整条流，不再继续读取上游（避免 error 帧与内容帧混发）。
-          if (errorDetected) break
+          // 检出错误帧：主动取消上游流并终止读取（避免连接泄漏与 error 帧后混发内容帧）。
+          if (errorDetected) {
+            await cancelAfterError(reader, errorReason)
+            break
+          }
           buffer = start > 0 ? buffer.slice(start) : buffer
         }
 
-        if (!errorDetected && !sawDone && !hooks.clientGone?.()) {
+        if (!errorDetected && !cancelled && !sawDone && !hooks.clientGone?.()) {
           const pending = translator.flush()
           if (pending !== '') {
             sawChunk = true
@@ -2879,7 +2932,7 @@ export function streamResponse(
         }
         // 流结束但从未产生内容 → 明确报「疑似截断」，而不是假装模型没话说
         // ⚠️ 已检出错误帧时不重复报：错误已发过，再补一条会污染客户端判断。
-        if (!errorDetected && !sawChunk && !sawDone) {
+        if (!errorDetected && !cancelled && !sawChunk && !sawDone) {
           const msg = '上游流在产生任何内容前结束（疑似被截断）'
           if (!hooks.clientGone?.()) {
             hooks.onError(msg)
@@ -2888,7 +2941,7 @@ export function streamResponse(
             } catch {}
           }
         }
-        if (!errorDetected && !sawDone && !hooks.clientGone?.()) {
+        if (!errorDetected && !cancelled && !sawDone && !hooks.clientGone?.()) {
           try {
             write(doneFrame())
           } catch {}
@@ -2898,18 +2951,19 @@ export function streamResponse(
         // 之前只靠外部 curl 观察，无法区分「Worker 掐断」与「客户端断开」，
         // 导致我连续几轮都在错误的方向上优化（详见 AGENTS.md）。
         console.log(
-          `[stream] end reason=${sawDone ? 'done' : 'upstream-eof'} frames=${frameSeq}` +
+          `[stream] end reason=${sawDone ? 'done' : cancelled ? 'cancelled' : 'upstream-eof'} frames=${frameSeq}` +
             ` bytes=${sawChunk ? 'has-content' : 'empty'} ms=${Date.now() - streamStartedAt}`,
         )
         if (!errorDetected && (sawChunk || sawDone)) {
           hooks.onFinish?.(usage, usageCredit)
         }
       } catch (error) {
+        await cancelAfterError(reader, error)
         const msg = `流传输中断：${error instanceof Error ? error.message : String(error)}`
         // ⚠️ 关键诊断：**这里是「客户端断开」与「上游中断」的分界**。
         // `request.signal.aborted` 为真 ⇒ **客户端**断了（我们的流被取消）；
         // 否则是**上游**的连接掉了。两者的处置完全不同，此前无法区分。
-        const clientGone = hooks.clientGone?.() === true
+        const clientGone = cancelled || hooks.clientGone?.() === true
         console.log(
           `[stream] aborted clientGone=${clientGone} frames=${frameSeq}` +
             ` ms=${Date.now() - streamStartedAt} err=${msg.slice(0, 160)}`,
@@ -2927,14 +2981,31 @@ export function streamResponse(
         }
       } finally {
         streamClosed = true
-        clearInterval(keepaliveTimer)
-        try {
-          reader.releaseLock()
-        } catch {
-          // 忽略
+        activeReader = undefined
+        if (keepaliveTimer !== undefined) {
+          clearInterval(keepaliveTimer)
+          keepaliveTimer = undefined
         }
-        controller.close()
+        if (!cancelled) {
+          try {
+            controller.close()
+          } catch {
+            // 流已关闭或被下游取消时忽略
+          }
+        }
       }
+    },
+    cancel(reason) {
+      cancelled = true
+      streamClosed = true
+      if (keepaliveTimer !== undefined) {
+        clearInterval(keepaliveTimer)
+        keepaliveTimer = undefined
+      }
+      if (activeReader !== undefined) {
+        return activeReader.cancel(reason)
+      }
+      return effectiveUpstreamBody.cancel(reason)
     },
   })
 
@@ -3059,80 +3130,90 @@ async function peekStreamForError(body: ReadableStream<Uint8Array>): Promise<{
     return { complete: false }
   }
 
-  for (;;) {
-    const { done, value } = await reader.read()
-    if (done) {
-      text += decoder.decode()
-      if (prefixChunks.length === 0) {
-        reader.releaseLock()
-        return { stream: emptyStream() }
+  try {
+    for (;;) {
+      const { done, value } = await reader.read()
+      if (done) {
+        text += decoder.decode()
+        if (prefixChunks.length === 0) {
+          reader.releaseLock()
+          return { stream: emptyStream() }
+        }
+        if (candidate === 'json') {
+          const detected = detectJsonError(text)
+          if (detected !== undefined) return await errorResult(detected.error, detected.cleanJson)
+        } else if (candidate === 'sse' && lineStart < text.length) {
+          // ⚠️ 只喂**第一行**给 detectSseLine：`text.slice(lineStart)` 可能含多个
+          // `data:` 帧（预读缓冲跨过帧边界就 EOF）。整段喂进去时，parseSseLine 会
+          // `slice(5)` 得到 `{...}\ndata: {...}` —— 不以 `{` 开头 ⇒ 被判成
+          // 「非预期的 SSE 数据帧」错误 ⇒ 一条**完全正常**的流在结束边界被误拦成 502。
+          const rest = text.slice(lineStart)
+          const nlIdx = rest.indexOf('\n')
+          const firstLine = nlIdx >= 0 ? rest.slice(0, nlIdx) : rest
+          const detected = await detectSseLine(firstLine)
+          if (detected.error !== undefined) return await errorResult(detected.error, detected.cleanJson)
+        }
+        return { stream: replay() }
       }
+      if (value === undefined) continue
+      prefixChunks.push(value)
+      prefixBytes += value.byteLength
+      text += decoder.decode(value, { stream: true })
+
+      if (candidate === 'unknown') {
+        const leading = text.trimStart()
+        if (leading === '') continue
+        if (leading.startsWith('{')) {
+          candidate = 'json'
+        } else if (
+          'data:'.startsWith(leading)
+          || leading.startsWith('data:')
+          || leading.startsWith(':')
+          || leading.startsWith('event:')
+          || leading.startsWith('id:')
+          || leading.startsWith('retry:')
+        ) {
+          candidate = 'sse'
+        } else {
+          candidate = 'plain'
+        }
+      }
+
+      if (candidate === 'plain') return { stream: replay() }
+
       if (candidate === 'json') {
         const detected = detectJsonError(text)
         if (detected !== undefined) return await errorResult(detected.error, detected.cleanJson)
-      } else if (candidate === 'sse' && lineStart < text.length) {
-        // ⚠️ 只喂**第一行**给 detectSseLine：`text.slice(lineStart)` 可能含多个
-        // `data:` 帧（预读缓冲跨过帧边界就 EOF）。整段喂进去时，parseSseLine 会
-        // `slice(5)` 得到 `{...}\ndata: {...}` —— 不以 `{` 开头 ⇒ 被判成
-        // 「非预期的 SSE 数据帧」错误 ⇒ 一条**完全正常**的流在结束边界被误拦成 502。
-        const rest = text.slice(lineStart)
-        const nlIdx = rest.indexOf('\n')
-        const firstLine = nlIdx >= 0 ? rest.slice(0, nlIdx) : rest
-        const detected = await detectSseLine(firstLine)
-        if (detected.error !== undefined) return await errorResult(detected.error, detected.cleanJson)
-      }
-      return { stream: replay() }
-    }
-    if (value === undefined) continue
-    prefixChunks.push(value)
-    prefixBytes += value.byteLength
-    text += decoder.decode(value, { stream: true })
-
-    if (candidate === 'unknown') {
-      const leading = text.trimStart()
-      if (leading === '') continue
-      if (leading.startsWith('{')) {
-        candidate = 'json'
-      } else if (
-        'data:'.startsWith(leading)
-        || leading.startsWith('data:')
-        || leading.startsWith(':')
-        || leading.startsWith('event:')
-        || leading.startsWith('id:')
-        || leading.startsWith('retry:')
-      ) {
-        candidate = 'sse'
-      } else {
-        candidate = 'plain'
-      }
-    }
-
-    if (candidate === 'plain') return { stream: replay() }
-
-    if (candidate === 'json') {
-      const detected = detectJsonError(text)
-      if (detected !== undefined) return await errorResult(detected.error, detected.cleanJson)
-      // 完整 JSON 且不是错误帧时，直接交给既有响应转换路径。
-      if (text.trimEnd().endsWith('}')) {
-        try {
-          JSON.parse(text.trim())
-          return { stream: replay() }
-        } catch {
-          // 仍可能是被拆包的 JSON，继续等下一块。
+        // 完整 JSON 且不是错误帧时，直接交给既有响应转换路径。
+        if (text.trimEnd().endsWith('}')) {
+          try {
+            JSON.parse(text.trim())
+            return { stream: replay() }
+          } catch {
+            // 仍可能是被拆包的 JSON，继续等下一块。
+          }
+        }
+      } else if (candidate === 'sse') {
+        let newline = text.indexOf('\n', lineStart)
+        while (newline >= 0) {
+          const detected = await detectSseLine(text.slice(lineStart, newline))
+          lineStart = newline + 1
+          if (detected.error !== undefined) return await errorResult(detected.error, detected.cleanJson)
+          if (detected.complete) return { stream: replay() }
+          newline = text.indexOf('\n', lineStart)
         }
       }
-    } else if (candidate === 'sse') {
-      let newline = text.indexOf('\n', lineStart)
-      while (newline >= 0) {
-        const detected = await detectSseLine(text.slice(lineStart, newline))
-        lineStart = newline + 1
-        if (detected.error !== undefined) return await errorResult(detected.error, detected.cleanJson)
-        if (detected.complete) return { stream: replay() }
-        newline = text.indexOf('\n', lineStart)
-      }
-    }
 
-    if (prefixBytes >= maxPeekBytes) return { stream: replay() }
+      if (prefixBytes >= maxPeekBytes) return { stream: replay() }
+    }
+  } catch (err) {
+    await cancelAfterError(reader, err)
+    try {
+      reader.releaseLock()
+    } catch {
+      // 忽略
+    }
+    throw err
   }
 }
 
@@ -3287,7 +3368,7 @@ export async function handleProviderChat(input: {
   const pinnedHeader = requestedAccount(request)
   /** 是否被「只用指定账号」挡住（挡住时不做跨渠道容灾 —— 用户要的就是这个号）。 */
   let pinBlocked = false
-  const maxRotate = await maxRotateFor(env.ACCOUNT_POOL.get(env.ACCOUNT_POOL.idFromName('cn')))
+  const maxRotate = await maxRotateFor(env.ACCOUNT_POOL.get(env.ACCOUNT_POOL.idFromName('cn')), Date.now(), env.ACCOUNT_POOL)
 
   /**
    * ⚠️ **provider 路径也要延迟记账**（2026-10-21 修，我自己上一次只修了一半）。
@@ -3601,7 +3682,7 @@ export async function handleProviderChat(input: {
         }
         try {
           refreshed = true
-          const fresh = await provider.refresh(activeCredential, AbortSignal.timeout(30_000))
+          const fresh = await refreshWithSingleflight(provider, picked.uid, activeCredential, AbortSignal.timeout(30_000))
           await pool.putCredential(picked.uid, fresh, Date.now())
           console.warn(`[refresh] ${providerId} 续期成功（catch 分支），已回写凭据`)
           await throttleUpstream(picked.uid, undefined, undefined, providerId,
@@ -4022,7 +4103,7 @@ export async function handleProviderChat(input: {
         }
         try {
           refreshed = true
-          const fresh = await provider.refresh(credential, AbortSignal.timeout(30_000))
+          const fresh = await refreshWithSingleflight(provider, picked.uid, credential, AbortSignal.timeout(30_000))
           await pool.putCredential(picked.uid, fresh, Date.now())
           // ⚠️ 重放请求（用新凭据）。这里直接用 continue 会重新选号，
           // 但我们要的是**同一个号**换新令牌重试 —— 故显式再发一次。
@@ -4852,6 +4933,26 @@ export function isAuthLikeFailure(status: number, detail: string): boolean {
  * 这是**非流式的固有代价**（客户端要的就是「等完整结果」），
  * 且等待网络 I/O **不计入 CPU 预算**（AGENTS.md §8.2.2 第 2 条）。
  */
+/** 非流式聚合上游 SSE 流的字节上限（32 MiB），超限主动取消上游流并返回 502。 */
+const NON_STREAMING_MAX_BYTES = 32 * 1024 * 1024
+
+async function readNonStreamingBody(reader: ReadableStreamDefaultReader<Uint8Array>): Promise<string | null> {
+  const decoder = new TextDecoder()
+  let raw = ''
+  let totalBytes = 0
+  for (;;) {
+    const { done, value } = await reader.read()
+    if (done) break
+    totalBytes += value.byteLength
+    if (totalBytes > NON_STREAMING_MAX_BYTES) {
+      await reader.cancel('non-streaming SSE body exceeded 32 MiB limit').catch(() => {})
+      return null
+    }
+    raw += decoder.decode(value, { stream: true })
+  }
+  return raw + decoder.decode()
+}
+
 async function nonStreamingResponse(
   upstreamBody: ReadableStream<Uint8Array>,
   model: string,
@@ -4871,7 +4972,6 @@ async function nonStreamingResponse(
   inboundHookContext?: InboundHookContext,
 ): Promise<Response> {
   const reader = upstreamBody.getReader()
-  const decoder = new TextDecoder()
   let raw = ''
   /**
    * 🔴 **读体失败必须被翻译成上游错误，不能让它穿透成 500。**
@@ -4893,11 +4993,9 @@ async function nonStreamingResponse(
    * 同一条出口），并调用 `hooks.onError` 让它参与记账/换号。
    */
   try {
-    for (;;) {
-      const { done, value } = await reader.read()
-      if (done) break
-      raw += decoder.decode(value, { stream: true })
-    }
+    const bodyText = await readNonStreamingBody(reader)
+    if (bodyText === null) return jsonError(502, '上游非流式响应体超过 32 MiB 上限', 'upstream_error')
+    raw = bodyText
   } catch (error) {
     const detail = error instanceof Error ? error.message : String(error)
     // ## 🔴 必须区分「客户端断开」与「上游失败」
@@ -5087,13 +5185,32 @@ async function nonStreamingResponse(
   hooks.onFirstChunk()
   // 统一处理链非流式 Inbound Hooks（仅在确认非空且无错误帧后执行，含 think-tags 与纯观测 swap-detect）
   runNonStreamingHooks(completion, raw, inboundHookContext)
-  const usage = completion.usage as { prompt_tokens?: number; completion_tokens?: number; credit?: unknown; credits?: unknown } | undefined
+  const usage = completion.usage as Record<string, unknown> | undefined
+  let billedPrompt: number | undefined
+  if (usage !== undefined && typeof usage === 'object') {
+    const rawBilled = usage[BILLED_PROMPT_TOKENS_FIELD]
+    if (typeof rawBilled === 'number' && Number.isFinite(rawBilled)) {
+      billedPrompt = rawBilled
+      delete usage[BILLED_PROMPT_TOKENS_FIELD]
+    }
+  }
   const rawCredit = usage?.credit ?? usage?.credits
   const credit = typeof rawCredit === 'number' && Number.isFinite(rawCredit) ? rawCredit : undefined
+  const promptVal =
+    billedPrompt ??
+    (typeof usage?.prompt_tokens === 'number'
+      ? usage.prompt_tokens
+      : typeof usage?.input_tokens === 'number'
+        ? usage.input_tokens
+        : 0)
+  const completionVal =
+    typeof usage?.completion_tokens === 'number'
+      ? usage.completion_tokens
+      : typeof usage?.output_tokens === 'number'
+        ? usage.output_tokens
+        : 0
   hooks.onFinish?.(
-    usage === undefined
-      ? undefined
-      : { input: usage.prompt_tokens ?? 0, output: usage.completion_tokens ?? 0 },
+    usage === undefined ? undefined : { input: promptVal, output: completionVal },
     credit,
   )
   return new Response(JSON.stringify(completion), {

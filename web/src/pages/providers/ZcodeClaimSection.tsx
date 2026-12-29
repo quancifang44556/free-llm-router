@@ -269,7 +269,7 @@ export function ZcodeClaimSection({ accounts }: { accounts: Account[] }) {
           <div className="mt-3">
             <select
               aria-label="选择要查询的 ZCode 账号"
-              className="border-input bg-background text-foreground h-8 w-full min-w-0 rounded-md border px-2.5 text-xs outline-none focus-visible:ring-2 focus-visible:ring-ring/40"
+              className="border-input bg-background text-foreground h-8 w-full min-w-0 rounded-md border px-2.5 text-base outline-none focus-visible:ring-2 focus-visible:ring-ring/40 sm:text-xs"
               value={selected.uid}
               onChange={(e) => {
                 setSelectedUid(e.target.value)

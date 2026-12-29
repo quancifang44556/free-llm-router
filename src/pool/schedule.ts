@@ -14,6 +14,7 @@
  */
 
 import type { AccountState } from './state.js'
+import { resolveEffectiveCredits } from './expiry.js'
 
 /** 全部受支持的账号池选号策略。 */
 export type RoutingStrategy = 'expiry' | 'roundrobin' | 'random' | 'pace' | 'ceiling'
@@ -70,18 +71,10 @@ export function computeAccountPace(
 }
 
 function paceMetrics(state: AccountState, now: number, safeWindow: number): PaceMetrics {
-  const expiringCredits =
-    typeof state.creditsExpiring === 'number' && Number.isFinite(state.creditsExpiring)
-      ? Math.max(0, state.creditsExpiring)
-      : 0
-  const totalCredits =
-    typeof state.credits === 'number' && Number.isFinite(state.credits)
-      ? Math.max(0, state.credits)
-      : 0
-  const earliestExpiry =
-    typeof state.creditsEarliestExpiry === 'number' && Number.isFinite(state.creditsEarliestExpiry)
-      ? state.creditsEarliestExpiry
-      : 0
+  const eff = resolveEffectiveCredits(state, now)
+  const expiringCredits = eff.expiring
+  const totalCredits = eff.credits
+  const earliestExpiry = eff.earliestExpiry
 
   const hasExpiring = expiringCredits > 0 && earliestExpiry > now
   if (hasExpiring) {
@@ -123,26 +116,32 @@ export interface CeilingMetrics {
 }
 
 /**
- * 基于账号余额采样史与当前余额计算消耗占比（纯函数）。
+ * 基于账号余额周期峰值与实时有效余额计算消耗占比（纯函数）。
  *
- * 峰值取 `max(currentCredits, ...samples.credits)`：
- * - 当采样峰值 1000、当前剩余 150 ⇒ `usedPct = 85%`；
+ * - 优先以 `state.ceilingPeakCredits` 为权威周期峰值（不随 6 条采样窗口滚动失忆）；
+ * - 仅在 `ceilingPeakCredits === undefined` 时回退扫描 `samples` 取最大值；
  * - 若尚无下降基线（如新账号首次采样或刚充值）⇒ `usedPct = 0%`，不误伤降级。
  */
-export function computeAccountUsedPct(state: AccountState): CeilingMetrics {
-  const current = typeof state.credits === 'number' && Number.isFinite(state.credits) ? Math.max(0, state.credits) : 0
-  const ceilingPeak =
+export function computeAccountUsedPct(state: AccountState, now?: number): CeilingMetrics {
+  const current =
+    now !== undefined
+      ? resolveEffectiveCredits(state, now).credits
+      : typeof state.credits === 'number' && Number.isFinite(state.credits)
+        ? Math.max(0, state.credits)
+        : 0
+  const hasExplicitPeak =
     typeof state.ceilingPeakCredits === 'number' &&
     Number.isFinite(state.ceilingPeakCredits) &&
-    state.ceilingPeakCredits > 0
-      ? state.ceilingPeakCredits
-      : 0
-  let peak = Math.max(current, ceilingPeak)
-  let hasSample = ceilingPeak > 0
-  if (Array.isArray(state.samples)) {
+    state.ceilingPeakCredits >= 0
+  let peak = current
+  let hasBaselineSource = false
+  if (hasExplicitPeak) {
+    hasBaselineSource = state.ceilingPeakCredits! > 0
+    if (state.ceilingPeakCredits! > peak) peak = state.ceilingPeakCredits!
+  } else if (Array.isArray(state.samples)) {
     for (const s of state.samples) {
       if (typeof s?.credits === 'number' && Number.isFinite(s.credits) && s.credits >= 0) {
-        hasSample = true
+        hasBaselineSource = true
         if (s.credits > peak) peak = s.credits
       }
     }
@@ -150,7 +149,7 @@ export function computeAccountUsedPct(state: AccountState): CeilingMetrics {
   if (peak <= 0) {
     return { usedPct: 0, peakCredits: 0, hasBaseline: false }
   }
-  if (!hasSample && peak === current) {
+  if (!hasBaselineSource && peak === current) {
     return { usedPct: 0, peakCredits: peak, hasBaseline: false }
   }
   const burned = Math.max(0, peak - current)
@@ -188,22 +187,25 @@ function rank(
   let group = 0
   let priority = 0
   let credits = 0
+  const eff = resolveEffectiveCredits(state, now)
   if (strategy === 'expiry') {
-    const expiring = state.creditsExpiring > 0 && state.creditsEarliestExpiry > now
-    group = expiring ? state.creditsEarliestExpiry : Infinity
-    if (expiring) priority = -state.creditsExpiring
+    const expiring = eff.expiring > 0 && eff.earliestExpiry > now
+    group = expiring ? eff.earliestExpiry : Infinity
+    if (expiring) priority = -eff.expiring
+    else credits = eff.credits
   } else if (strategy === 'pace') {
     const metrics = paceMetrics(state, now, windowHours)
     group = metrics.tier
     priority = -Math.round(metrics.pace * 1_000_000)
   } else if (strategy === 'ceiling') {
-    const { usedPct, hasBaseline } = computeAccountUsedPct(state)
+    const { usedPct, hasBaseline } = computeAccountUsedPct(state, now)
     const over = hasBaseline && usedPct >= limit
-    const balance = Number.isFinite(state.credits) ? state.credits : 0
-    // 空余额排在全部正余额之后。未触顶按 5% 水位桶轮换，触顶后按消耗占比轮换。
+    const balance = eff.credits
+    // 空余额排在全部正余额之后。未触顶按 5% 水位桶轮换，触顶后按消耗占比轮换；
+    // 全池同水位或均已触顶时保留有效余额作为平局决胜键，避免先打穿残血小号。
     group = (balance <= 0 ? 2 : 0) + (over ? 1 : 0)
     priority = over ? Math.round(usedPct * 1_000_000) : Math.floor(usedPct / 5)
-    if (!over) credits = balance
+    credits = balance
   }
   if (reuse === undefined) return { state, group, priority, lastPicked, credits }
   reuse.state = state
@@ -230,9 +232,10 @@ export function rankAccountsByCeiling(
   pool: readonly AccountState[],
   pickedAt: (uid: string) => number,
   ceilingPct = DEFAULT_CEILING_PCT,
+  now = 0,
 ): AccountState[] {
   const limit = sanitizeCeilingPct(ceilingPct)
-  return pool.map((s) => rank(s, pickedAt(s.uid), 'ceiling', 0, 0, limit))
+  return pool.map((s) => rank(s, pickedAt(s.uid), 'ceiling', now, 0, limit))
     .sort(compareRanks).map((item) => item.state)
 }
 
@@ -265,7 +268,7 @@ export function selectScheduledAccount(
         total = 0
       }
       lottery.push(state)
-      total += 1 + Math.max(0, state.credits) / 100
+      total += 1 + Math.max(0, resolveEffectiveCredits(state, now).credits) / 100
     } else {
       scratch = rank(state, lastPicked, strategy, now, hours, limit, scratch)
       if (best === undefined || level < bestTier || compareRanks(scratch, best) < 0) {
@@ -279,7 +282,7 @@ export function selectScheduledAccount(
   if (!lottery) return best?.state
   let roll = Math.random() * total
   for (const state of lottery) {
-    roll -= 1 + Math.max(0, state.credits) / 100
+    roll -= 1 + Math.max(0, resolveEffectiveCredits(state, now).credits) / 100
     if (roll <= 0) return state
   }
   // 浮点累加误差留给最后一个候选。

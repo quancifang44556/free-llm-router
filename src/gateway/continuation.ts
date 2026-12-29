@@ -814,9 +814,39 @@ function sumNestedNumbers(dst: Record<string, unknown>, src: Record<string, unkn
   }
 }
 
+/** 内部跨段累计计费输入 Token 记录（WeakMap 存放，避免污染返回对象的可枚举键）。 */
+const billedPromptTokensMap = new WeakMap<Record<string, unknown>, number>()
+
+/**
+ * 内部 SSE 帧传递跨段累计真实计费输入 Token 的私有字段名。
+ * `streamResponse` 等出口在记账前读取并 `delete` 剥离，绝不泄露给客户端。
+ */
+export const BILLED_PROMPT_TOKENS_FIELD = '_flr_billed_prompt_tokens'
+
+function extractPromptCount(usage: Record<string, unknown>): number {
+  if (typeof usage.prompt_tokens === 'number' && Number.isFinite(usage.prompt_tokens)) {
+    return usage.prompt_tokens
+  }
+  if (typeof usage.input_tokens === 'number' && Number.isFinite(usage.input_tokens)) {
+    return usage.input_tokens
+  }
+  return 0
+}
+
+/** 读取由 {@link mergeSegmentUsage} 跨段累计的真实计费输入 Token。 */
+export function getMergedBilledPromptTokens(usage: Record<string, unknown> | undefined): number | undefined {
+  if (usage === undefined) return undefined
+  const tracked = billedPromptTokensMap.get(usage)
+  if (tracked !== undefined) return tracked
+  const raw = usage[BILLED_PROMPT_TOKENS_FIELD]
+  if (typeof raw === 'number' && Number.isFinite(raw)) return raw
+  return undefined
+}
+
 /**
  * 跨段合并面向客户端展示的 `usage`：
  * - `prompt_tokens` 及缓存命中明细取**最新一段**（续写段输入天然包含前文，累加会导致上下文长度虚高 N 倍）；
+ * - 真实计费输入 Token 另行跨段累加至 `billedPromptTokensMap`（供内部记账读取，不污染出站对象键）；
  * - `completion_tokens`、`credit` 等输出计费字段跨段累加；
  * - `total_tokens` 重算为 `prompt_tokens + completion_tokens`。
  */
@@ -824,6 +854,12 @@ export function mergeSegmentUsage(
   accumulated: Record<string, unknown> | undefined,
   segmentUsage: Record<string, unknown>,
 ): Record<string, unknown> {
+  const prevBilled =
+    accumulated !== undefined
+      ? (billedPromptTokensMap.get(accumulated) ?? extractPromptCount(accumulated))
+      : 0
+  const segBilled = extractPromptCount(segmentUsage)
+
   const out: Record<string, unknown> = accumulated !== undefined ? { ...accumulated } : {}
   for (const [k, v] of Object.entries(segmentUsage)) {
     if (
@@ -858,6 +894,7 @@ export function mergeSegmentUsage(
     const comp = typeof out.completion_tokens === 'number' ? out.completion_tokens : 0
     out.total_tokens = out.prompt_tokens + comp
   }
+  billedPromptTokensMap.set(out, prevBilled + segBilled)
   return out
 }
 
@@ -1023,6 +1060,8 @@ export function wrapContinuationStream(
           let segSawDone = false
           let segCompletionTokens = 0
           let segReasoningTokens = 0
+          let segTextLength = 0
+          let segReasoningLength = 0
           let segLatestUsage: Record<string, unknown> | undefined
           const tailPayloads: string[] = []
           let browserHold = ''
@@ -1151,6 +1190,7 @@ export function wrapContinuationStream(
                     ? delta.reasoning_content
                     : (typeof delta.reasoning === 'string' ? delta.reasoning : '')
                   if (rc !== '') {
+                    segReasoningLength += rc.length
                     fullReasoning += rc
                     // 续写段在正文已开始后剥离思考分片，防止下游重开第二个 reasoning 块导致事件乱序
                     if (segmentIndex > 0 && fullText.length > 0) {
@@ -1164,6 +1204,7 @@ export function wrapContinuationStream(
                   const content = typeof delta.content === 'string' ? delta.content : ''
                   if (content !== '') {
                     const filtered = filterBrowserContent(content)
+                    segTextLength += content.length
                     fullText += content
                     if (filtered.hidden) {
                       hiddenContentOnly = filtered.visible === ''
@@ -1279,7 +1320,7 @@ export function wrapContinuationStream(
             }
           }
 
-          if (nextBody === undefined && enableNarr && !browserIncomplete && !browserCompleteTried && !browserCompleteSeen) {
+          if (nextBody === undefined && enableNarr && !browserIncomplete && !browserCompleteSeen) {
             const narrDecision = shouldRescueNarrationHover({
               finishReason: segFinishReason,
               text: fullText,
@@ -1300,7 +1341,7 @@ export function wrapContinuationStream(
             }
           }
 
-          if (nextBody === undefined && enableTrunc) {
+          if (nextBody === undefined && enableTrunc && !(segmentIndex > 0 && segTextLength === 0 && segReasoningLength === 0)) {
             const shouldCont = shouldContinueTruncated({
               finishReason: segFinishReason,
               hasToolCalls: sawToolCalls,
@@ -1344,6 +1385,11 @@ export function wrapContinuationStream(
               break
             }
             if (nextStream !== null) {
+              // ::browser-complete 救援已成功进入下一段：从 fullText 清除已消隐的控制指令
+              if (switchKind === 'browser_complete' && suppressedBrowserDirectiveText !== '') {
+                fullText = fullText.replace(suppressedBrowserDirectiveText, '')
+                suppressedBrowserDirectiveText = ''
+              }
               activeReader = new StreamReader(nextStream)
               segmentIndex += 1
               options.onSegmentSwitch?.({
@@ -1376,13 +1422,22 @@ export function wrapContinuationStream(
             emitDataPayload(tail)
           }
           if (mergedUsage !== undefined) {
+            // 仅在真实发生多段续写且累计计费输入大于末段展示值时，附带内部私有字段供 streamResponse 记账（出站前必须 delete 剥离）
+            const billedPrompt = getMergedBilledPromptTokens(mergedUsage)
+            const outUsage: Record<string, unknown> =
+              segmentIndex > 0 &&
+              billedPrompt !== undefined &&
+              billedPrompt > 0 &&
+              billedPrompt !== mergedUsage.prompt_tokens
+                ? { ...mergedUsage, [BILLED_PROMPT_TOKENS_FIELD]: billedPrompt }
+                : mergedUsage
             // 兼容 Google Antigravity 等严格流式客户端：尾部 usage 帧不得下发空 choices: []，
             // 否则严格解析器会报错 no choices in chunk；保留空 delta 占位项且不影响文本与 finish_reason 聚合。
             const usageFrame: Record<string, unknown> = {
               id: streamId,
               object: 'chat.completion.chunk',
               choices: [{ index: 0, delta: {}, finish_reason: null }],
-              usage: mergedUsage,
+              usage: outUsage,
             }
             emitDataPayload(JSON.stringify(usageFrame))
           }

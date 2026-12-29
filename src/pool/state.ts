@@ -44,6 +44,11 @@
  */
 
 import { BURN_SAMPLE_LIMIT, type BalanceSample } from './burn-rate.js'
+import {
+  type BalanceUnit,
+  type ExpiryBucket,
+  resolveEffectiveCredits,
+} from './expiry.js'
 
 /** 冷却种类。`hard` 是余额耗尽（到次日 04:00），`soft` 是可恢复的限流。 */
 export type CoolKind = '' | 'soft' | 'hard'
@@ -261,6 +266,10 @@ export interface AccountState {
   creditsExpiring: number
   /** 最早到期时刻（epoch ms）。 */
   creditsEarliestExpiry: number
+  /** 余额统计与展示口径单位（如 credit / token / percent / usd）。 */
+  balanceUnit?: BalanceUnit
+  /** 有效到期批次桶（按到期时刻升序，最多 8 桶），供跨到期时刻未刷新时实时扣减过期临时额度。 */
+  expiryBuckets?: ExpiryBucket[]
   /**
    * 最近 {@link BURN_SAMPLE_LIMIT} 次余额采样（升序，末位最新）。
    *
@@ -450,6 +459,30 @@ function normalizeSamples(raw: unknown): BalanceSample[] {
   return out.length > BURN_SAMPLE_LIMIT ? out.slice(-BURN_SAMPLE_LIMIT) : out
 }
 
+/** 归一到期批次桶：丢弃非有限/非正值，按到期时刻升序并截断至最多 8 桶。 */
+function normalizeExpiryBuckets(raw: unknown): ExpiryBucket[] | undefined {
+  if (!Array.isArray(raw)) return undefined
+  const out: ExpiryBucket[] = []
+  for (const item of raw) {
+    if (item === null || typeof item !== 'object' || Array.isArray(item)) continue
+    const b = item as Record<string, unknown>
+    if (typeof b.expiry !== 'number' || !Number.isFinite(b.expiry) || b.expiry <= 0) continue
+    if (typeof b.amount !== 'number' || !Number.isFinite(b.amount) || b.amount <= 0) continue
+    out.push({
+      expiry: Math.trunc(b.expiry),
+      amount: Math.round(b.amount * 1e6) / 1e6,
+    })
+  }
+  if (out.length === 0) return undefined
+  out.sort((a, b) => a.expiry - b.expiry)
+  return out.length > 8 ? out.slice(0, 8) : out
+}
+
+function parseBalanceUnit(raw: unknown): BalanceUnit | undefined {
+  if (raw === 'credit' || raw === 'token' || raw === 'percent' || raw === 'usd') return raw
+  return undefined
+}
+
 /**
  * 把已存的 JSON 归一成完整 `AccountState`。
  *
@@ -514,6 +547,8 @@ export function normalizeAccountState(raw: unknown): AccountState | undefined {
     credits: num('credits', base.credits),
     creditsExpiring: num('creditsExpiring', base.creditsExpiring),
     creditsEarliestExpiry: num('creditsEarliestExpiry', base.creditsEarliestExpiry),
+    ...(parseBalanceUnit(o.balanceUnit) !== undefined ? { balanceUnit: parseBalanceUnit(o.balanceUnit)! } : {}),
+    ...(normalizeExpiryBuckets(o.expiryBuckets) !== undefined ? { expiryBuckets: normalizeExpiryBuckets(o.expiryBuckets)! } : {}),
     // ⚠️ 旧数据（升级前）没有该字段 ⇒ `[]`。补空是**必须**的：`undefined` 会让
     // `appendBalanceSample` 的展开抛 `TypeError`（整个余额刷新路径 500）。
     samples: normalizeSamples(o.samples),
@@ -786,6 +821,7 @@ export interface AccountDiagnosis {
     breaker: DimensionView
     degrade: DimensionView
     restricted: DimensionView
+    refreshBackoff: DimensionView
   }
   counters: {
     fails: number
@@ -839,6 +875,11 @@ export function diagnoseAccount(state: AccountState, now: number): AccountDiagno
   const breaker = dimensionOf(state.breakerUntil, now, '连续失败熔断')
   const degrade = dimensionOf(state.degradeUntil, now, '连续业务失败降权')
   const restricted = dimensionOf(state.restrictedUntil, now, '上游标记账号受限（11140）')
+  const refreshBackoffReason =
+    state.refreshBackoffKind === 'post_refresh_401'
+      ? '刚续期后偶发 401 退避中'
+      : '非吊销续期失败退避中'
+  const refreshBackoff = dimensionOf(state.refreshBackoffUntil ?? 0, now, refreshBackoffReason)
 
   const modelCooldowns: ModelDimensionView[] = Object.entries(state.modelCooldowns)
     .map(([model, mc]) => {
@@ -862,6 +903,7 @@ export function diagnoseAccount(state: AccountState, now: number): AccountDiagno
   if (breaker.active) blockedBy.push('breaker')
   if (degrade.active) blockedBy.push('degrade')
   if (restricted.active) blockedBy.push('restricted')
+  if (refreshBackoff.active) blockedBy.push('refresh_backoff')
 
   /**
    * `healthy` 直接复用 `healthy()`。
@@ -889,6 +931,12 @@ export function diagnoseAccount(state: AccountState, now: number): AccountDiagno
   if (breaker.active) candidates.push({ label: `连续失败熔断中，还剩 ${humanizeMs(breaker.remainingMs)}`, ms: breaker.remainingMs })
   if (degrade.active) candidates.push({ label: `降权中，还剩 ${humanizeMs(degrade.remainingMs)}`, ms: degrade.remainingMs })
   if (restricted.active) candidates.push({ label: `上游标记账号受限，还剩 ${humanizeMs(restricted.remainingMs)}`, ms: restricted.remainingMs })
+  if (refreshBackoff.active) {
+    candidates.push({
+      label: `${refreshBackoffReason}，还剩 ${humanizeMs(refreshBackoff.remainingMs)}`,
+      ms: refreshBackoff.remainingMs,
+    })
+  }
 
   const activeModels = modelCooldowns.filter((m) => m.active && !m.auditOnly)
   if (activeModels.length > 0) {
@@ -920,6 +968,7 @@ export function diagnoseAccount(state: AccountState, now: number): AccountDiagno
       breaker,
       degrade,
       restricted,
+      refreshBackoff,
     },
     counters: {
       fails: state.fails,
@@ -1025,8 +1074,9 @@ export function candidateBlock(
     return 'unhealthy'
   }
   if (free) return undefined
-  if (rules.expiringStrict === true && !(state.creditsExpiring > 0 && state.creditsEarliestExpiry > now)) return 'expired'
-  if (rules.permanentLocks?.[state.provider ?? 'buddy'] === true && state.credits > 0 && state.creditsExpiring === 0) {
+  const eff = resolveEffectiveCredits(state, now)
+  if (rules.expiringStrict === true && !(eff.expiring > 0 && eff.earliestExpiry > now)) return 'expired'
+  if (rules.permanentLocks?.[state.provider ?? 'buddy'] === true && eff.credits > 0 && eff.expiring === 0) {
     return 'locked'
   }
   return undefined

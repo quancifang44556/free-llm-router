@@ -155,6 +155,8 @@ export interface ProviderBalance {
   expiring: number
   /** 最早过期时刻（0 = 无）。 */
   earliestExpiry: number
+  /** 余额单位（缺省按供应商口径推断为 credit）。 */
+  unit?: 'credit' | 'token' | 'percent' | 'usd'
   /** 明细条目（可空）。 */
   packages: Array<{ name: string; amount: number; expiry: number }>
 }

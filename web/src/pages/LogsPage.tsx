@@ -62,6 +62,11 @@ function durationColorClass(ms?: number): string {
   return 'text-[#D70015] dark:text-[#FF453A]'
 }
 
+function fmtLogCredit(credit?: number): string {
+  if (credit === undefined || !Number.isFinite(credit)) return '—'
+  return credit.toLocaleString('zh-CN', { minimumFractionDigits: 0, maximumFractionDigits: 4 })
+}
+
 export function LogsPage() {
   const [liveTail, setLiveTail] = useState(false)
   const logs = useLogs({ refetchInterval: liveTail ? 3_000 : false })
@@ -112,7 +117,7 @@ export function LogsPage() {
                 onChange={(e) => setQuery(e.target.value)}
                 placeholder="过滤模型 / UID / 状态码 / 错误…"
                 aria-label="搜索过滤日志"
-                className="h-8 pr-7 pl-8 text-[13px]"
+                className="h-8 pr-7 pl-8 text-[16px] sm:text-[13px]"
               />
               {query && (
                 <button
@@ -164,6 +169,7 @@ export function LogsPage() {
             </button>
 
             <Button
+              variant="outline"
               size="icon-sm"
               onClick={() => logs.refetch()}
               aria-label="手动刷新日志"
@@ -206,6 +212,7 @@ export function LogsPage() {
                   <TH>模型</TH>
                   <TH className="hidden md:table-cell">账号</TH>
                   <TH className="hidden text-right sm:table-cell">Token</TH>
+                  <TH className="hidden text-right xl:table-cell">积分</TH>
                   <TH className="text-right">耗时</TH>
                   <TH className="hidden lg:table-cell">说明</TH>
                 </tr>
@@ -291,6 +298,12 @@ export function LogsPage() {
                 />
                 <DetailRow label="命中账号 UID" value={selected.uid ?? '—'} mono />
                 <DetailRow label="请求模型 ID" value={selected.model ?? '—'} mono />
+                {selected.fallbackFrom && (
+                  <DetailRow label="降级来源模型" value={selected.fallbackFrom} mono />
+                )}
+                {selected.credit !== undefined && (
+                  <DetailRow label="单笔扣费积分" value={fmtLogCredit(selected.credit)} tabular />
+                )}
               </div>
 
               {/* 完整未截断错误原文或健康回执 */}
@@ -411,14 +424,24 @@ const LogRow = memo(function LogRow({ entry: l, onSelect }: { entry: LogEntry; o
           {logBadgeLabel(l)}
         </Badge>
       </TD>
-      <TD className="max-w-[160px] truncate font-mono text-[12.5px] whitespace-nowrap sm:max-w-[260px]" title={l.model}>
-        {l.model ?? '—'}
+      <TD className="max-w-[160px] sm:max-w-[260px]" title={l.fallbackFrom ? `${l.model ?? ''}（由 ${l.fallbackFrom} 降级）` : l.model}>
+        <div className="flex min-w-0 items-center gap-1.5">
+          <span className="min-w-0 truncate font-mono text-[12.5px] whitespace-nowrap">{l.model ?? '—'}</span>
+          {l.fallbackFrom && (
+            <Badge tone="warning" className="h-4 shrink-0 px-1.5 text-[10px]" title={`原请求模型：${l.fallbackFrom}`}>
+              降级
+            </Badge>
+          )}
+        </div>
       </TD>
       <TD className="text-muted-foreground hidden max-w-[180px] truncate font-mono text-[12px] whitespace-nowrap md:table-cell" title={l.uid}>
         {l.uid ?? '—'}
       </TD>
       <TD className="tabular text-muted-foreground hidden text-right font-sans text-xs whitespace-nowrap tabular-nums sm:table-cell">
         {l.tokens ? fmtInt(l.tokens.total) : '—'}
+      </TD>
+      <TD className="tabular text-muted-foreground hidden text-right font-sans text-xs whitespace-nowrap tabular-nums xl:table-cell">
+        {fmtLogCredit(l.credit)}
       </TD>
       <TD className={cn('tabular text-right font-sans text-xs font-medium whitespace-nowrap tabular-nums', durationColorClass(l.durationMs))}>
         {fmtMs(l.durationMs ?? 0)}

@@ -230,7 +230,7 @@ export function ConfigPage() {
               onChange={(e) => setSearch(e.target.value)}
               placeholder="搜索配置项（如 跨域、映射、续写、错峰、锁…）"
               aria-label="搜索配置项"
-              className="h-9 pr-8 pl-9 text-[13px]"
+              className="h-9 pr-8 pl-9 text-base sm:text-[13px]"
             />
             {isSearching && (
               <button

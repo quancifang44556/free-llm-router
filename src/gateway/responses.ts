@@ -1787,13 +1787,20 @@ export async function handleResponses(
     }
   }
 
+  const NON_STREAMING_MAX_BYTES = 32 * 1024 * 1024
   const reader = new StreamReader(inner.response.body)
   const decoder = new TextDecoder()
   let raw = ''
+  let totalBytes = 0
   try {
     for (;;) {
       const result = await reader.read()
       if (result.done) break
+      totalBytes += result.value.byteLength
+      if (totalBytes > NON_STREAMING_MAX_BYTES) {
+        await reader.cancel('non-streaming SSE body exceeded 32 MiB limit')
+        return { response: errorJson('上游非流式响应体超过 32 MiB 上限', 502, 'upstream_error') }
+      }
       raw += decoder.decode(result.value, { stream: true })
     }
     raw += decoder.decode()

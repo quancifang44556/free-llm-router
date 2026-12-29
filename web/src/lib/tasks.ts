@@ -80,11 +80,13 @@ export interface RunState {
   updatedAt: number
 }
 
-/** 签到 / 任务会真的改积分：跑完把账号与余额相关查询都刷新。 */
+/** 签到 / 任务会真的改积分：跑完把账号、余额与积分账本相关查询都刷新。 */
 function useRefreshAfterTask() {
   const qc = useQueryClient()
   return useCallback(() => {
-    for (const k of ['accounts', 'pool', 'logs']) qc.invalidateQueries({ queryKey: [k] })
+    for (const k of ['accounts', 'pool', 'logs', 'credits-summary', 'credits-daily', 'model-cost-estimates']) {
+      qc.invalidateQueries({ queryKey: [k] })
+    }
   }, [qc])
 }
 

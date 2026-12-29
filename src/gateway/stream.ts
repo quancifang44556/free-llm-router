@@ -824,6 +824,33 @@ export interface AggregatedCompletion {
  * ⚠️ 与流式路径的取舍不同：这里**必须缓冲**（非流式的语义就是「一次给完」）。
  * 故它只用于非流式请求；流式路径仍然逐帧透传（10ms CPU 纪律）。
  */
+function isPlainUsageObject(v: unknown): v is Record<string, unknown> {
+  return v !== null && typeof v === 'object' && !Array.isArray(v)
+}
+
+/**
+ * 多帧 `usage` 字段级浅合并：
+ * 保留前帧已有的非空 `prompt_tokens`/`completion_tokens`/`input_tokens`/`output_tokens`/`credit`/`credits` 等字段，
+ * 避免尾帧仅携带 `{ usage: { credit } }` 时把前一帧的 token 计数覆盖丢失。
+ */
+function mergeUsageObjects(prev: unknown, next: unknown): unknown {
+  if (!isPlainUsageObject(next)) return prev !== undefined ? prev : next
+  const base: Record<string, unknown> = isPlainUsageObject(prev) ? { ...prev } : {}
+  for (const [key, value] of Object.entries(next)) {
+    if (value === undefined || value === null) continue
+    if (isPlainUsageObject(value) && isPlainUsageObject(base[key])) {
+      const nested: Record<string, unknown> = { ...(base[key] as Record<string, unknown>) }
+      for (const [nk, nv] of Object.entries(value)) {
+        if (nv !== undefined && nv !== null) nested[nk] = nv
+      }
+      base[key] = nested
+    } else {
+      base[key] = value
+    }
+  }
+  return base
+}
+
 export function aggregateSse(
   rawSse: string,
   meta: { model: string; now: number },
@@ -871,9 +898,11 @@ export function aggregateSse(
     if (parsed.kind !== 'chunk') break
     const frame = parsed.chunk
 
-    // 顶层 id / usage 取最后一次出现的值
+    // 顶层 id 取最新非空值；usage 做字段级浅合并，防止尾帧 { credit } 覆盖前一帧 token
     if (typeof frame['id'] === 'string' && frame['id'] !== '') result.id = frame['id']
-    if (frame['usage'] !== undefined && frame['usage'] !== null) result.usage = frame['usage']
+    if (frame['usage'] !== undefined && frame['usage'] !== null) {
+      result.usage = mergeUsageObjects(result.usage, frame['usage'])
+    }
 
     const choices = frame['choices']
     if (!Array.isArray(choices)) continue

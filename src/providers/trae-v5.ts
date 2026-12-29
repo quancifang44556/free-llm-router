@@ -780,6 +780,71 @@ export interface UploadTraeImageOptions {
   fetcher?: typeof fetch
 }
 
+/** 允许接收图片预签名 PUT 的字节官方上传域白名单（防 SSRF）。 */
+const TRAE_UPLOAD_ALLOWED_DOMAINS: readonly string[] = [
+  'byteimg.com',
+  'ibytedtos.com',
+  'volces.com',
+  'bytescm.com',
+  'trae.ai',
+  'trae.com.cn',
+  'marscode.com',
+  'marscode.cn',
+]
+
+/**
+ * 校验图片预签名上传目标 URL 是否安全且属于字节官方域名白名单。
+ */
+export function isAllowedTraeUploadUrl(rawUrl: string): boolean {
+  let parsed: URL
+  try {
+    parsed = new URL(rawUrl)
+  } catch {
+    return false
+  }
+  if (parsed.protocol !== 'https:') return false
+  if (parsed.username !== '' || parsed.password !== '') return false
+  if (parsed.port !== '' && parsed.port !== '443') return false
+  const host = parsed.hostname.toLowerCase()
+  return TRAE_UPLOAD_ALLOWED_DOMAINS.some(
+    (domain) => host === domain || host.endsWith(`.${domain}`),
+  )
+}
+
+/** 仅覆盖「发出请求 → 收到响应头」的首帧超时守卫，避免掐断长流响应体。 */
+function fetchWithHeaderTimeout(
+  fetcher: typeof fetch,
+  url: string,
+  init: RequestInit,
+  clientSignal: AbortSignal | undefined,
+  timeoutMs: number,
+  label: string,
+): Promise<Response> {
+  const controller = new AbortController()
+  const onClientAbort = (): void => controller.abort(clientSignal?.reason)
+  if (clientSignal !== undefined) {
+    if (clientSignal.aborted) controller.abort(clientSignal.reason)
+    else clientSignal.addEventListener('abort', onClientAbort, { once: true })
+  }
+  const timer = setTimeout(() => {
+    const timeout = new Error(`${label} 首帧超时：${Math.round(timeoutMs / 1000)} 秒内未收到响应头`)
+    timeout.name = 'TimeoutError'
+    controller.abort(timeout)
+  }, timeoutMs)
+  let gotResponse = false
+  return fetcher(url, { ...init, signal: controller.signal })
+    .then((res) => {
+      gotResponse = true
+      return res
+    })
+    .finally(() => {
+      clearTimeout(timer)
+      if (!gotResponse && clientSignal !== undefined) {
+        clientSignal.removeEventListener('abort', onClientAbort)
+      }
+    })
+}
+
 /**
  * 将单张内联图片上传至 Trae 对象存储（预签名 → PUT 二进制 + CRC32 → commit 确认）。
  */
@@ -801,12 +866,17 @@ export async function uploadTraeImage(
     return cached.id
   }
 
+  const uploadTimeoutSignal = AbortSignal.timeout(TRAE_IMAGE_UPLOAD_TIMEOUT_MS)
+  const uploadSignal = options.signal === undefined
+    ? uploadTimeoutSignal
+    : (options.signal.aborted ? options.signal : AbortSignal.any([options.signal, uploadTimeoutSignal]))
+
   const postJson = async (path: string, body: Record<string, unknown>): Promise<Record<string, unknown>> => {
     const res = await fetcher(`${host}${path}`, {
       method: 'POST',
       headers: v3UploadHeaders(credential, options.appId),
       body: JSON.stringify(body),
-      ...(options.signal === undefined ? {} : { signal: options.signal }),
+      signal: uploadSignal,
     })
     const text = await res.text()
     if (!res.ok) throw new Error(`${path} 返回 HTTP ${res.status}：${text.slice(0, 200)}`)
@@ -835,17 +905,21 @@ export async function uploadTraeImage(
   }
 
   const putUrl = `${/^https?:\/\//i.test(uploadHost) ? uploadHost : `https://${uploadHost}`}/${storeUri}`
+  if (!isAllowedTraeUploadUrl(putUrl)) {
+    throw new Error(`已拦截非白名单或非 HTTPS 的图片上传目标：${putUrl.split(/[?#]/, 1)[0] ?? ''}`)
+  }
   const bodyCopy = new Uint8Array(image.data.byteLength)
   bodyCopy.set(image.data)
   const putRes = await fetcher(putUrl, {
     method: 'PUT',
+    redirect: 'error',
     headers: {
       Authorization: String(store?.auth ?? ''),
       'Content-CRC32': crc32Hex(image.data),
       'Content-Type': image.mime,
     },
     body: bodyCopy,
-    ...(options.signal === undefined ? {} : { signal: options.signal }),
+    signal: uploadSignal,
   })
   if (!putRes.ok) {
     const errText = await putRes.text().catch(() => '')
@@ -1796,12 +1870,18 @@ export async function* readTraeV5Events(
     }
     const sealed = await sealV5(JSON.stringify(payload))
     try {
-      const res = await fetcher(options.v5.url, {
-        method: 'POST',
-        headers: v5Headers(options.credential, sealed, options.appId),
-        body: sealed.body,
-        ...(options.signal === undefined ? {} : { signal: options.signal }),
-      })
+      const res = await fetchWithHeaderTimeout(
+        fetcher,
+        options.v5.url,
+        {
+          method: 'POST',
+          headers: v5Headers(options.credential, sealed, options.appId),
+          body: sealed.body,
+        },
+        options.signal,
+        TRAE_V5_DEFAULT_STALL_MS,
+        'Trae CN v5 continueTurn',
+      )
       if (!res.ok || res.body === null) {
         await res.body?.cancel().catch(() => {})
         return null
@@ -2009,12 +2089,18 @@ export async function* readTraeV5Events(
       const sealed = await sealV5(JSON.stringify(payload))
       let res: Response
       try {
-        res = await fetcher(options.v5.url, {
-          method: 'POST',
-          headers: v5Headers(options.credential, sealed, options.appId),
-          body: sealed.body,
-          ...(options.signal === undefined ? {} : { signal: options.signal }),
-        })
+        res = await fetchWithHeaderTimeout(
+          fetcher,
+          options.v5.url,
+          {
+            method: 'POST',
+            headers: v5Headers(options.credential, sealed, options.appId),
+            body: sealed.body,
+          },
+          options.signal,
+          TRAE_V5_DEFAULT_STALL_MS,
+          'Trae CN v5 ToolSearch',
+        )
       } catch (err) {
         yield {
           event: 'error',

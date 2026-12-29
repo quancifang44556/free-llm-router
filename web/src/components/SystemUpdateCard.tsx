@@ -407,7 +407,7 @@ export function SystemUpdateCard({ actionVariant }: { actionVariant: 'default' |
                       value={st.config.windowStartHour}
                       onChange={(e) => handleSavePatch({ windowStartHour: Number(e.target.value) })}
                       disabled={saveMut.isPending}
-                      className="border-input bg-background h-8 rounded-lg border px-2 text-xs outline-none"
+                      className="border-input bg-background h-8 rounded-lg border px-2 text-base outline-none sm:text-xs"
                     >
                       <option value={-1}>随时允许</option>
                       {HOURS.map((h) => (
@@ -423,7 +423,7 @@ export function SystemUpdateCard({ actionVariant }: { actionVariant: 'default' |
                           value={st.config.windowEndHour}
                           onChange={(e) => handleSavePatch({ windowEndHour: Number(e.target.value) })}
                           disabled={saveMut.isPending}
-                          className="border-input bg-background h-8 rounded-lg border px-2 text-xs outline-none"
+                          className="border-input bg-background h-8 rounded-lg border px-2 text-base outline-none sm:text-xs"
                         >
                           {HOURS.map((h) => (
                             <option key={h} value={h}>

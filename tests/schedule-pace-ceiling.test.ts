@@ -111,7 +111,7 @@ test('pace 纯函数：临期梯队优先、按紧迫速率降序、防极小分
   const perm = createAccountState({ uid: 'acc-perm', nickname: 'perm', realm: 'cn', provider: 'buddy' })
   perm.credits = 1200
 
-  // acc-expired：临期时间已过但有普通额度 240（降入 tier 1 ⇒ 10/h）
+  // acc-expired：临期时间已过且全额 240 均为已过期临时额度 ⇒ 实时有效余额为 0，归入 tier 2（排最后）
   const expired = createAccountState({ uid: 'acc-expired', nickname: 'expired', realm: 'cn', provider: 'buddy' })
   expired.credits = 240
   expired.creditsExpiring = 240
@@ -128,7 +128,8 @@ test('pace 纯函数：临期梯队优先、按紧迫速率降序、防极小分
   assert.equal(computeAccountPace(perm, now, 24).tier, 1)
   assert.equal(computeAccountPace(perm, now, 24).pace, 50)
   assert.equal(computeAccountPace(perm, now, 48).pace, 25)
-  assert.equal(computeAccountPace(expired, now, 24).tier, 1)
+  assert.equal(computeAccountPace(expired, now, 24).tier, 2)
+  assert.equal(computeAccountPace(expired, now, 24).remainingCredits, 0)
   assert.equal(computeAccountPace(zero, now).tier, 2)
 
   const input = [zero, expired, soon, perm, urgent, tinyRem]

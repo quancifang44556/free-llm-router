@@ -1145,6 +1145,38 @@ function sleepWithAbort(ms: number, signal: AbortSignal): Promise<void> {
   })
 }
 
+const FIRST_FRAME_TIMEOUT_MS = 120_000
+
+/** 仅在等待响应头阶段生效的首帧超时守卫；拿到响应头即撤除定时器，避免截断长流。 */
+function withFirstFrameTimeout(
+  label: string,
+  clientSignal: AbortSignal,
+  send: (signal: AbortSignal) => Promise<Response>,
+): Promise<Response> {
+  const controller = new AbortController()
+  const onClientAbort = (): void => controller.abort(clientSignal.reason)
+  if (clientSignal.aborted) controller.abort(clientSignal.reason)
+  else clientSignal.addEventListener('abort', onClientAbort, { once: true })
+  const timer = setTimeout(() => {
+    const timeout = new Error(
+      `${label} 首帧超时：${Math.round(FIRST_FRAME_TIMEOUT_MS / 1000)} 秒内没有收到响应头`
+      + '（上游不响应或连接半开，已中止本次请求）。',
+    )
+    timeout.name = 'TimeoutError'
+    controller.abort(timeout)
+  }, FIRST_FRAME_TIMEOUT_MS)
+  let gotResponse = false
+  return send(controller.signal)
+    .then((response) => {
+      gotResponse = true
+      return response
+    })
+    .finally(() => {
+      clearTimeout(timer)
+      if (!gotResponse) clientSignal.removeEventListener('abort', onClientAbort)
+    })
+}
+
 async function chat(credential: ProviderCredential, request: ChatRequest): Promise<Response> {
   const body = prepareLoomyBody(request.body, request.model)
   // 每次调用快照退避序列（单测可注入短延时；默认 2s / 4s，最多 2 次重试）
@@ -1166,14 +1198,17 @@ async function chat(credential: ProviderCredential, request: ChatRequest): Promi
 
   const sendOnce = async (): Promise<Response> => {
     try {
-      return await fetch(`${LOOMY_API_BASE}/chat/completions`, {
-        method: 'POST',
-        // 每次重试重新生成追踪头（traceparent / chatid / msgid 唯一）
-        headers: loomyChatHeaders(credential.accessToken),
-        body,
-        signal: request.signal,
-      })
+      return await withFirstFrameTimeout('Loomy', request.signal, (signal) =>
+        fetch(`${LOOMY_API_BASE}/chat/completions`, {
+          method: 'POST',
+          // 每次重试重新生成追踪头（traceparent / chatid / msgid 唯一）
+          headers: loomyChatHeaders(credential.accessToken),
+          body,
+          signal,
+        }),
+      )
     } catch (error) {
+      if (error instanceof Error && error.name === 'TimeoutError') throw error
       throw new ProviderError({
         provider: 'loomy',
         message: `Loomy 对话请求失败：${error instanceof Error ? error.message : String(error)}`,

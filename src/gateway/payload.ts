@@ -254,8 +254,8 @@ export function reorderEarlyToolResults(messages: unknown[]): unknown[] {
   for (let i = 0; i < messages.length; i += 1) {
     if (early.has(i)) continue
     const raw = messages[i]
-    // 先出紧随声明的正常结果，再补早到结果。逐项写出避免大批次触及函数参数上限。
-    if (pending !== undefined && (!isObj(raw) || raw.role !== 'tool')) {
+    // 先出紧随声明的正常结果（含中间插队的 system/developer 通知后的正常结果），再补早到结果。逐项写出避免大批次触及函数参数上限。
+    if (pending !== undefined && (!isObj(raw) || (raw.role !== 'tool' && raw.role !== 'system' && raw.role !== 'developer'))) {
       for (const tool of pending) out.push(tool)
       pending = undefined
     }
@@ -372,8 +372,23 @@ function toolCallIds(calls: unknown[]): Set<string> {
  * - 同一 `assistant(tool_calls)` 批次内若出现相同 `tool_call_id` 的多条 `role: 'tool'` 消息，
  *   只保留第一条，删除后续重复回放；跨轮合法复用同一 ID（如多轮 `call_0`）互不干扰。
  */
+function hasAssistantVisiblePayload(msg: Msg): boolean {
+  const c = msg.content
+  if (typeof c === 'string' && c.trim() !== '') return true
+  if (Array.isArray(c) && c.some((b) => {
+    if (!isObj(b)) return false
+    if (typeof b.text === 'string') return b.text.trim() !== ''
+    return true
+  })) return true
+  if (typeof msg.reasoning_content === 'string' && msg.reasoning_content !== '') return true
+  if (typeof msg.refusal === 'string' && msg.refusal !== '') return true
+  if (msg.function_call !== undefined && msg.function_call !== null) return true
+  return false
+}
+
 export function cleanupOrphanToolCalls(messages: unknown[]): unknown[] {
   let out: unknown[] | undefined
+  let droppedEmptyAssistant = false
   let batch: { index: number; calls: unknown[]; pending: Set<string>; matched: Set<string> } | undefined
 
   // 只保留当前 assistant 的配对状态。下一条 assistant 到来时，本批的声明即可定稿。
@@ -383,9 +398,19 @@ export function cleanupOrphanToolCalls(messages: unknown[]): unknown[] {
     const kept = calls.filter((tc) => isObj(tc) && typeof tc.id === 'string' && matched.delete(tc.id))
     out ??= messages.slice(0, end)
     const copy: Msg = { ...out[index] as Msg }
-    if (kept.length > 0) copy.tool_calls = kept
-    else delete copy.tool_calls
-    out[index] = copy
+    if (kept.length > 0) {
+      copy.tool_calls = kept
+      out[index] = copy
+    } else {
+      delete copy.tool_calls
+      // 纯工具调用 assistant 的全部孤儿 tool_calls 被删空后，若无任何可见载荷则整条移除
+      if (!hasAssistantVisiblePayload(copy)) {
+        out[index] = DROP
+        droppedEmptyAssistant = true
+      } else {
+        out[index] = copy
+      }
+    }
   }
 
   for (let i = 0; i < messages.length; i += 1) {
@@ -407,7 +432,8 @@ export function cleanupOrphanToolCalls(messages: unknown[]): unknown[] {
     out?.push(m)
   }
   finishBatch(messages.length)
-  return out ?? messages
+  if (out === undefined) return messages
+  return droppedEmptyAssistant ? out.filter((item) => item !== DROP) : out
 }
 
 /** 消息裁剪结果。 */

@@ -33,6 +33,7 @@ import {
 import { CLIENT_VERSION } from '../upstream/headers.js'
 
 const FILE_CACHE_TTL_MS = 5_000
+const FILE_CACHE_MAX_ENTRIES = 256
 const FILE_MAX_BYTES = 8 * 1024
 const AUTO_REFRESH_INTERVAL_MS = 4 * 60 * 1000
 const AUTO_RETRY_INTERVAL_MS = 60 * 1000
@@ -128,9 +129,18 @@ function isInsideRoot(rootPath: string, candidatePath: string): boolean {
   return rel !== '' && !rel.startsWith('..') && !path.isAbsolute(rel)
 }
 
-/** 创建带 5 秒缓存的 `DEVICE_TOKEN_FILE` 文件/按号目录热读器。 */
+/** 创建带 5 秒缓存（上限 256 条）的 `DEVICE_TOKEN_FILE` 文件/按号目录热读器。 */
 export function createFileReader(filePath: string) {
   const cache = new Map<string, { at: number; result: DeviceTokenFileReadResult }>()
+  const cacheSet = (key: string, value: { at: number; result: DeviceTokenFileReadResult }): void => {
+    if (cache.has(key)) {
+      cache.delete(key)
+    } else if (cache.size >= FILE_CACHE_MAX_ENTRIES) {
+      const oldest = cache.keys().next().value
+      if (oldest !== undefined) cache.delete(oldest)
+    }
+    cache.set(key, value)
+  }
   const readOne = (uid?: string): DeviceTokenFileReadResult => {
     const forceReload = uid === '__flr_force_reload__'
     if (forceReload) {
@@ -150,7 +160,7 @@ export function createFileReader(filePath: string) {
         const trimmedUid = uid?.trim() ?? ''
         if (trimmedUid !== '' && !SAFE_UID_PATTERN.test(trimmedUid)) {
           result = { configured: true, sourcePath: filePath, error: '按号 uid 非法，拒绝读取令牌文件' }
-          cache.set(key, { at: now, result })
+          cacheSet(key, { at: now, result })
           return result
         }
         const candidates = trimmedUid !== ''
@@ -167,7 +177,7 @@ export function createFileReader(filePath: string) {
         })
         if (!found) {
           result = { configured: true, sourcePath: filePath, error: trimmedUid !== '' ? `缺少按号令牌文件` : '' }
-          cache.set(key, { at: now, result })
+          cacheSet(key, { at: now, result })
           return result
         }
         resolvedPath = found
@@ -204,7 +214,7 @@ export function createFileReader(filePath: string) {
         error: err instanceof Error ? err.message : String(err),
       }
     }
-    cache.set(key, { at: now, result })
+    cacheSet(key, { at: now, result })
     return result
   }
   return readOne

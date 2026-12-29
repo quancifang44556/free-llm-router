@@ -197,9 +197,10 @@ test('parseSseMessages：只取 data 行里的 JSON 对象', () => {
   assert.deepEqual(msgs, [{ a: 1 }])
 })
 
-test('intlDaily 计划：只有一步 webDailyChat，且动作已注册', () => {  const steps = planByName('intlDaily')
-  assert.deepEqual(steps.map((s) => s.action), ['webDailyChat'])
+test('intlDaily 计划：包含 webDailyChat 与收尾 balance，且动作均已注册', () => {  const steps = planByName('intlDaily')
+  assert.deepEqual(steps.map((s) => s.action), ['webDailyChat', 'balance'])
   assert.ok(registeredActions().includes('webDailyChat'))
+  assert.ok(registeredActions().includes('balance'))
 })
 
 test('🔴 会话必须收尾：stop 失败要退到 DELETE，两条都失败才记 released=false', async () => {

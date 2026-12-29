@@ -17,12 +17,13 @@
 
 import type { Env } from '../env.js'
 import type { AccountPoolDO } from '../pool/AccountPoolDO.js'
+import { resolveEffectiveCredits } from '../pool/expiry.js'
 import { isActive, type AccountState } from '../pool/state.js'
 import { DEFAULT_PROVIDER, findProvider } from '../providers/index.js'
 import { bindBuddy, WORKBUDDY_INTL, workbuddyProvider } from '../providers/buddy.js'
 import type { Provider, ProviderCredential } from '../providers/types.js'
 import { modelAllowed, type ApiKeyRecord } from '../store/apikeys.js'
-import { isRefreshRevokedError } from '../upstream/auth.js'
+import { isRefreshRevokedError, refreshWithSingleflight } from '../upstream/auth.js'
 import { classify, UpstreamError } from '../upstream/client.js'
 import {
   bytesToBase64,
@@ -462,8 +463,11 @@ export async function selectMediaCandidates(
       if ((account.provider ?? DEFAULT_PROVIDER) !== providerId) return false
       if (exclude?.has(account.uid)) return false
       if (!isHealthyCandidate(account, now)) return false
-      if (permLocked && (account.credits ?? 0) > 0 && (account.creditsExpiring ?? 0) <= 0) {
-        return false
+      if (permLocked) {
+        const eff = resolveEffectiveCredits(account, now)
+        if (eff.credits > 0 && eff.expiring <= 0) {
+          return false
+        }
       }
       return true
     })
@@ -480,9 +484,11 @@ export async function selectMediaCandidates(
       if (a.recent !== b.recent) return a.recent ? 1 : -1
       if (a.belowMin !== b.belowMin) return a.belowMin ? 1 : -1
       if (a.tier === 0) {
-        const expDiff = (b.account.creditsExpiring ?? 0) - (a.account.creditsExpiring ?? 0)
+        const effA = resolveEffectiveCredits(a.account, now)
+        const effB = resolveEffectiveCredits(b.account, now)
+        const expDiff = effB.expiring - effA.expiring
         if (expDiff !== 0) return expDiff
-        const credDiff = (b.account.credits ?? 0) - (a.account.credits ?? 0)
+        const credDiff = effB.credits - effA.credits
         if (credDiff !== 0) return credDiff
       }
       return a.index - b.index
@@ -743,11 +749,30 @@ async function defaultRefreshCredential(
   providerId: string,
   credential: ProviderCredential,
   env: Env,
+  uid?: string,
 ): Promise<ProviderCredential | undefined> {
   if (!credential.refreshToken) return undefined
   const provider = resolveProviderForRefresh(providerId, env)
   if (provider?.refresh === undefined) return undefined
-  return await provider.refresh(credential, AbortSignal.timeout(25_000))
+  return await refreshWithSingleflight(
+    provider,
+    uid ?? credential.uid,
+    credential,
+    AbortSignal.timeout(25_000),
+  )
+}
+
+async function runRefresh(
+  doRefresh: RefreshFn,
+  providerId: string,
+  uid: string,
+  credential: ProviderCredential,
+  env: Env,
+): Promise<ProviderCredential | undefined> {
+  if (doRefresh === defaultRefreshCredential) {
+    return await defaultRefreshCredential(providerId, credential, env, uid)
+  }
+  return await doRefresh(providerId, credential, env)
 }
 
 /**
@@ -822,7 +847,7 @@ export async function executeMediaWithFailover<T>(
         // 遇到 401 鉴权失败：先走 provider.refresh 刷新并回写池凭据，在当前账号重试一次
         if (isAuthFailure(firstError)) {
           try {
-            const refreshed = await doRefresh(target.providerId, cred, env)
+            const refreshed = await runRefresh(doRefresh, target.providerId, candidate.uid, cred, env)
             if (
               refreshed !== undefined &&
               refreshed.accessToken !== '' &&
@@ -1083,7 +1108,7 @@ async function callSingleOwnerWithRefresh<T>(
     if (isAuthFailure(error)) {
       let refreshed: ProviderCredential | undefined
       try {
-        refreshed = await refreshImpl(owner.providerId, cred, env)
+        refreshed = await runRefresh(refreshImpl, owner.providerId, owner.uid, cred, env)
       } catch (refreshErr) {
         if (isRefreshRevokedError(refreshErr) && typeof pool.markNeedsRelogin === 'function') {
           const reason = refreshErr instanceof Error ? refreshErr.message : String(refreshErr)
@@ -1157,7 +1182,7 @@ async function probeAndAdoptTask<T>(
         let err: unknown = firstErr
         if (isAuthFailure(firstErr)) {
           try {
-            const refreshed = await refreshImpl(target.providerId, cred, env)
+            const refreshed = await runRefresh(refreshImpl, target.providerId, acc.uid, cred, env)
             if (
               refreshed !== undefined &&
               refreshed.accessToken !== '' &&

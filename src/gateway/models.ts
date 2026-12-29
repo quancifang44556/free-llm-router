@@ -5,6 +5,7 @@
  */
 
 import { resolveUpstream, type Env } from '../env.js'
+import { resolveEffectiveCredits } from '../pool/expiry.js'
 import { isActive, type AccountState } from '../pool/state.js'
 import { DEFAULT_PROVIDER } from '../providers/index.js'
 import { catalogHeaders } from '../upstream/headers.js'
@@ -113,9 +114,11 @@ export async function pickCredential(
     .sort((a, b) => {
       if (a.tier !== b.tier) return a.tier - b.tier
       if (a.tier === 0) {
-        const expDiff = (b.account.creditsExpiring ?? 0) - (a.account.creditsExpiring ?? 0)
+        const effA = resolveEffectiveCredits(a.account, now)
+        const effB = resolveEffectiveCredits(b.account, now)
+        const expDiff = effB.expiring - effA.expiring
         if (expDiff !== 0) return expDiff
-        const credDiff = (b.account.credits ?? 0) - (a.account.credits ?? 0)
+        const credDiff = effB.credits - effA.credits
         if (credDiff !== 0) return credDiff
       }
       return a.index - b.index

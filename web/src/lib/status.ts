@@ -44,6 +44,66 @@ export const STATUS_META: Record<AccountStatus, { label: string; tone: Tone }> =
 }
 
 /**
+ * 判断账号余额是否为标准 `credit` 积分口径。
+ *
+ * 排除 `zcode`（token）、`gemini`（percent）、`cline`（usd）及显式非 `credit` 单位，
+ * 防止数千万 Token 或百分比/美元混入侧边栏「可用积分」与全局积分池总计。
+ */
+export function isStandardCreditAccount(
+  a: Pick<Account, 'provider' | 'balanceUnit'>,
+): boolean {
+  if (a.balanceUnit !== undefined) return a.balanceUnit === 'credit'
+  return a.provider !== 'zcode' && a.provider !== 'gemini' && a.provider !== 'cline'
+}
+
+/**
+ * 判断临期临时积分包是否已过期（含后端已完成剔除但尚未刷新清除的 expiredUnrefreshed）。
+ */
+export function isExpiringAlreadyExpired(
+  a: Pick<Account, 'creditsExpiring' | 'creditsEarliestExpiry' | 'expiredUnrefreshed'>,
+  now = Date.now(),
+): boolean {
+  if ((a.expiredUnrefreshed ?? 0) > 0) return true
+  const expiring = a.creditsExpiring ?? 0
+  const earliest = a.creditsEarliestExpiry ?? 0
+  return expiring > 0 && earliest > 0 && earliest <= now
+}
+
+/** 实时有效临期积分：优先按 expiryBuckets 分桶扣减，与后端 resolveEffectiveCredits 同口径。 */
+export function effectiveExpiringCredits(
+  a: Pick<Account, 'credits' | 'creditsExpiring' | 'creditsEarliestExpiry' | 'expiryBuckets'>,
+  now = Date.now(),
+): number {
+  const buckets = a.expiryBuckets
+  if (Array.isArray(buckets) && buckets.length > 0) {
+    const validSum = buckets.reduce((s, b) => s + (b.expiry > now && b.amount > 0 ? b.amount : 0), 0)
+    const avail = effectiveAvailableCredits(a, now)
+    return Math.min(avail, Math.round(Math.max(0, validSum) * 1e6) / 1e6)
+  }
+  if (isExpiringAlreadyExpired(a, now)) return 0
+  return Math.max(0, a.creditsExpiring || 0)
+}
+
+/** 实时有效可用积分：优先按 expiryBuckets 仅剔除已过期批次，绝不误扣未过期桶。 */
+export function effectiveAvailableCredits(
+  a: Pick<Account, 'credits' | 'creditsExpiring' | 'creditsEarliestExpiry' | 'expiryBuckets'>,
+  now = Date.now(),
+): number {
+  const total = Math.max(0, a.credits || 0)
+  const buckets = a.expiryBuckets
+  if (Array.isArray(buckets) && buckets.length > 0) {
+    const expiredSum = buckets.reduce((s, b) => s + (b.expiry <= now && b.amount > 0 ? b.amount : 0), 0)
+    return Math.max(0, Math.round((total - Math.min(total, expiredSum)) * 1e6) / 1e6)
+  }
+  const expiring = a.creditsExpiring ?? 0
+  const earliest = a.creditsEarliestExpiry ?? 0
+  if (expiring > 0 && earliest > 0 && earliest <= now) {
+    return Math.max(0, total - Math.max(0, expiring))
+  }
+  return total
+}
+
+/**
  * 「还要等多久」：把剩余时长压成一句话，给「恢复（还剩 7 分钟）」用。
  *
  * 注意：本文件会被后端单测在无 `web/node_modules` 环境下直接 import，故**只能有 `import type`**。

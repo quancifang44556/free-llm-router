@@ -924,6 +924,10 @@ async function listModels(credential: ProviderCredential, signal: AbortSignal): 
 async function chat(credential: ProviderCredential, request: ChatRequest): Promise<Response> {
   const token = accessTokenOf(credential)
   const body: Record<string, unknown> = { ...request.body, model: request.model, stream: true }
+  // 默认开启 include_usage，确保流式响应末尾回传真实 Token 用量供账本统计。
+  if (body.stream_options === undefined) {
+    body.stream_options = { include_usage: true }
+  }
 
   // ⚠️ 必须走 {@link withFirstFrameTimeout}：**不能**把 `request.signal` 直接交给
   // `fetch`（那个信号只在客户端断开时触发 ⇒ 上游不响应时请求无限挂起）。
@@ -1219,6 +1223,7 @@ async function balance(credential: ProviderCredential, signal: AbortSignal): Pro
     total,
     expiring: 0,
     earliestExpiry: 0,
+    unit: 'usd',
     // Cline 的余额是**单一数字**，没有资源包概念。给一个汇总条目，
     // 让面板的明细区显示「账户余额」而不是空白（与参考实现同口径）。
     packages: [{ name: 'Cline 账户余额', amount: total, expiry: 0 }],

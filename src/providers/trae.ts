@@ -2324,6 +2324,7 @@ async function balance(credential: ProviderCredential, signal: AbortSignal): Pro
   }
 
   const packages: Array<{ name: string; amount: number; expiry: number }> = []
+  const now = Date.now()
   let total = 0
   let earliestExpiry = 0
 
@@ -2350,6 +2351,8 @@ async function balance(credential: ProviderCredential, signal: AbortSignal): Pro
     // 不乘会让显示落在 1970 年（`trae-credits.ts:356-362`）。
     const expireSec = readNumber(entry, 'expire_time') ?? 0
     const expiry = expireSec > 0 ? expireSec * 1000 : 0
+    // 过滤已过期的权益包，避免死包虚增可用余额。
+    if (expiry > 0 && expiry <= now) continue
     if (expiry > 0 && (earliestExpiry === 0 || expiry < earliestExpiry)) earliestExpiry = expiry
 
     // ⚠️ 包名用 `display_desc`（实测「每月登录赠送」/「签到奖励」/「免费」），
@@ -2364,7 +2367,7 @@ async function balance(credential: ProviderCredential, signal: AbortSignal): Pro
     total: Math.round(total * 100) / 100,
     // 「即将过期」沿用项目的保守口径：把**已到期**包之外的余额都算作可用，
     // 这里如实汇总有到期时间的包（调用方按需按时间窗再筛）。
-    expiring: Math.round(packages.reduce((sum, pkg) => sum + (pkg.expiry > 0 ? pkg.amount : 0), 0) * 100) / 100,
+    expiring: Math.round(packages.reduce((sum, pkg) => sum + (pkg.expiry > now ? pkg.amount : 0), 0) * 100) / 100,
     earliestExpiry,
     packages,
   }

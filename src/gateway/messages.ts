@@ -31,13 +31,12 @@
 import { BodyTooLargeError, readJsonCapped } from './body.js'
 import {
   aggregateSse,
-  detectErrorFrame,
   findErrorFrameInRaw,
   isEmptyAssistantTurn,
-  parseSseLine,
   sseHeaders,
   type AggregatedCompletion,
 } from './stream.js'
+import { cancelAfterError, SseParser, StreamReader, type ChatFrame } from './sse-core.js'
 import { handleChatCompletions } from './server.js'
 import { buildWebToolContext, detectServerWebTools, lastUserText } from './web-tools.js'
 import { subkeyOf } from './authz.js'
@@ -234,6 +233,9 @@ function extractDocumentText(block: Record<string, unknown>): string {
 function extractBlockText(block: Record<string, unknown>): string {
   if (typeof block.text === 'string') return block.text
   if (typeof block.thinking === 'string') return block.thinking
+  if (block.type === 'tool_reference' && typeof block.tool_name === 'string') {
+    return `[tool_reference: ${block.tool_name}]`
+  }
   if ('content' in block) return flattenContentToText(block.content)
   return ''
 }
@@ -329,6 +331,14 @@ function convertAnthropicMessages(rawMessages: unknown[]): Array<Record<string, 
       throw new MessagesError('each message entry must be an object')
     }
     const role = nonEmptyString(entry.role) ?? 'user'
+    if (role === 'system' || role === 'developer') {
+      const sysText = flattenContentToText(entry.content).trim()
+      if (sysText !== '') {
+        flushToolImages()
+        out.push({ role: 'system', content: sysText })
+      }
+      continue
+    }
     if (role !== 'user' && role !== 'assistant') {
       throw new MessagesError(`unsupported message role: ${role}`)
     }
@@ -490,6 +500,9 @@ function convertAnthropicTools(rawTools: unknown): {
     if (!isObject(item)) continue
     if (isObject(item.function)) {
       out.push(item)
+      continue
+    }
+    if (item.defer_loading === true && nonEmptyString(item.name) === 'DeferredToolPlaceholder') {
       continue
     }
     if (!('input_schema' in item)) {
@@ -907,7 +920,6 @@ export function toAnthropicSse(
   model: string,
   fallbackId?: string,
 ): ReadableStream<Uint8Array> {
-  let buffer = ''
   let started = false
   let finished = false
   let failed = false
@@ -1160,112 +1172,101 @@ export function toAnthropicSse(
     return out
   }
 
-  const processLine = (line: string, controller: TransformStreamDefaultController<Uint8Array>): void => {
-    if (finished || failed) return
-    const trimmed = line.trim()
-    if (trimmed === '') return
-    // 透传上游 / 续写层的 SSE 保活注释帧（如 `: keepalive`），防客户端空闲超时断连
-    if (trimmed.startsWith(':')) {
-      controller.enqueue(encoder.encode(`${trimmed}\n\n`))
-      return
-    }
+  let parser: SseParser
+  let reader: StreamReader
+  let cancelled = false
 
-    const frame = parseSseLine(line)
-    if (frame.kind === 'done') {
-      for (const ev of finalizeStream()) {
-        controller.enqueue(encoder.encode(ev))
+  return new ReadableStream<Uint8Array>({
+    start(controller) {
+      // 注释只用于保活，不触发 Anthropic 状态机
+      parser = new SseParser((line) => controller.enqueue(encoder.encode(`${line}\n\n`)))
+      reader = new StreamReader(upstreamBody)
+    },
+    async pull(controller) {
+      const enqueueEvents = (events: string[]): void => {
+        for (const ev of events) controller.enqueue(encoder.encode(ev))
       }
-      return
-    }
-    if (frame.kind === 'error') {
-      failed = true
-      controller.enqueue(
-        encoder.encode(
-          emitEvent('error', {
-            error: { type: 'api_error', message: frame.error ?? '非预期的上游 SSE 帧' },
-          }),
-        ),
-      )
-      return
-    }
-    if (frame.kind !== 'chunk' || frame.data === undefined) return
 
-    let parsed: Record<string, unknown>
-    try {
-      const obj = JSON.parse(frame.data) as unknown
-      if (!isObject(obj)) return
-      parsed = obj
-    } catch {
-      return
-    }
-
-    const errMsg = detectErrorFrame(parsed)
-    if (errMsg !== undefined) {
-      failed = true
-      controller.enqueue(
-        encoder.encode(
-          emitEvent('error', {
-            error: { type: 'api_error', message: errMsg },
-          }),
-        ),
-      )
-      return
-    }
-
-    for (const ev of ensureMessageStart(parsed)) {
-      controller.enqueue(encoder.encode(ev))
-    }
-
-    if (isObject(parsed.usage)) {
-      latestUsage = parsed.usage
-    }
-
-    const choices = Array.isArray(parsed.choices) ? parsed.choices : []
-    for (const rawChoice of choices) {
-      if (!isObject(rawChoice)) continue
-      const fr = rawChoice.finish_reason
-      if (typeof fr === 'string' && fr !== '') {
-        finishReason = fr
-      }
-      const carrier = isObject(rawChoice.delta)
-        ? rawChoice.delta
-        : isObject(rawChoice.message)
-          ? rawChoice.message
-          : undefined
-      if (carrier !== undefined) {
-        for (const ev of applyCarrier(carrier)) {
-          controller.enqueue(encoder.encode(ev))
+      const handleFrame = (frame: ChatFrame): void => {
+        if (finished || failed) return
+        if (frame.kind === 'done') {
+          enqueueEvents(finalizeStream())
+          return
         }
-      }
-    }
-  }
-
-  const decoder = new TextDecoder()
-  return upstreamBody.pipeThrough(
-    new TransformStream<Uint8Array, Uint8Array>({
-      transform(chunk, controller) {
-        buffer += decoder.decode(chunk, { stream: true })
-        let nl = buffer.indexOf('\n')
-        while (nl >= 0) {
-          const line = buffer.slice(0, nl)
-          buffer = buffer.slice(nl + 1)
-          nl = buffer.indexOf('\n')
-          processLine(line, controller)
+        if (frame.kind === 'error') {
+          failed = true
+          controller.enqueue(
+            encoder.encode(
+              emitEvent('error', {
+                error: { type: 'api_error', message: frame.error },
+              }),
+            ),
+          )
+          return
         }
-      },
-      flush(controller) {
-        const tail = (buffer + decoder.decode()).trim()
-        if (tail !== '') {
-          processLine(tail, controller)
+        const parsed = frame.chunk
+        enqueueEvents(ensureMessageStart(parsed))
+        if (isObject(parsed.usage)) {
+          latestUsage = parsed.usage
         }
-        if (!finished && !failed) {
-          for (const ev of finalizeStream()) {
-            controller.enqueue(encoder.encode(ev))
+        const choices = Array.isArray(parsed.choices) ? parsed.choices : []
+        for (const rawChoice of choices) {
+          if (!isObject(rawChoice)) continue
+          const fr = rawChoice.finish_reason
+          if (typeof fr === 'string' && fr !== '') {
+            finishReason = fr
+          }
+          const carrier = isObject(rawChoice.delta)
+            ? rawChoice.delta
+            : isObject(rawChoice.message)
+              ? rawChoice.message
+              : undefined
+          if (carrier !== undefined) {
+            enqueueEvents(applyCarrier(carrier))
           }
         }
-      },
-    }),
-  )
+      }
+
+      try {
+        while (await reader.readFrames(parser, handleFrame)) {
+          const capacity = controller.desiredSize
+          if (capacity === null || capacity <= 0) return
+        }
+        if (cancelled) return
+        if (!finished && !failed) {
+          enqueueEvents(finalizeStream())
+        }
+        try {
+          controller.close()
+        } catch {
+          // 忽略已关闭流
+        }
+      } catch (err) {
+        await cancelAfterError(reader, err)
+        if (!cancelled) {
+          try {
+            controller.enqueue(
+              encoder.encode(
+                emitEvent('error', {
+                  error: {
+                    type: 'api_error',
+                    message: err instanceof Error ? err.message : String(err),
+                  },
+                }),
+              ),
+            )
+            controller.close()
+          } catch {
+            // 忽略
+          }
+        }
+      }
+    },
+    cancel(reason) {
+      cancelled = true
+      return reader.cancel(reason)
+    },
+  })
 }
 
 // ─────────────────────────── Token 估算（count_tokens） ───────────────────────────
@@ -1487,23 +1488,29 @@ export async function handleMessages(
     }
   }
 
-  // 非流式：聚合上游 SSE 流并执行与 Chat / Responses 完全一致的流内错误与空回复守卫
-  const reader = inner.response.body.getReader()
+  // 非流式：聚合上游 SSE 流（带 32 MiB 上限），并执行与 Chat / Responses 完全一致的流内错误与空回复守卫
+  const NON_STREAMING_MAX_BYTES = 32 * 1024 * 1024
+  const reader = new StreamReader(inner.response.body)
   const decoder = new TextDecoder()
   let raw = ''
+  let totalBytes = 0
   try {
     for (;;) {
-      const { done, value } = await reader.read()
-      if (done) break
-      raw += decoder.decode(value, { stream: true })
+      const result = await reader.read()
+      if (result.done) break
+      totalBytes += result.value.byteLength
+      if (totalBytes > NON_STREAMING_MAX_BYTES) {
+        await reader.cancel('non-streaming SSE body exceeded 32 MiB limit')
+        return {
+          response: anthropicErrorJson('上游非流式响应体超过 32 MiB 上限', 502, 'api_error'),
+        }
+      }
+      raw += decoder.decode(result.value, { stream: true })
     }
     raw += decoder.decode()
-  } finally {
-    try {
-      reader.releaseLock()
-    } catch {
-      // 忽略
-    }
+  } catch (error) {
+    await cancelAfterError(reader, error)
+    throw error
   }
 
   const aggregated = aggregateSse(raw, { model, now: Date.now() })

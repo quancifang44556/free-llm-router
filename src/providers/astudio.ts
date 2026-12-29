@@ -76,6 +76,7 @@ export const ASTUDIO_BOOTSTRAP_MODELS: readonly ProviderModel[] = [
 const EXTRA_CATALOG: readonly ProviderModel[] = ASTUDIO_BOOTSTRAP_MODELS.slice(7)
 
 const migratedKeys = new Map<string, Promise<boolean>>()
+const MIGRATED_KEYS_MAX = 512
 
 export function resetAStudioMigrationCache(): void {
   migratedKeys.clear()
@@ -424,6 +425,10 @@ export async function exchangeAStudioModelToken(
 }
 
 async function resolveModelBearerToken(credential: ProviderCredential, signal: AbortSignal): Promise<string> {
+  const cachedExtra = (credential.extras['modelBearerToken'] ?? '').trim()
+  if (cachedExtra !== '' && cachedExtra !== PENDING_EXCHANGE_TOKEN) {
+    return cachedExtra
+  }
   if (credential.accessToken !== '' && credential.accessToken !== PENDING_EXCHANGE_TOKEN) {
     return credential.accessToken
   }
@@ -437,15 +442,20 @@ async function resolveModelBearerToken(credential: ProviderCredential, signal: A
   }
   const token = await exchangeAStudioModelToken(session, signal)
   credential.accessToken = token
+  credential.extras['modelBearerToken'] = token
   return token
 }
 
-/** 新计费迁移：每个 `(uid, token)` 进程内尽力执行一次，失败不阻断模型请求。 */
+/** 新计费迁移：每个 `(uid, token 短指纹)` 进程内尽力执行一次，失败不阻断且允许后续重试。 */
 async function ensureBillingMigrated(token: string, uid: string): Promise<void> {
   if (token === '' || uid === '') return
-  const key = `${uid}\n${token}`
+  const key = `${uid}:${fnv1a64Hex(token).slice(0, 12)}`
   let task = migratedKeys.get(key)
   if (task === undefined) {
+    if (migratedKeys.size >= MIGRATED_KEYS_MAX) {
+      const oldest = migratedKeys.keys().next().value
+      if (oldest !== undefined) migratedKeys.delete(oldest)
+    }
     task = (async () => {
       const deadline = Date.now() + MIGRATION_TIMEOUT_MS
       const idempotencyKey = crypto.randomUUID()
@@ -476,7 +486,10 @@ async function ensureBillingMigrated(token: string, uid: string): Promise<void> 
     })()
     migratedKeys.set(key, task)
   }
-  await task
+  const ok = await task
+  if (!ok && migratedKeys.get(key) === task) {
+    migratedKeys.delete(key)
+  }
 }
 
 // ─────────────────────────── 模型目录 ───────────────────────────

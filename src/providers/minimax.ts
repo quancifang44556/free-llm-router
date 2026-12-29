@@ -1888,7 +1888,9 @@ async function balance(credential: ProviderCredential, signal: AbortSignal): Pro
     })
   }
 
+  const now = Date.now()
   let total = 0
+  let expiring = 0
   let earliestExpiry = 0
   const packages: Array<{ name: string; amount: number; expiry: number }> = []
   for (const raw of details ?? []) {
@@ -1896,19 +1898,23 @@ async function balance(credential: ProviderCredential, signal: AbortSignal): Pro
     if (entry === undefined) continue
     const remaining = looseNumber(entry.remaining_amount)
     if (remaining === undefined) continue
-    total += remaining
     const expiry = parseTimestamp(entry.expire_at_ms) ?? 0
-    if (expiry > 0 && (earliestExpiry === 0 || expiry < earliestExpiry)) earliestExpiry = expiry
+    // 过滤已过期的积分包，防止死包虚增可用总额与临期统计。
+    if (expiry > 0 && expiry <= now) continue
+    total += remaining
+    if (expiry > now) {
+      expiring += remaining
+      if (earliestExpiry === 0 || expiry < earliestExpiry) earliestExpiry = expiry
+    }
     // ⚠️ 明细名**不编造**：`credit_type` 的语义未实测（参考实现也刻意留空 packages），
     // 故用序号占位，只保证金额与到期时间真实。
     packages.push({ name: `积分包 ${packages.length + 1}`, amount: remaining, expiry })
   }
+  if (expiring <= 0) earliestExpiry = 0
 
   return {
     total,
-    // ⚠️ `expiredTotal` 恒 0：`details[]` 里没有区分「本周期有效」的标志，
-    // 不凭猜测分类。`expiring` 同理留 0，真实到期时间在 packages 里如实给出。
-    expiring: 0,
+    expiring,
     earliestExpiry,
     packages,
   }

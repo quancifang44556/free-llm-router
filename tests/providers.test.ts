@@ -2544,8 +2544,8 @@ test('🔴 余额刷新撞 401 必须尝试续期，续期救不回来才自动�
   assert.ok(/isAuth.*provider\.refresh === undefined\) throw error/s.test(fn) ||
     /if \(!isAuth \|\| provider\.refresh === undefined\) throw error/.test(fn),
     '⚠️ 余额刷新必须区分鉴权错误并尝试续期')
-  assert.ok(/await provider\.refresh\(credential, AbortSignal\.timeout\(30_000\)\)/.test(fn),
-    '⚠️ 必须真的调 refresh')
+  assert.ok(/await (refreshWithSingleflight\(\s*provider,\s*account\.uid,\s*credential,|provider\.refresh\(credential, AbortSignal\.timeout\(30_000\)\))/s.test(fn),
+    '⚠️ 必须真的调续期（含 singleflight 互斥）')
   assert.ok(/b = await provider\.balance\(fresh,/.test(fn),
     '⚠️ 续期后必须重试一次余额查询（续期成功就该救活）')
 

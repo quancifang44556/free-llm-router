@@ -688,7 +688,7 @@ test('DoubaoWork: balance() 三接口聚合（含免费体验次数卡）与 che
                 {
                   source_display_text: '新客免费体验',
                   card_key: 'free_trial_card',
-                  expire_time: '2026-12-20T00:00:00Z',
+                  expire_time: new Date(Date.now() + 7 * 86_400_000).toISOString(),
                   track_params: { card_balance: 30 },
                 },
               ],

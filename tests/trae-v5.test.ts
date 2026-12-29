@@ -365,10 +365,10 @@ test('v5 图片：三步上传、顺序映射 image_id、同图去重缓存与�
       return jsonResponse({
         session_key: `sk-${idx}`,
         store_infos: [{ auth: `auth-${idx}`, store_uri: `store/${idx}` }],
-        upload_hosts: ['https://upload.example.test'],
+        upload_hosts: ['https://p3-sign.byteimg.com'],
       })
     }
-    if (url.startsWith('https://upload.example.test/store/')) {
+    if (url.startsWith('https://p3-sign.byteimg.com/store/')) {
       putCrcs.push(h.get('content-crc32') ?? '')
       const bytes = init?.body instanceof Uint8Array ? init.body : new Uint8Array(0)
       putPayloads.push(Buffer.from(bytes).toString('base64'))

@@ -456,3 +456,68 @@ test('count_tokens：CJK 按字估算，巨幅截图 base64 按固定 1600 token
   assert.ok(data.input_tokens >= 1600 && data.input_tokens < 1700, `actual=${data.input_tokens}`)
   assert.equal(estimateMessagesTokens('data:image/png;base64,' + hugeBase64), 1600)
 })
+
+test('Claude Code 2.1.358 兼容：messages[] 中 system/developer 角色、DeferredToolPlaceholder 与 tool_reference', () => {
+  const chat = messagesToChatBody(
+    {
+      tools: [
+        {
+          name: 'DeferredToolPlaceholder',
+          description: 'Reserved placeholder that keeps deferred tool loading active; never call this tool.',
+          input_schema: { type: 'object', properties: {} },
+          defer_loading: true,
+        },
+        {
+          name: 'Read',
+          description: 'Read file',
+          input_schema: { type: 'object', properties: { file_path: { type: 'string' } } },
+        },
+      ],
+      messages: [
+        { role: 'user', content: 'hi' },
+        { role: 'system', content: '# Environment\nPlatform: win32' },
+        { role: 'system', content: '   ' },
+        { role: 'developer', content: [{ type: 'text', text: 'extra rule' }] },
+        {
+          role: 'assistant',
+          content: [{ type: 'tool_use', id: 'toolu_search', name: 'ToolSearch', input: { query: 'fastsh' } }],
+        },
+        {
+          role: 'user',
+          content: [
+            {
+              type: 'tool_result',
+              tool_use_id: 'toolu_search',
+              content: [{ type: 'tool_reference', tool_name: 'mcp__fastsh__run' }],
+            },
+          ],
+        },
+      ],
+    },
+    'workbuddy/kimi-k3.2-flash',
+  )
+
+  const msgs = chat.messages as Array<{ role: string; content: unknown }>
+  assert.deepEqual(
+    msgs.map((m) => m.role),
+    ['user', 'system', 'system', 'assistant', 'tool'],
+  )
+  assert.equal(msgs[1]!.content, '# Environment\nPlatform: win32')
+  assert.equal(msgs[2]!.content, 'extra rule')
+  assert.equal(msgs[4]!.content, '[tool_reference: mcp__fastsh__run]')
+
+  const tools = chat.tools as Array<{ function: { name: string } }>
+  assert.deepEqual(
+    tools.map((t) => t.function.name),
+    ['Read'],
+  )
+
+  assert.throws(
+    () =>
+      messagesToChatBody(
+        { messages: [{ role: 'moderator', content: 'hi' }] },
+        'm',
+      ),
+    MessagesError,
+  )
+})

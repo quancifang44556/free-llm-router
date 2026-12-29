@@ -1253,6 +1253,38 @@ function cleanupToolPairing(messages: unknown[]): unknown[] {
  * 读取就会消费流。错误帧交给网关的 `detectErrorFrame` 处理
  * （它已认 OpenAI 标准 `{error:{...}}` 形态，`gateway/stream.ts:78-85`）。
  */
+const FIRST_FRAME_TIMEOUT_MS = 120_000
+
+/** 仅在等待响应头阶段生效的首帧超时守卫；拿到响应头即撤除定时器，避免截断长流。 */
+function withFirstFrameTimeout(
+  label: string,
+  clientSignal: AbortSignal,
+  send: (signal: AbortSignal) => Promise<Response>,
+): Promise<Response> {
+  const controller = new AbortController()
+  const onClientAbort = (): void => controller.abort(clientSignal.reason)
+  if (clientSignal.aborted) controller.abort(clientSignal.reason)
+  else clientSignal.addEventListener('abort', onClientAbort, { once: true })
+  const timer = setTimeout(() => {
+    const timeout = new Error(
+      `${label} 首帧超时：${Math.round(FIRST_FRAME_TIMEOUT_MS / 1000)} 秒内没有收到响应头`
+      + '（上游不响应或连接半开，已中止本次请求）。',
+    )
+    timeout.name = 'TimeoutError'
+    controller.abort(timeout)
+  }, FIRST_FRAME_TIMEOUT_MS)
+  let gotResponse = false
+  return send(controller.signal)
+    .then((response) => {
+      gotResponse = true
+      return response
+    })
+    .finally(() => {
+      clearTimeout(timer)
+      if (!gotResponse) clientSignal.removeEventListener('abort', onClientAbort)
+    })
+}
+
 async function chat(credential: ProviderCredential, request: ChatRequest): Promise<Response> {
   await ensureRaccoonIamConfirm(credential, request.signal)
 
@@ -1261,13 +1293,16 @@ async function chat(credential: ProviderCredential, request: ChatRequest): Promi
 
   const sendOnce = async (payloadBody: string): Promise<Response> => {
     try {
-      return await fetch(`${RACCOON_API_BASE}${RACCOON_LLM_PREFIX}/chat/completions`, {
-        method: 'POST',
-        headers,
-        body: payloadBody,
-        signal: request.signal,
-      })
+      return await withFirstFrameTimeout('Raccoon', request.signal, (signal) =>
+        fetch(`${RACCOON_API_BASE}${RACCOON_LLM_PREFIX}/chat/completions`, {
+          method: 'POST',
+          headers,
+          body: payloadBody,
+          signal,
+        }),
+      )
     } catch (error) {
+      if (error instanceof Error && error.name === 'TimeoutError') throw error
       throw new ProviderError({
         provider: 'raccoon',
         message: `Raccoon 对话请求失败：${error instanceof Error ? error.message : String(error)}`,

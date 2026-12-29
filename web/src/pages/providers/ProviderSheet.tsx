@@ -8,7 +8,7 @@ import { Input, Switch } from '@/components/ui/input'
 import { Empty, ProviderAvatar, Segmented, Skeleton } from '@/components/ui/misc'
 import { useSetProviderDisabled } from '@/lib/config'
 import { useBatchRefreshBalance, useProviderModels, useProviders, usePins, useSetPin, useToggleProviderModels } from '@/lib/queries'
-import { accountStatus, STATUS_META } from '@/lib/status'
+import { accountStatus, effectiveAvailableCredits, STATUS_META } from '@/lib/status'
 import type { Account, PinMode, Provider } from '@/lib/types'
 import { cn, fmtInt } from '@/lib/utils'
 import { ImportForm } from './AddAccountDialog'
@@ -78,7 +78,8 @@ function SheetBody({ provider, accounts, initialTab }: { provider: Provider; acc
   const batchBalance = useBatchRefreshBalance()
   const disabled = providers.data?.disabled?.includes(provider.id) ?? false
   const ok = accounts.filter((a) => accountStatus(a) === 'ok').length
-  const credits = accounts.reduce((s, a) => s + a.credits, 0)
+  const now = Date.now()
+  const credits = accounts.reduce((s, a) => s + effectiveAvailableCredits(a, now), 0)
   const activeAccounts = accounts.filter((a) => !a.disabled)
   const canBalance = provider.capabilities.balance
   const balanceHint = providerBalanceHint(provider)
@@ -310,7 +311,7 @@ function ModelsTab({ provider, hasAccounts }: { provider: Provider; hasAccounts:
       <div className="mb-3 flex flex-wrap items-center gap-2">
         <div className="relative min-w-0 basis-full sm:flex-1">
           <Search className="text-muted-foreground absolute top-1/2 left-2.5 size-4 -translate-y-1/2" strokeWidth={1.75} />
-          <Input value={kw} onChange={(e) => setKw(e.target.value)} aria-label="搜索模型" placeholder="搜索模型" className="h-8 pl-8 text-[13px]" />
+          <Input value={kw} onChange={(e) => setKw(e.target.value)} aria-label="搜索模型" placeholder="搜索模型" className="h-8 pl-8 text-[16px] sm:text-[13px]" />
         </div>
         <div className="flex shrink-0 items-center gap-2">
           <Button

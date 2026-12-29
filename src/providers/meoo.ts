@@ -394,17 +394,51 @@ export async function listModels(
 /**
  * 发起对话请求（OpenAI 兼容协议，支持流式与非流式透传）。
  */
+const FIRST_FRAME_TIMEOUT_MS = 120_000
+
+/** 仅在等待响应头阶段生效的首帧超时守卫；拿到响应头即撤除定时器，避免截断长流。 */
+function withFirstFrameTimeout(
+  label: string,
+  clientSignal: AbortSignal,
+  send: (signal: AbortSignal) => Promise<Response>,
+): Promise<Response> {
+  const controller = new AbortController()
+  const onClientAbort = (): void => controller.abort(clientSignal.reason)
+  if (clientSignal.aborted) controller.abort(clientSignal.reason)
+  else clientSignal.addEventListener('abort', onClientAbort, { once: true })
+  const timer = setTimeout(() => {
+    const timeout = new Error(
+      `${label} 首帧超时：${Math.round(FIRST_FRAME_TIMEOUT_MS / 1000)} 秒内没有收到响应头`
+      + '（上游不响应或连接半开，已中止本次请求）。',
+    )
+    timeout.name = 'TimeoutError'
+    controller.abort(timeout)
+  }, FIRST_FRAME_TIMEOUT_MS)
+  let gotResponse = false
+  return send(controller.signal)
+    .then((response) => {
+      gotResponse = true
+      return response
+    })
+    .finally(() => {
+      clearTimeout(timer)
+      if (!gotResponse) clientSignal.removeEventListener('abort', onClientAbort)
+    })
+}
+
 export async function chat(
   credential: ProviderCredential,
   request: ChatRequest,
 ): Promise<Response> {
   const model = request.model || MEOO_DEFAULT_MODEL
+  const isStream = request.body['stream'] === true
   const body: Record<string, unknown> = {
     ...request.body,
     model,
+    ...(isStream && request.body['stream_options'] === undefined
+      ? { stream_options: { include_usage: true } }
+      : {}),
   }
-
-  const isStream = body['stream'] === true
   const headers: Record<string, string> = {
     'Content-Type': 'application/json',
     'Authorization': `Bearer ${credential.accessToken}`,
@@ -418,12 +452,14 @@ export async function chat(
   }
 
   try {
-    const res = await fetch(MEOO_CHAT_COMPLETIONS_URL, {
-      method: 'POST',
-      headers,
-      body: JSON.stringify(body),
-      signal: request.signal,
-    })
+    const res = await withFirstFrameTimeout('Meoo', request.signal, (signal) =>
+      fetch(MEOO_CHAT_COMPLETIONS_URL, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify(body),
+        signal,
+      }),
+    )
 
     if (!res.ok) {
       const text = await res.text().catch(() => '')

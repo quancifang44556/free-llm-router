@@ -726,6 +726,15 @@ function stepRefused(step: string, status: number, text: string): ProviderError 
       message: `妙手余额不足（${step} HTTP ${status}）：${said}`,
     })
   }
+  if (status >= 400 && status < 500 && status !== 403) {
+    return new ProviderError({
+      provider: CATPAW_PROVIDER_ID,
+      httpStatus: status,
+      retryable: false,
+      kind: 'bad_request',
+      message: `妙手 ${step} 请求错误（HTTP ${status}）：${said}`,
+    })
+  }
   return new ProviderError({
     provider: CATPAW_PROVIDER_ID,
     httpStatus: status >= 500 ? status : 502,

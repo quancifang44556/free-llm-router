@@ -77,8 +77,8 @@ test('🔴 临期专享（非严格）只做排序偏好，**不得**把候选�
   // ① candidateBlock 仅在严格模式 expiringStrict 下返回 'expired'，绝不因 expiringOnly 硬过滤
   assert.ok(!/expiringOnly/.test(candidateBlockSrc),
     '⚠️ expiring/ 不得在 candidateBlock 里硬过滤 —— 快照延迟会把整池判成「无临期额度」')
-  assert.ok(/if \(rules\.expiringStrict === true && !\(state\.creditsExpiring > 0 && state\.creditsEarliestExpiry > now\)\) return 'expired'/.test(candidateBlockSrc),
-    '⚠️ expiringonly/ 必须硬过滤（用完就停的语义要求）')
+  assert.ok(/if \(rules\.expiringStrict === true && !\(eff\.expiring > 0 && eff\.earliestExpiry > now\)\) return 'expired'/.test(candidateBlockSrc),
+    '⚠️ expiringonly/ 必须按实时有效额度硬过滤（用完或已过期即停的语义要求）')
 
   // ② pick() 只把 expiringStrict 传进过滤规则，不传 expiringOnly 做硬过滤
   assert.ok(/expiringStrict:\s*request\.expiringStrict/.test(pickBlock),

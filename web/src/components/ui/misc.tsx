@@ -23,7 +23,7 @@ export function Segmented<T extends string>({
         'no-scrollbar inline-flex h-9 max-w-full min-w-0 items-center overflow-x-auto rounded-xl bg-black/[0.05] p-1 dark:bg-white/[0.06]',
         className,
       )}
-      role="tablist"
+      role="group"
     >
       {options.map((o) => {
         const active = o.value === value
@@ -31,8 +31,7 @@ export function Segmented<T extends string>({
           <button
             key={o.value}
             type="button"
-            role="tab"
-            aria-selected={active}
+            aria-pressed={active}
             onClick={() => onChange(o.value)}
             className={cn(
               'inline-flex h-7 shrink-0 cursor-pointer items-center gap-1.5 rounded-lg px-3 text-[13px] font-medium whitespace-nowrap',

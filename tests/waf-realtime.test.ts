@@ -221,10 +221,10 @@ test('⚠️ 真实对话任务都在 NEEDS_REAL_CHAT 集合里（保证默认�
   }
 })
 
-test('⚠️ 真实对话计划的步数比零消耗计划多（多出的正是真实对话任务）', () => {
+test('⚠️ 真实对话计划的步数比零消耗计划多（含真实对话任务与日常/对话间的余额隔离采样）', () => {
   const zero = planGrowth().length
   const full = planGrowth({ includeRealChat: true }).length
-  assert.equal(full - zero, REAL_CHAT_ACTIONS.length * 2, '每个真实对话任务贡献 2 步')
+  assert.equal(full - zero, REAL_CHAT_ACTIONS.length * 2 + 1, '每个真实对话任务贡献 2 步，另加 1 步前置余额隔离采样')
 })
 
 // ─────────────────── 夜猫子窗口（窗口外跑会白花配额） ───────────────────

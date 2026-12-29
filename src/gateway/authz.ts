@@ -85,6 +85,8 @@ export interface ApiKeyExtractOptions {
   allowXApiKey?: boolean
   /** 仅对显式白名单的只读路径（如 `GET /v1/balance-summary`）开启 `?key=` 支持。 */
   allowQueryKey?: boolean
+  /** 为 true 时在同一 DO 原子临界区内校验并预占一次请求配额（防并发 TOCTOU 击穿 maxRequests）。 */
+  reserveRequest?: boolean
 }
 
 /**
@@ -215,9 +217,22 @@ export async function authenticate(
   }
   if (record === undefined) return { kind: 'none' }
 
-  // ③ 配额 / 范围检查。
+  // ③ 原子校验配额 / 范围（并按需在同一个 DO 临界区内占住请求名额，防并发 TOCTOU 击穿 maxRequests）。
   const now = Date.now()
   const ip = clientIpOf(request)
+  const reserveRequest = options?.reserveRequest === true
+  if (typeof pool.verifyAndReserveSubkey === 'function') {
+    const res = await pool
+      .verifyAndReserveSubkey({ id: record.id, reserveRequest, now, ip, model })
+      .catch(() => undefined)
+    if (res === undefined) return { kind: 'none' }
+    if (!res.ok) {
+      if (res.reason === 'not_found') return { kind: 'none' }
+      return { kind: 'subkey-denied', record: res.record ?? record, reason: res.message, status: res.status }
+    }
+    return { kind: 'subkey', record: res.record }
+  }
+
   let usage = await pool.getApiKeyUsage(record.id).catch(() => undefined)
   if (usage === undefined) return { kind: 'none' }
 
@@ -319,6 +334,7 @@ export function subkeyOf(ctx: object | undefined): ApiKeyRecord | undefined {
 /**
  * 用量已知时调用：把真实 token 补进子密钥配额。
  *
+ * 显式将异步任务挂载到 `ctx.waitUntil(task)`（若存在），防止 Workers 在响应结束后丢弃流式记账。
  * ⚠️ 不 `await`、不抛错：记账失败最多让配额失真，不该影响已经成功的响应。
  */
 export function settleSubkeyUsage(
@@ -331,7 +347,17 @@ export function settleSubkeyUsage(
   if (ctx === undefined) return
   const entry = subkeyByCtx.get(ctx)
   if (entry === undefined) return
-  void settleUsage(env, entry.record, input, output, model, entry.ip)
+  const task = settleUsage(env, entry.record, input, output, model, entry.ip)
+  const waitUntil = (ctx as { waitUntil?: (p: Promise<unknown>) => void }).waitUntil
+  if (typeof waitUntil === 'function') {
+    try {
+      waitUntil.call(ctx, task)
+      return
+    } catch {
+      // 某些测试桩 waitUntil 不可调用时回退为后台自然执行
+    }
+  }
+  void task
 }
 
 /**

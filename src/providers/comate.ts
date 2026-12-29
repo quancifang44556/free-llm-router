@@ -987,7 +987,25 @@ async function postComateJson(
       message: `Comate ${what}触发限流（HTTP 429）`,
     })
   }
+  if (res.status === 402) {
+    throw new ProviderError({
+      provider: COMATE_PROVIDER_ID,
+      httpStatus: 402,
+      retryable: true,
+      kind: 'credit_exhausted',
+      message: `Comate ${what}积分不足（HTTP 402）：${redactSecret(text.slice(0, 240), license)}`,
+    })
+  }
   if (!res.ok) {
+    if (res.status >= 400 && res.status < 500) {
+      throw new ProviderError({
+        provider: COMATE_PROVIDER_ID,
+        httpStatus: res.status,
+        retryable: false,
+        kind: 'bad_request',
+        message: `Comate ${what}请求错误（HTTP ${res.status}）：${redactSecret(text.slice(0, 240), license)}`,
+      })
+    }
     throw new ProviderError({
       provider: COMATE_PROVIDER_ID,
       httpStatus: res.status >= 500 ? res.status : 502,
@@ -1211,11 +1229,20 @@ async function* executeComateTurn(options: {
     const ct = (res.headers.get('content-type') ?? '').toLowerCase()
     if (!ct.includes('text/event-stream') || res.body === null) {
       const text = await res.text().catch(() => '')
-      const status = res.status === 401 || res.status === 403 ? 401 : res.status === 429 ? 429 : 502
+      const isBadReq4xx = res.status >= 400 && res.status < 500 && res.status !== 401 && res.status !== 403 && res.status !== 429 && res.status !== 402
+      const status =
+        res.status === 401 || res.status === 403
+          ? 401
+          : res.status === 429 || res.status === 402
+            ? res.status
+            : isBadReq4xx
+              ? res.status
+              : 502
       throw new ProviderError({
         provider: COMATE_PROVIDER_ID,
         httpStatus: status,
-        retryable: status === 429 || res.status >= 500,
+        retryable: status === 429 || status === 402 || res.status >= 500,
+        ...(isBadReq4xx ? { kind: 'bad_request' } : {}),
         message: `Comate 执行未返回事件流（HTTP ${res.status}）：${redactSecret(text.slice(0, 240), license)}`,
       })
     }

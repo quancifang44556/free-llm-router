@@ -304,7 +304,7 @@ test('request_logs：超过 maxRows 上限时精准裁剪最老记录（同 real
   }
 })
 
-test('recordCreditSnapshot：节流去重、余额变动立即落盘、以及 30 天惰性清理', () => {
+test('recordCreditSnapshot：节流去重、余额变动立即落盘、以及 90 天惰性清理', () => {
   const { db, sql } = createMemorySql()
   try {
     const DAY = 24 * 60 * 60 * 1000
@@ -312,11 +312,11 @@ test('recordCreditSnapshot：节流去重、余额变动立即落盘、以及 30
     const now = 1_760_000_000_000
     const minGapMs = 10 * MIN
 
-    // 先写入两条历史记录：31 天前（应被后续惰性清理）与 29 天前（应保留）
+    // 先写入两条历史记录：91 天前（应被后续惰性清理）与 89 天前（应保留）
     assert.equal(
       recordCreditSnapshot(
         sql,
-        { realm: 'cn', uid: 'u-old', provider: 'buddy', credits: 500, at: now - 31 * DAY },
+        { realm: 'cn', uid: 'u-old', provider: 'buddy', credits: 500, at: now - 91 * DAY },
         minGapMs,
       ),
       true,
@@ -324,7 +324,7 @@ test('recordCreditSnapshot：节流去重、余额变动立即落盘、以及 30
     assert.equal(
       recordCreditSnapshot(
         sql,
-        { realm: 'cn', uid: 'u-keep', provider: 'buddy', credits: 600, at: now - 29 * DAY },
+        { realm: 'cn', uid: 'u-keep', provider: 'buddy', credits: 600, at: now - 89 * DAY },
         minGapMs,
       ),
       true,

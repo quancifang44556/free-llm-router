@@ -41,7 +41,9 @@ import {
   type GatewayMiddlewareConfig,
   type SwapAlertEntry,
 } from './middleware.js'
-import { ERROR_CHECK_FRAMES, ERROR_HINT_PATTERN, detectErrorFrame, parseSseLine } from './stream.js'
+import { ERROR_CHECK_FRAMES, ERROR_HINT_PATTERN, detectErrorFrame } from './stream.js'
+import { cancelAfterError, SseParser, StreamReader, type SseFrame } from './sse-core.js'
+import { producedVisibleOutput } from './zero-output.js'
 
 // ═══════════════════════════════════════════════════════════════════════════
 // 统一阶段顺序常量
@@ -223,16 +225,29 @@ function createBuiltinHooks(): GatewayHookDefinition[] {
     order: GATEWAY_HOOK_ORDER.INBOUND_SWAP_DETECT,
     isEnabled: (ctx) => ctx.config.enabled === true && ctx.config.swapDetect.enabled === true,
     createStreamSession: (ctx) => {
-      // 单次成功响应内仅对首个含非空 `model` 字段的非错误数据帧观测比对一次；
+      // 单次成功响应内延迟至首个确认含可见产出的非错误数据帧再写入上报，与非流式口径一致；
       // 纯观测只读：绝不修改帧、绝不抛错、绝不触发换号或冷却。
       let checked = false
+      let pendingServedModel = ''
       return {
         onChunk: (rawData) => {
           if (!checked) {
-            const servedModel = extractModelFromChunkJson(rawData)
+            const frameModel = extractModelFromChunkJson(rawData)
+            if (frameModel !== '' && pendingServedModel === '') {
+              pendingServedModel = frameModel
+            }
+            const servedModel = pendingServedModel || frameModel
             if (servedModel !== '') {
-              checked = true
-              runSwapObservation(ctx, servedModel)
+              let hasVisible = false
+              try {
+                hasVisible = producedVisibleOutput(JSON.parse(rawData))
+              } catch {
+                hasVisible = false
+              }
+              if (hasVisible) {
+                checked = true
+                runSwapObservation(ctx, servedModel)
+              }
             }
           }
           return rawData
@@ -616,36 +631,38 @@ export function wrapInboundStreamHooks(
     }
   }
 
-  let activeReader: ReadableStreamDefaultReader<Uint8Array> | undefined
+  let activeReader: StreamReader | undefined
+
+  let cancelled = false
 
   return new ReadableStream<Uint8Array>({
     async start(controller) {
-      const reader = upstreamBody.getReader()
+      const reader = new StreamReader(upstreamBody)
       activeReader = reader
-      const decoder = new TextDecoder()
       const encoder = new TextEncoder()
-      let buffer = ''
       let frameSeq = 0
       let directPassthrough = false
       let flushed = false
 
       const enqueueText = (text: string): void => {
-        if (text !== '') controller.enqueue(encoder.encode(text))
+        if (cancelled || text === '') return
+        try {
+          controller.enqueue(encoder.encode(text))
+        } catch {
+          cancelled = true
+        }
       }
 
       const emitChunk = (dataJson: string): void => {
         enqueueText(`data: ${dataJson}\n\n`)
       }
 
-      const processLine = (line: string): void => {
-        const trimmed = line.trim()
-        if (trimmed === '') return
-        if (trimmed.startsWith(':')) {
-          enqueueText(`${trimmed}\n\n`)
-          return
-        }
-        const frame = parseSseLine(line)
-        if (frame.kind === 'done') {
+      const parser = new SseParser((comment) => {
+        enqueueText(`${comment}\n\n`)
+      })
+
+      const processFrame = (event: SseFrame): void => {
+        if (event.done) {
           if (!flushed) {
             flushed = true
             flushSessions(emitChunk)
@@ -653,41 +670,74 @@ export function wrapInboundStreamHooks(
           enqueueText('data: [DONE]\n\n')
           return
         }
-        if (frame.kind === 'chunk' && frame.data !== undefined) {
-          frameSeq += 1
-          if (frameSeq <= ERROR_CHECK_FRAMES && isErrorChunkPayload(frame.data)) {
-            // 错误帧原样透传给下游 streamResponse，绝不进入 swap-detect / think-tags
-            emitChunk(frame.data)
-            return
+        const payload = event.data.trim()
+        if (payload === '') return
+        // 兼容省略事件间空行、每行独立发送一个完整 JSON 对象的 Chat 上游
+        const parts = payload.includes('\n')
+          ? payload.split(/(?<=\})[ \t]*\n[ \t]*(?=\{|\[DONE\])/u)
+          : [payload]
+        for (const rawPart of parts) {
+          const part = rawPart.trim()
+          if (part === '') continue
+          if (part === '[DONE]') {
+            if (!flushed) {
+              flushed = true
+              flushSessions(emitChunk)
+            }
+            enqueueText('data: [DONE]\n\n')
+            continue
           }
-          const transformed = runChunkThroughSessions(frame.data)
+          if (!part.startsWith('{')) {
+            if (event.event !== undefined) enqueueText(`event: ${event.event}\n`)
+            enqueueText(`data: ${part}\n\n`)
+            continue
+          }
+          // 若多行 data JSON 被拆成多行，经 SseParser 合并后压为单行 JSON 再交给钩子与下游
+          const normalized = part.includes('\n')
+            ? (() => {
+                try {
+                  return JSON.stringify(JSON.parse(part))
+                } catch {
+                  return part
+                }
+              })()
+            : part
+          frameSeq += 1
+          if (frameSeq <= ERROR_CHECK_FRAMES && isErrorChunkPayload(normalized)) {
+            // 错误帧原样透传给下游 streamResponse，绝不进入 swap-detect / think-tags
+            emitChunk(normalized)
+            continue
+          }
+          const transformed = runChunkThroughSessions(normalized)
           if (transformed !== null) {
             emitChunk(transformed)
           }
-          return
         }
-        if (frame.kind === 'error') {
-          // 非 JSON 异常行原样透传，保留下游 streamResponse 的严格报错语义
-          enqueueText(`${trimmed}\n\n`)
-          return
+      }
+
+      const endsAtFrameBoundary = (chunk: Uint8Array): boolean => {
+        const len = chunk.byteLength
+        if (len === 0) return false
+        if (chunk[len - 1]! >= 0x80) return false
+        if (len >= 2 && chunk[len - 1] === 0x0a && chunk[len - 2] === 0x0a) return true
+        if (len >= 4 && chunk[len - 1] === 0x0a && chunk[len - 2] === 0x0d && chunk[len - 3] === 0x0a && chunk[len - 4] === 0x0d) {
+          return true
         }
-        // event:/id:/retry: 等其它元行透传
-        enqueueText(`${line}\n`)
+        return false
       }
 
       try {
         for (;;) {
+          if (cancelled) break
           const { done, value } = await reader.read()
+          if (cancelled) break
           if (done) {
             if (!directPassthrough) {
-              buffer += decoder.decode()
-              if (buffer !== '') {
-                for (const line of buffer.split('\n')) {
-                  processLine(line)
-                }
-                buffer = ''
+              for (const event of parser.finish()) {
+                if (cancelled) break
+                processFrame(event)
               }
-              if (!flushed) {
+              if (!cancelled && !flushed) {
                 flushed = true
                 flushSessions(emitChunk)
               }
@@ -697,46 +747,45 @@ export function wrapInboundStreamHooks(
           if (value === undefined) continue
 
           if (directPassthrough) {
-            controller.enqueue(value)
+            try {
+              controller.enqueue(value)
+            } catch {
+              cancelled = true
+              break
+            }
             continue
           }
 
-          // 末字节 < 0x80（单字节 ASCII，常见 SSE 以 `\n` 结尾）时保证 TextDecoder 内部无挂起的多字节 UTF-8 前缀
-          const endsOnAsciiBoundary = value.byteLength === 0 || value[value.byteLength - 1]! < 0x80
-          buffer += decoder.decode(value, { stream: true })
-          let start = 0
-          let nl = buffer.indexOf('\n', start)
-          while (nl >= 0) {
-            const line = buffer.slice(start, nl)
-            start = nl + 1
-            processLine(line)
-            if (endsOnAsciiBoundary && allSessionsDone()) {
-              // 所有激活钩子已完成职责且解码器无挂起多字节，刷出本块未扫描尾部并切入零拷贝直通
-              const tail = buffer.slice(start)
-              buffer = ''
-              if (tail !== '') enqueueText(tail)
-              directPassthrough = true
-              break
-            }
-            nl = buffer.indexOf('\n', start)
+          for (const event of parser.push(value)) {
+            processFrame(event)
           }
-          if (!directPassthrough) {
-            buffer = start > 0 ? buffer.slice(start) : buffer
+          if (endsAtFrameBoundary(value) && allSessionsDone()) {
+            directPassthrough = true
           }
         }
-        controller.close()
+        if (!cancelled) {
+          try {
+            controller.close()
+          } catch {
+            // 流已被取消或关闭时忽略
+          }
+        }
       } catch (err) {
-        controller.error(err)
+        await cancelAfterError(reader, err)
+        if (!cancelled) {
+          try {
+            controller.error(err)
+          } catch {
+            // 忽略已关闭流的二次报错
+          }
+        }
       } finally {
         activeReader = undefined
-        try {
-          reader.releaseLock()
-        } catch {
-          // 忽略
-        }
+        cancelled = true
       }
     },
     cancel(reason) {
+      cancelled = true
       if (activeReader !== undefined) {
         return activeReader.cancel(reason)
       }

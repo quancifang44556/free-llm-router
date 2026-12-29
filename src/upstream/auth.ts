@@ -637,3 +637,120 @@ export function advanceRefreshBackoff(
     shouldMarkRelogin,
   }
 }
+
+/** 单飞刷新结果缓存上限（防无界增长）。 */
+const REFRESH_SINGLEFLIGHT_CACHE_LIMIT = 512
+/** 单飞刷新结果缓存有效期（ms）：覆盖携带刚轮换旧 refreshToken 的晚到并发请求。 */
+const REFRESH_SINGLEFLIGHT_CACHE_TTL_MS = 15_000
+/** 单飞刷新底层独立超时（ms）：避免第一个调用方断连取消信号打断共享刷新。 */
+const REFRESH_SINGLEFLIGHT_TIMEOUT_MS = 30_000
+
+const refreshInflight = new Map<string, Promise<unknown>>()
+const refreshResultCache = new Map<string, { cred: unknown; expiresAt: number }>()
+
+/** 淘汰过期或超上限的单飞成功缓存条目（Map 维持插入序）。 */
+function pruneRefreshResultCache(now: number): void {
+  for (const [k, v] of refreshResultCache) {
+    if (v.expiresAt <= now) refreshResultCache.delete(k)
+  }
+  while (refreshResultCache.size > REFRESH_SINGLEFLIGHT_CACHE_LIMIT) {
+    const oldest = refreshResultCache.keys().next().value
+    if (oldest === undefined) break
+    refreshResultCache.delete(oldest)
+  }
+}
+
+/** 将等待方信号绑定到共享 Promise，仅取消自身等待而不打断底层刷新。 */
+function awaitWithAbort<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
+  if (signal.aborted) {
+    return Promise.reject(signal.reason ?? new DOMException('The operation was aborted.', 'AbortError'))
+  }
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => {
+      reject(signal.reason ?? new DOMException('The operation was aborted.', 'AbortError'))
+    }
+    signal.addEventListener('abort', onAbort, { once: true })
+    promise.then(
+      (value) => {
+        signal.removeEventListener('abort', onAbort)
+        resolve(value)
+      },
+      (error) => {
+        signal.removeEventListener('abort', onAbort)
+        reject(error)
+      },
+    )
+  })
+}
+
+function cloneCredForCaller<T extends { refreshToken?: string; accessToken?: string }>(cred: T): T {
+  const anyCred = cred as T & { extras?: Record<string, string> }
+  if (anyCred.extras !== undefined && typeof anyCred.extras === 'object' && anyCred.extras !== null) {
+    return { ...cred, extras: { ...anyCred.extras } }
+  }
+  return { ...cred }
+}
+
+/**
+ * 带 singleflight 合并与短期成功缓存的凭据刷新封装。
+ *
+ * - 按 `provider.id:uid:refreshToken|accessToken` 合并并发刷新；
+ * - 底层使用独立 `AbortSignal.timeout(30_000)`，调用方断连仅取消自身等待；
+ * - 成功后短期缓存 15s（上限 512 条），避免携带同一枚刚轮换旧 `refreshToken`
+ *   的晚到请求重复刷新触发 `invalid_grant` / `refreshRevoked` 误杀好号。
+ */
+export async function refreshWithSingleflight<TCred extends { refreshToken?: string; accessToken?: string }>(
+  provider: { readonly id: string; refresh?: (cred: TCred, signal: AbortSignal) => Promise<TCred> },
+  uid: string,
+  credential: TCred,
+  signal: AbortSignal,
+): Promise<TCred> {
+  if (typeof provider.refresh !== 'function') {
+    throw new Error(`供应商 ${provider.id} 未实现 refresh`)
+  }
+  const now = Date.now()
+  pruneRefreshResultCache(now)
+
+  const tokenPart = credential.refreshToken || credential.accessToken || ''
+  const key = `${provider.id}:${uid}:${tokenPart}`
+
+  const cached = refreshResultCache.get(key)
+  if (cached !== undefined && cached.expiresAt > now) {
+    // 刷新命中序，降低热点旧键被淘汰概率；返回浅拷贝防调用方原地改 extras 污染缓存
+    refreshResultCache.delete(key)
+    refreshResultCache.set(key, cached)
+    return cloneCredForCaller(cached.cred as TCred)
+  }
+
+  let task = refreshInflight.get(key) as Promise<TCred> | undefined
+  if (task === undefined) {
+    const refreshFn = provider.refresh.bind(provider)
+    task = (async (): Promise<TCred> => {
+      try {
+        const fresh = await refreshFn(credential, AbortSignal.timeout(REFRESH_SINGLEFLIGHT_TIMEOUT_MS))
+        const finishedAt = Date.now()
+        pruneRefreshResultCache(finishedAt)
+        refreshResultCache.set(key, {
+          cred: fresh,
+          expiresAt: finishedAt + REFRESH_SINGLEFLIGHT_CACHE_TTL_MS,
+        })
+        if (refreshResultCache.size > REFRESH_SINGLEFLIGHT_CACHE_LIMIT) {
+          const oldest = refreshResultCache.keys().next().value
+          if (oldest !== undefined) refreshResultCache.delete(oldest)
+        }
+        return fresh
+      } finally {
+        refreshInflight.delete(key)
+      }
+    })()
+    refreshInflight.set(key, task)
+  }
+
+  return cloneCredForCaller(await awaitWithAbort(task, signal))
+}
+
+/** 仅供测试：清空 singleflight 在途表与短期成功缓存。 */
+export function resetRefreshSingleflightForTest(): void {
+  refreshInflight.clear()
+  refreshResultCache.clear()
+}

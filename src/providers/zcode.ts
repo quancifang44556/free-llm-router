@@ -1838,7 +1838,7 @@ async function checkin(
   // 失败不阻塞（下一次调用会再补）。
   for (const event of ['app_launch', 'app_daily_active']) {
     try {
-      await fetch(ZCODE_EVENT_REPORT_URL, {
+      const eventRes = await fetch(ZCODE_EVENT_REPORT_URL, {
         method: 'POST',
         headers: buildZcodeHeaders(credential, { json: true }),
         body: JSON.stringify({
@@ -1848,8 +1848,9 @@ async function checkin(
           platform: 'win32',
           app_version: resolveZcodeAppVersion(credential.extras[EXTRA_APP_VERSION]),
         }),
-        signal: AbortSignal.any([signal, AbortSignal.timeout(20_000)]),
+        signal: signal.aborted ? signal : AbortSignal.any([signal, AbortSignal.timeout(20_000)]),
       })
+      await eventRes.body?.cancel().catch(() => {})
     } catch {
       // 上报失败不阻塞签到尝试 —— 上游可能只是瞬时抖动。
     }
@@ -1867,7 +1868,7 @@ async function checkin(
     const preview = await fetch(previewUrl, {
       method: 'GET',
       headers: buildZcodeHeaders(credential, { json: false }),
-      signal,
+      signal: signal.aborted ? signal : AbortSignal.any([signal, AbortSignal.timeout(20_000)]),
     })
     if (!preview.ok) {
       const snippet = (await preview.text().catch(() => '')).trim().slice(0, 120)
@@ -1917,7 +1918,7 @@ async function checkin(
     method: 'POST',
     headers: buildZcodeHeaders(credential, { authorization: `Bearer ${credential.accessToken}` }),
     body: JSON.stringify({ plan_id: claimable[0] }),
-    signal,
+    signal: signal.aborted ? signal : AbortSignal.any([signal, AbortSignal.timeout(20_000)]),
   })
   const text = await res.text().catch(() => '')
   // ⚠️ 业务码可能是**纯数字字符串**（参考实现踩过：只认 number 会让风控码
@@ -2014,6 +2015,7 @@ async function balance(credential: ProviderCredential, signal: AbortSignal): Pro
     typeof v === 'number' && Number.isFinite(v) ? v : undefined
   const rawBuckets = Array.isArray(data.balances) ? data.balances : []
   const packages: Array<{ name: string; amount: number; expiry: number }> = []
+  const now = Date.now()
   let total = 0
   let remaining = 0
   let earliestExpiry = 0
@@ -2036,6 +2038,8 @@ async function balance(credential: ProviderCredential, signal: AbortSignal): Pro
     // 1970 年的时刻（`AGENTS.md` 的「expiresAt 单位」踩坑记录）。
     const expiresAt = num(bucket.expires_at)
     const expiryMs = expiresAt !== undefined && expiresAt > 0 ? expiresAt * 1000 : 0
+    // 过滤已过期的包，避免把死包计入可用余额与临期统计（保留 expiryMs === 0 的永久包）。
+    if (expiryMs > 0 && expiryMs <= now) continue
     packages.push({ name: `${showName}（${unit}）`, amount, expiry: expiryMs })
     remaining += amount
     total += bucketTotal
@@ -2064,13 +2068,14 @@ async function balance(credential: ProviderCredential, signal: AbortSignal): Pro
       total: 0,
       expiring: 0,
       earliestExpiry: 0,
+      unit: 'token',
       // 无有效桶且无计划时返回空数组，绝不构造 0/0 假包
       packages: planPackages,
     }
   }
   // 上报真实可用余额（remaining）与限时桶总额（expiring）。
   const expiring = packages.reduce((sum, pkg) => sum + (pkg.expiry > 0 ? pkg.amount : 0), 0)
-  return { total: remaining, expiring, earliestExpiry, packages }
+  return { total: remaining, expiring, earliestExpiry, unit: 'token', packages }
 }
 
 
@@ -2760,7 +2765,7 @@ export async function reportZcodeActivationEvents(
   const deviceMid = credential.extras[EXTRA_DEVICE_MID] ?? credential.uid
   for (const element of ['app_launch', 'app_daily_active']) {
     try {
-      await fetchImpl(ZCODE_EVENT_REPORT_URL, {
+      const eventRes = await fetchImpl(ZCODE_EVENT_REPORT_URL, {
         method: 'POST',
         headers: buildZcodeHeaders(credential, { json: true }),
         body: JSON.stringify({
@@ -2783,6 +2788,7 @@ export async function reportZcodeActivationEvents(
         }),
         signal: signal.aborted ? signal : AbortSignal.any([signal, AbortSignal.timeout(20_000)]),
       })
+      await eventRes.body?.cancel().catch(() => {})
     } catch {
       // 单条失败不阻塞（下一次调用会再补）。
     }

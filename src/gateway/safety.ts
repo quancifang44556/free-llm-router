@@ -24,7 +24,7 @@ import { configureThrottle } from './throttle.js'
 /** 缓存时长：配置是全局量，10 秒陈旧无感；面板上点一下最迟 10 秒后生效。 */
 export const SAFETY_TTL_MS = 10_000
 
-let cached: { at: number; value: SafetyConfig } | undefined
+let cached: { poolNs: unknown; at: number; value: SafetyConfig } | undefined
 
 /** 清空缓存（面板写入后调用，让改动**立刻**生效而不是等 TTL）。 */
 export function resetSafetyConfigCache(): void {
@@ -131,14 +131,20 @@ export async function safetyConfigFor(
   pool: DurableObjectStub<AccountPoolDO>,
   now = Date.now(),
 ): Promise<SafetyConfig> {
-  if (cached !== undefined && now - cached.at < SAFETY_TTL_MS) return cached.value
+  if (
+    cached !== undefined &&
+    cached.poolNs === env.ACCOUNT_POOL &&
+    now - cached.at < SAFETY_TTL_MS
+  ) {
+    return cached.value
+  }
   let value: SafetyConfig
   try {
     value = await pool.getSafetyConfig()
   } catch {
     value = envFallback(env)
   }
-  cached = { at: now, value }
+  cached = { poolNs: env.ACCOUNT_POOL, at: now, value }
   // 推给下游：会话链开关与限速参数都是模块级全局值。
   setSessionTraceEnabled(value.sessionTrace)
   configureThrottle({ qps: value.rateLimitQps, jitterMs: value.rateJitterMs })

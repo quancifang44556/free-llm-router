@@ -353,6 +353,17 @@ export function startServer(options: ServerOptions = {}) {
   // 只缓存 `/panel/*` 下返回 200 的路径，未知路径是 404，不进缓存。
   const gzipCache = new Map<string, Buffer>()
 
+  // 追踪所有经 ctx.waitUntil 登记的异步收尾任务（停机时有限等待排空，避免丢记账）
+  const pendingWaitUntil = new Set<Promise<unknown>>()
+  const trackWaitUntil = (promise: Promise<unknown>, tag: string): void => {
+    const tracked = Promise.resolve(promise)
+      .catch((err) => console.error(tag, err))
+      .finally(() => {
+        pendingWaitUntil.delete(tracked)
+      })
+    pendingWaitUntil.add(tracked)
+  }
+
   // 2. 创建 HTTP 服务器
   const server = http.createServer(async (req, res) => {
     // 规范化 pathname（消除 `/foo/../v1/chat` 绕过数据面统计与重启期 503 拦截的窗口）
@@ -444,7 +455,7 @@ export function startServer(options: ServerOptions = {}) {
 
     const ctx = {
       waitUntil(promise: Promise<unknown>): void {
-        promise.catch((err) => console.error('[Node waitUntil Error]', err))
+        trackWaitUntil(promise, '[Node waitUntil Error]')
       },
       passThroughOnException(): void {},
     }
@@ -612,7 +623,7 @@ export function startServer(options: ServerOptions = {}) {
         )
         const ctx = {
           waitUntil(promise: Promise<unknown>): void {
-            promise.catch((err) => console.error('[Cron waitUntil Error]', err))
+            trackWaitUntil(promise, '[Cron waitUntil Error]')
           },
           passThroughOnException(): void {},
         }
@@ -633,14 +644,15 @@ export function startServer(options: ServerOptions = {}) {
     cronInterval.unref?.()
   }
 
-  // 3b. 周期回收 idle DO 实例（内存治理，与 Cron 是否启用无关）。
+  // 3b. 周期回收 idle TaskRunner DO 实例（内存治理，与 Cron 是否启用无关）。
   // TaskRunner 按 uid 每账号一个实例，若不回收会随账号/任务数无限增长。
-  // pruneIdle 只回收「无未决 alarm 且闲过 5 分钟」的实例，绝不动正在排期的任务。
+  // accountPoolNamespace 固定仅 2 个常驻分片实例（cn / global），绝不回收，
+  // 防止低频流量下内存 recentlyPicked / swapStats 被反复清空导致 roundrobin 永打首号。
   const pruneInterval = setInterval(() => {
     try {
-      const removed = runtime.accountPoolNamespace.pruneIdle() + runtime.taskRunnerNamespace.pruneIdle()
+      const removed = runtime.taskRunnerNamespace.pruneIdle()
       if (removed > 0) {
-        console.log(`🧹 [GC] 回收 ${removed} 个 idle DO 实例（剩余内存实例：池 ${runtime.accountPoolNamespace.size} / 任务 ${runtime.taskRunnerNamespace.size}）`)
+        console.log(`🧹 [GC] 回收 ${removed} 个 idle TaskRunner DO 实例（剩余内存实例：池 ${runtime.accountPoolNamespace.size} / 任务 ${runtime.taskRunnerNamespace.size}）`)
       }
     } catch (err) {
       console.error('⚠️ [GC] 回收 idle DO 实例失败:', err)
@@ -767,9 +779,31 @@ export function startServer(options: ServerOptions = {}) {
      * 叠加「start() 早退不补排」就是一次完整的「任务静默停摆」事故。
      */
     let closed = false
-    const finish = (reason: string) => {
+    let forceCloseTimer: NodeJS.Timeout | undefined
+    let hardFinishTimer: NodeJS.Timeout | undefined
+    // 记录停机总截止时刻（8.5s < Docker 默认 10s SIGKILL），确保排空 waitUntil 不超出总时限
+    const shutdownDeadline = Date.now() + 8_500
+    const finish = async (reason: string) => {
       if (closed) return
       closed = true
+      if (forceCloseTimer !== undefined) clearTimeout(forceCloseTimer)
+      if (hardFinishTimer !== undefined) clearTimeout(hardFinishTimer)
+      const waitBudget = Math.min(2_000, Math.max(0, shutdownDeadline - Date.now()))
+      // 在关闭 SQLite 前按剩余时间预算排空 ctx.waitUntil 中的在途记账/日志任务
+      if (pendingWaitUntil.size > 0 && waitBudget > 0) {
+        await Promise.race([
+          Promise.allSettled([...pendingWaitUntil]),
+          new Promise<void>((resolve) => {
+            const t = setTimeout(resolve, waitBudget)
+            t.unref?.()
+          }),
+        ])
+      }
+      try {
+        db.exec('PRAGMA wal_checkpoint(PASSIVE)')
+      } catch {
+        // `:memory:` 或只读库不支持 checkpoint 时静默忽略
+      }
       try {
         db.close()
         console.log(`💾 SQLite 数据库连接已安全关闭（${reason}）。`)
@@ -779,11 +813,20 @@ export function startServer(options: ServerOptions = {}) {
       process.exit(code)
     }
 
-    // 8 秒兜底：小于 Docker 默认的 10 秒，保证我们**先于** SIGKILL 收尾
-    setTimeout(() => finish('强制超时，已放弃等待长连接结束'), 8_000).unref?.()
-    // 主动断开长连接（SSE），让 close 的回调能及时执行
-    server.closeAllConnections?.()
-    server.close(() => finish('全部连接已结束'))
+    // 8 秒总兜底：小于 Docker 默认的 10 秒，保证我们先于 SIGKILL 收尾
+    hardFinishTimer = setTimeout(() => {
+      void finish('强制超时，已放弃等待长连接结束')
+    }, 8_000)
+    hardFinishTimer.unref?.()
+    // 先仅关闭空闲连接并给在途请求最多 5 秒自然排空；超时后再强制断开剩余长连接
+    server.closeIdleConnections?.()
+    forceCloseTimer = setTimeout(() => {
+      server.closeAllConnections?.()
+    }, 5_000)
+    forceCloseTimer.unref?.()
+    server.close(() => {
+      void finish('全部连接已结束')
+    })
   }
   shutdownFn = shutdown
 

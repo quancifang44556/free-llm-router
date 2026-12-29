@@ -90,9 +90,20 @@ export function AggregateOrderCard({ embedded = false, onSaved }: AggregateOrder
   const [pickerQuery, setPickerQuery] = useState('')
   const [pickerProvider, setPickerProvider] = useState('')
 
-  // 拖拽状态
+  // 拖拽状态（仅在 >=640px 桌面端启用，避免干扰移动端触屏滚动）
   const [dragIdx, setDragIdx] = useState<number | null>(null)
   const [overIdx, setOverIdx] = useState<number | null>(null)
+  const [isDesktop, setIsDesktop] = useState(() =>
+    typeof window !== 'undefined' ? window.matchMedia('(min-width: 640px)').matches : true,
+  )
+
+  useEffect(() => {
+    const mq = window.matchMedia('(min-width: 640px)')
+    const onChange = (e: MediaQueryListEvent) => setIsDesktop(e.matches)
+    setIsDesktop(mq.matches)
+    mq.addEventListener('change', onChange)
+    return () => mq.removeEventListener('change', onChange)
+  }, [])
 
   useEffect(() => {
     if (routing.data) {
@@ -678,8 +689,9 @@ export function AggregateOrderCard({ embedded = false, onSaved }: AggregateOrder
                     return (
                       <div
                         key={fullKey}
-                        draggable
+                        draggable={isDesktop}
                         onDragStart={(e) => {
+                          if (!isDesktop) return
                           setDragIdx(idx)
                           e.dataTransfer.effectAllowed = 'move'
                         }}

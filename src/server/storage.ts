@@ -63,9 +63,12 @@ export function openSqliteDatabase(location: string): DatabaseSync {
  */
 export class NodeSqlStorage {
   private db: DatabaseSync
+  /** 指向底层 DatabaseSync 实例，供 sqlAccountVersions 等 WeakMap 跨包装对象共享缓存版本。 */
+  readonly __rawDb: object
 
   constructor(db: DatabaseSync) {
     this.db = db
+    this.__rawDb = db
     applySqliteProductionPragmas(db)
   }
 

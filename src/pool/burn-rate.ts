@@ -192,3 +192,25 @@ export function detectBurnRate(
     windowMs: config.windowMs,
   }
 }
+
+/**
+ * 扣除历史采样中的自然过期滑落额度（不修改原数组）。
+ *
+ * 用于在跨越到期桶时刻做烧分率判定时平滑历史基线，
+ * 避免临时积分自然到期清零被误判为异常高速烧分并触发 `soft` 软冷却。
+ */
+export function adjustSamplesForExpiredDrop(
+  samples: readonly BalanceSample[],
+  expiredDrop: number,
+  currentSampleAt?: number,
+): BalanceSample[] {
+  if (!(expiredDrop > 0) || !Number.isFinite(expiredDrop) || samples.length < 2) {
+    return [...samples]
+  }
+  return samples.map((s, idx) => {
+    const isCurrent =
+      currentSampleAt !== undefined ? s.at >= currentSampleAt : idx === samples.length - 1
+    if (isCurrent) return s
+    return { at: s.at, credits: Math.max(0, Math.round((s.credits - expiredDrop) * 1e6) / 1e6) }
+  })
+}

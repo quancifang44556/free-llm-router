@@ -50,7 +50,11 @@ export function UsagePage() {
     <>
       <PageHeader
         title="用量与积分"
-        description={view === 'credits' ? '按自然日（UTC+8）查看每天消耗了多少积分，支持按模型或按账号分组与余额入账对照。' : '经网关转发的全部请求。汇总按天保留 90 天，明细保留最近 500 条。'}
+        description={
+          view === 'credits'
+            ? '多周期积分与模型账本（UTC+8）：支持按日/周/月/全部下钻查看实测扣费、快照差分、Token 与请求明细。'
+            : '经网关转发的全部请求可靠性指标。汇总按天保留 90 天，明细保留最近 500 条。'
+        }
         actions={
           <div className="flex max-w-full min-w-0 flex-wrap items-center gap-2">
             <Segmented<ViewMode>
@@ -60,8 +64,8 @@ export function UsagePage() {
                 setView(v)
               }}
               options={[
-                { value: 'credits', label: '积分消耗' },
-                { value: 'tokens', label: 'Token 用量' },
+                { value: 'credits', label: '积分与模型账本' },
+                { value: 'tokens', label: '请求可靠性' },
               ]}
             />
             {view === 'tokens' && (

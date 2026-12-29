@@ -203,8 +203,13 @@ export function ApiKeysPage() {
         )}
       </Card>
 
-      <KeyDialog open={creating} onOpenChange={setCreating} />
-      <KeyDialog open={!!editing} onOpenChange={(o) => !o && setEditing(null)} editing={editing ?? undefined} />
+      <KeyDialog key={creating ? 'create' : 'create-closed'} open={creating} onOpenChange={setCreating} />
+      <KeyDialog
+        key={editing ? `edit-${editing.id}` : 'edit-closed'}
+        open={!!editing}
+        onOpenChange={(o) => !o && setEditing(null)}
+        editing={editing ?? undefined}
+      />
       <SecretDialog secret={secret} onClose={() => setSecret('')} />
       <Dialog
         open={!!rotate}
@@ -347,18 +352,12 @@ function formOf(k?: ApiKey): Form {
   }
 }
 
-/** 新建（无 editing）或编辑子密钥。 */
+/** 新建（无 editing）或编辑子密钥。由父组件通过 `key` 切换实例，避免渲染期 `setState`。 */
 function KeyDialog({ open, onOpenChange, editing }: { open: boolean; onOpenChange: (o: boolean) => void; editing?: ApiKey }) {
   const create = useCreateApiKey()
   const update = useUpdateApiKey()
-  const [form, setForm] = useState<Form>(EMPTY)
+  const [form, setForm] = useState<Form>(() => formOf(editing))
   const [secret, setSecret] = useState('')
-  const [seed, setSeed] = useState<string | undefined>()
-  // 打开编辑时用该密钥的现值填表（key 变了才重置，避免覆盖正在输入的内容）
-  if (open && editing && seed !== editing.id) {
-    setSeed(editing.id)
-    setForm(formOf(editing))
-  }
   const set = (k: keyof Form) => (e: React.ChangeEvent<HTMLInputElement>) => setForm({ ...form, [k]: e.target.value })
   const list = (s: string) => s.split(/[\s,，]+/).filter(Boolean)
   const busy = create.isPending || update.isPending
@@ -366,8 +365,7 @@ function KeyDialog({ open, onOpenChange, editing }: { open: boolean; onOpenChang
   const close = (o: boolean) => {
     if (!o) {
       setSecret('')
-      setSeed(undefined)
-      setForm(EMPTY)
+      setForm(formOf(editing))
     }
     onOpenChange(o)
   }

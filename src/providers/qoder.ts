@@ -2068,6 +2068,10 @@ async function qwenworkBalance(
   }
 
   const packages: Array<{ name: string; amount: number; expiry: number }> = []
+  const now = Date.now()
+  const dailyExpiry =
+    (Math.floor((now + QODER_CST_OFFSET_MS) / 86_400_000) + 1) * 86_400_000 - QODER_CST_OFFSET_MS
+  let dailyExpiring = 0
   let earliestExpiry = 0
   let expiring = 0
 
@@ -2091,11 +2095,15 @@ async function qwenworkBalance(
         ] as const) {
           const p = wData[key] as Record<string, unknown> | undefined
           const b = p !== undefined && p !== null ? finite(p['total_balance'] ?? p['totalBalance']) : undefined
-          if (b !== undefined && b > 0) packages.push({ name: label, amount: Math.round(b * 100) / 100, expiry: 0 })
+          if (b !== undefined && b > 0) {
+            const rounded = Math.round(b * 100) / 100
+            const pkgExpiry = key === 'daily_credits' ? dailyExpiry : 0
+            packages.push({ name: label, amount: rounded, expiry: pkgExpiry })
+            if (key === 'daily_credits') dailyExpiring = rounded
+          }
         }
         const active = (wData['active_wallets'] ?? wData['activeWallets']) as { wallets?: unknown } | undefined
         if (Array.isArray(active?.wallets)) {
-          const now = Date.now()
           let unknownDate = false
           for (const item of active!.wallets as Array<Record<string, unknown>>) {
             const b = finite(item?.['balance'])
@@ -2109,6 +2117,15 @@ async function qwenworkBalance(
           }
           if (unknownDate) { earliestExpiry = 0; expiring = 0 }
           else if (expiring > balanceVal) expiring = balanceVal
+        }
+        // 每日积分在当日 UTC+8 24:00 到期，纳入临期与最早到期追踪。
+        if (dailyExpiring > 0) {
+          if (earliestExpiry === 0 || dailyExpiry < earliestExpiry) {
+            earliestExpiry = dailyExpiry
+            expiring = Math.min(balanceVal, dailyExpiring)
+          } else if (dailyExpiry === earliestExpiry) {
+            expiring = Math.min(balanceVal, expiring + dailyExpiring)
+          }
         }
       } else {
         await wRes.body?.cancel().catch(() => {})
@@ -2173,6 +2190,7 @@ async function balance(
   if (plan !== undefined) packages.push(plan)
   const addOn = toPackage('资源包', record.addOnQuota)
   if (addOn !== undefined) packages.push(addOn)
+  const now = Date.now()
   // ⚠️ 顺序即展示顺序：套餐额度 → 资源包 → 专用资源包。
   const dedicated = record.dedicatedResourcePackages
   if (Array.isArray(dedicated)) {
@@ -2187,6 +2205,8 @@ async function balance(
         const parsed = Date.parse(expires.replace(' ', 'T'))
         if (Number.isFinite(parsed)) pkg.expiry = parsed
       }
+      // 过滤已过期的专用资源包，避免死包虚增余额。
+      if (pkg.expiry > 0 && pkg.expiry <= now) continue
       packages.push(pkg)
     }
   }
@@ -2219,12 +2239,14 @@ async function balance(
     })
   }
   const total = packages.reduce((sum, pkg) => sum + pkg.amount, 0)
-  const expiries = packages.map((pkg) => pkg.expiry).filter((v) => v > 0)
+  const expiring = Math.min(
+    total,
+    packages.reduce((sum, pkg) => sum + (pkg.expiry > now ? pkg.amount : 0), 0),
+  )
+  const expiries = packages.map((pkg) => pkg.expiry).filter((v) => v > now)
   return {
     total,
-    // ⚠️ 套餐/资源包没有独立到期（统一「领取后 30 天」），故这里不编造
-    // 「即将过期」的额度 —— 编造会让面板显示一条假的紧迫提醒。
-    expiring: 0,
+    expiring,
     earliestExpiry: expiries.length > 0 ? Math.min(...expiries) : 0,
     packages,
   }

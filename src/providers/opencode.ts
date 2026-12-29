@@ -645,6 +645,7 @@ export function buildOpencodePayload(
     model,
     // ⚠️ 恒 true：门禁要求。
     stream: true,
+    ...(body.stream_options === undefined ? { stream_options: { include_usage: true } } : {}),
     tools: Array.isArray(body.tools) ? body.tools : [],
   }
   return ensureFreeLaneShape(out)

@@ -25,6 +25,12 @@ export interface Account {
   credits: number
   creditsExpiring?: number
   creditsEarliestExpiry?: number
+  /** 后端实时剔除但尚未刷新的已过期临时额度（> 0 时展示中性提示，不计入可用或临期）。 */
+  expiredUnrefreshed?: number
+  /** 有效未过期到期桶明细（供前端跨时钟边界实时对齐扣减）。 */
+  expiryBuckets?: Array<{ expiry: number; amount: number }>
+  /** 余额展示与汇总口径单位（缺省按供应商推断，仅 credit 计入全局积分池总额）。 */
+  balanceUnit?: BalanceUnit
   coolKind: string
   until: number
   successCount: number
@@ -115,6 +121,90 @@ export interface DailyCreditsSummary {
   trend: Array<{ day: string; credits: number; requests: number }>
 }
 
+export type CreditsPeriodMode = 'day' | 'week' | 'month' | 'all'
+export type CreditsWindowKind = 'rolling' | 'calendar'
+export type BalanceUnit = 'credit' | 'token' | 'percent' | 'usd'
+
+export interface CreditCrossRow {
+  model: string
+  uid: string
+  provider: string
+  credits: number
+  creditRequests: number
+  requests: number
+  inputTokens: number
+  outputTokens: number
+}
+
+export interface CreditPeriodAccountDelta {
+  uid: string
+  provider: string
+  unit: BalanceUnit
+  startCredits: number
+  endCredits: number
+  burned: number
+  gained: number
+  expired: number
+  netDelta: number
+  samples: number
+}
+
+export interface CreditPeriodTrendPoint {
+  bucket: string
+  day: string
+  credits: number
+  snapshotBurned: number
+  requests: number
+  inputTokens: number
+  outputTokens: number
+}
+
+export interface CreditsPeriodModelRow {
+  model: string
+  credits: number
+  creditRequests: number
+  requests: number
+  inputTokens: number
+  outputTokens: number
+}
+
+export interface CreditsPeriodAccountRow {
+  uid: string
+  provider: string
+  credits: number
+  creditRequests: number
+  requests: number
+  inputTokens: number
+  outputTokens: number
+}
+
+export interface CreditsPeriodSummary {
+  ok: boolean
+  realm: string
+  period: CreditsPeriodMode
+  window: CreditsWindowKind
+  anchor: string
+  sinceDay: string | null
+  untilDay: string
+  timezone: 'UTC+8'
+  since: number
+  until: number
+  rows: CreditCrossRow[]
+  byModel: CreditsPeriodModelRow[]
+  byAccount: CreditsPeriodAccountRow[]
+  deltas: {
+    accounts: CreditPeriodAccountDelta[]
+    totalBurned: number
+    totalGained: number
+    totalExpired: number
+    totalNetDelta: number
+  }
+  trendGranularity: 'hour' | 'day'
+  trend: CreditPeriodTrendPoint[]
+  activeDays: number
+  earliestDay: string | null
+}
+
 export interface Usage {
   total: number
   ok: number
@@ -168,6 +258,10 @@ export interface LogEntry {
   status?: number
   durationMs?: number
   tokens?: { input: number; output: number; total: number }
+  /** 单笔请求上游回传的实际扣费积分（未回传时为空）。 */
+  credit?: number
+  /** 模型降级兜底时的原始请求模型 ID。 */
+  fallbackFrom?: string
   stream?: boolean
   error?: string
 }

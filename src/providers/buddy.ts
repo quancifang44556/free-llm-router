@@ -454,10 +454,38 @@ export function buildBuddyProvider(config: VariantConfig, env?: Env): Provider {
       signal: AbortSignal.timeout(20_000),
     })
     if (!res.ok) {
+      let detail = ''
+      if (res.body !== null) {
+        const reader = res.body.getReader()
+        const decoder = new TextDecoder()
+        let bytes = 0
+        const MAX_ERR_BYTES = 512
+        try {
+          while (bytes < MAX_ERR_BYTES) {
+            const { done, value } = await reader.read()
+            if (done || value === undefined) break
+            const take = Math.min(value.byteLength, MAX_ERR_BYTES - bytes)
+            detail += decoder.decode(value.subarray(0, take), { stream: take < value.byteLength })
+            bytes += take
+            if (value.byteLength > take) break
+          }
+          detail += decoder.decode()
+        } catch {
+          // 忽略读错误体异常
+        } finally {
+          await reader.cancel().catch(() => {})
+          try {
+            reader.releaseLock()
+          } catch {
+            // 忽略
+          }
+        }
+      }
+      const trimmed = detail.trim()
       throw new ProviderError({
         provider: config.id,
         httpStatus: res.status,
-        message: `模型目录拉取失败：http=${res.status}`,
+        message: `模型目录拉取失败：http=${res.status}${trimmed === '' ? '' : `（${trimmed.slice(0, 200)}）`}`,
         retryable: res.status === 429 || res.status === 402,
       })
     }

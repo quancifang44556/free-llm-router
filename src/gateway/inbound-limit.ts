@@ -33,22 +33,37 @@ const WINDOW_MS = 60_000
  */
 const MAX_FAILURES = 30
 
+/** 鉴权失败限流作用域：管理面与数据面相互隔离，避免数据面合法请求清零管理面爆破计数。 */
+export type AuthLimitScope = 'admin' | 'data'
+
 /** 上限保护：别让伪造源 IP 把这张表撑爆。 */
 const MAX_TRACKED_IPS = 10_000
 
-// 按最后一次失败的时间排序。满表时优先淘汰未达阈值的 IP，避免零星失败冲掉封锁记录。
-const failures = new Map<string, number[]>()
-const fullWindows = new Map<string, number[]>()
-let nextSweep = 0
+// 按作用域分桶，每桶内按最后一次失败时间排序；满表时优先淘汰未达阈值的键。
+interface ScopeBuckets {
+  failures: Map<string, number[]>
+  fullWindows: Map<string, number[]>
+  nextSweep: number
+}
 
-function sweepExpired(now: number): void {
-  if (now < nextSweep) return
-  nextSweep = now + WINDOW_MS
-  for (const table of [failures, fullWindows]) {
+const buckets: Record<AuthLimitScope, ScopeBuckets> = {
+  admin: { failures: new Map(), fullWindows: new Map(), nextSweep: 0 },
+  data: { failures: new Map(), fullWindows: new Map(), nextSweep: 0 },
+}
+
+function normalizeScope(scope?: AuthLimitScope): AuthLimitScope {
+  return scope === 'data' ? 'data' : 'admin'
+}
+
+function sweepExpired(scope: AuthLimitScope, now: number): void {
+  const b = buckets[scope]
+  if (now < b.nextSweep) return
+  b.nextSweep = now + WINDOW_MS
+  for (const table of [b.failures, b.fullWindows]) {
     for (const [ip, times] of table) {
       const expires = times[times.length - 1]! + WINDOW_MS
       if (expires > now) {
-        nextSweep = Math.min(nextSweep, expires)
+        b.nextSweep = Math.min(b.nextSweep, expires)
         break
       }
       table.delete(ip)
@@ -57,32 +72,45 @@ function sweepExpired(now: number): void {
 }
 
 /**
- * 该 IP 现在是否应被拒绝（**先查后记**：判定发生在处理请求之前）。
+ * 该 IP 在指定作用域下现在是否应被拒绝（**先查后记**：判定发生在处理请求之前）。
  *
  * 返回 `retryAfterMs` 供 `Retry-After` 头使用 —— 让客户端知道等多久，
  * 而不是盲目重试（盲目重试正是爆破的形态）。
+ *
+ * 传 `scope` 时仅查询对应桶；未传 `scope` 时保持兼容查询 `'admin'` 桶。
  */
-export function authBlocked(ip: string, now: number = Date.now()): { limited: boolean; retryAfterMs: number } {
+export function authBlocked(
+  ip: string,
+  now: number = Date.now(),
+  scope: AuthLimitScope = 'admin',
+): { limited: boolean; retryAfterMs: number } {
   if (ip === '') return { limited: false, retryAfterMs: 0 }
-  sweepExpired(now)
-  const times = fullWindows.get(ip)
+  const s = normalizeScope(scope)
+  sweepExpired(s, now)
+  const times = buckets[s].fullWindows.get(ip)
   if (times === undefined || times[0]! <= now - WINDOW_MS) return { limited: false, retryAfterMs: 0 }
   return { limited: true, retryAfterMs: Math.max(1000, times[0]! + WINDOW_MS - now) }
 }
 
 /** 记一次鉴权失败。 */
-export function noteAuthFailure(ip: string, now: number = Date.now()): void {
+export function noteAuthFailure(
+  ip: string,
+  now: number = Date.now(),
+  scope: AuthLimitScope = 'admin',
+): void {
   if (ip === '') return
-  sweepExpired(now)
-  let times = failures.get(ip) ?? fullWindows.get(ip)
+  const s = normalizeScope(scope)
+  const b = buckets[s]
+  sweepExpired(s, now)
+  let times = b.failures.get(ip) ?? b.fullWindows.get(ip)
   if (times === undefined) {
-    if (failures.size + fullWindows.size >= MAX_TRACKED_IPS) {
-      const table = failures.size > 0 ? failures : fullWindows
+    if (b.failures.size + b.fullWindows.size >= MAX_TRACKED_IPS) {
+      const table = b.failures.size > 0 ? b.failures : b.fullWindows
       table.delete(table.keys().next().value!)
     }
     times = []
   } else {
-    const table = times.length === MAX_FAILURES ? fullWindows : failures
+    const table = times.length === MAX_FAILURES ? b.fullWindows : b.failures
     table.delete(ip)
     // 并发鉴权可能在封锁前已通过检查。只需保留最近 MAX_FAILURES 次即可精确判断何时解封。
     let start = times.length === MAX_FAILURES ? 1 : 0
@@ -93,27 +121,30 @@ export function noteAuthFailure(ip: string, now: number = Date.now()): void {
     }
   }
   times.push(now)
-  const table = times.length === MAX_FAILURES ? fullWindows : failures
+  const table = times.length === MAX_FAILURES ? b.fullWindows : b.failures
   table.set(ip, times)
 }
 
 /**
  * 鉴权成功 ⇒ 清掉该 IP 的失败计数。
  *
- * ⚠️ 必须清：否则一个正在被同事爆破的出口 IP，会在攻击者撞够次数后
- * 把**拿着正确 key 的合法用户**一起锁住 —— 那是「防爆破」变成「拒绝服务」。
+ * - 数据面子密钥鉴权成功仅清 `'data'` 桶，绝不清 `'admin'` 桶；
+ * - 管理面主密钥鉴权成功同时清 `'admin'` 与 `'data'` 桶。
  */
-export function noteAuthSuccess(ip: string): void {
+export function noteAuthSuccess(ip: string, scope: AuthLimitScope = 'admin'): void {
   if (ip === '') return
-  failures.delete(ip)
-  fullWindows.delete(ip)
+  const s = normalizeScope(scope)
+  buckets[s].failures.delete(ip)
+  buckets[s].fullWindows.delete(ip)
 }
 
 /** 仅供测试：清空状态。 */
 export function resetAuthLimiter(): void {
-  failures.clear()
-  fullWindows.clear()
-  nextSweep = 0
+  for (const s of ['admin', 'data'] as const) {
+    buckets[s].failures.clear()
+    buckets[s].fullWindows.clear()
+    buckets[s].nextSweep = 0
+  }
 }
 
 export const AUTH_LIMIT_CONSTANTS = { WINDOW_MS, MAX_FAILURES } as const

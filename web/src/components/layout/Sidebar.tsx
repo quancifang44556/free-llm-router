@@ -1,5 +1,6 @@
 import { BookOpen, Coins, LogOut, Route } from 'lucide-react'
 import { useAccounts, usePool } from '@/lib/queries'
+import { effectiveAvailableCredits, effectiveExpiringCredits, isStandardCreditAccount } from '@/lib/status'
 import { useUpdateStatus } from '@/lib/update'
 import type { View, ViewTarget } from '@/lib/router'
 import { cn, fmtCompact, fmtInt } from '@/lib/utils'
@@ -11,9 +12,12 @@ export function Sidebar({ view, onNavigate, onLogout }: { view: View; onNavigate
   const updateQ = useUpdateStatus(true)
   const c = pool.data
 
-  const activeAccounts = (accounts.data ?? []).filter((a) => !a.disabled && !a.needsRelogin)
-  const totalCredits = activeAccounts.reduce((s, a) => s + Math.max(0, a.credits || 0), 0)
-  const expiringCredits = activeAccounts.reduce((s, a) => s + Math.max(0, a.creditsExpiring || 0), 0)
+  const activeAccounts = (accounts.data ?? []).filter(
+    (a) => !a.disabled && !a.needsRelogin && isStandardCreditAccount(a),
+  )
+  const now = Date.now()
+  const totalCredits = activeAccounts.reduce((s, a) => s + effectiveAvailableCredits(a, now), 0)
+  const expiringCredits = activeAccounts.reduce((s, a) => s + effectiveExpiringCredits(a, now), 0)
 
   const statusDot =
     !c || c.total === 0
