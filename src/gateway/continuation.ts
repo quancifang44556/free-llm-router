@@ -24,7 +24,10 @@
  */
 
 import { cancelAfterError, SseParser, StreamReader, type ChatFrame } from './sse-core.js'
-import { doneFrame, errorFrame } from './stream.js'
+import {
+  alignInputUsage, doneFrame, errorFrame, finiteCount, INPUT_CACHE_FIELDS, inputTokenCount, mergeUsageObjects,
+  normalizeUsageAliases, outputTokenCount, reasoningTokenCount, syncUsageAliases, updateUsageTotal,
+} from './stream.js'
 
 // ─────────────────────────── 常量与提示词 ───────────────────────────
 
@@ -792,26 +795,13 @@ export function buildContinuationBody(
   return next
 }
 
-function sumNestedNumbers(dst: Record<string, unknown>, src: Record<string, unknown>): void {
-  for (const [k, v] of Object.entries(src)) {
-    if (typeof v === 'number' && Number.isFinite(v)) {
-      const prev = dst[k]
-      dst[k] = typeof prev === 'number' && Number.isFinite(prev) ? prev + v : v
-    } else if (isObject(v)) {
-      const existing = dst[k]
-      if (isObject(existing)) {
-        const cloned = { ...existing }
-        sumNestedNumbers(cloned, v)
-        dst[k] = cloned
-      } else {
-        const cloned: Record<string, unknown> = {}
-        sumNestedNumbers(cloned, v)
-        dst[k] = cloned
-      }
-    } else {
-      dst[k] = v
-    }
-  }
+/** 跨段累加普通数值及明细。溢出的增量不能覆盖已有的有限计数。 */
+function addUsageValue(previous: unknown, current: unknown): unknown {
+  if (typeof current === 'number') return finiteCount((finiteCount(previous) ?? 0) + current) ?? previous
+  if (!isObject(current)) return current
+  const out = isObject(previous) ? { ...previous } : {}
+  for (const [key, value] of Object.entries(current)) out[key] = addUsageValue(out[key], value)
+  return out
 }
 
 /** 内部跨段累计计费输入 Token 记录（WeakMap 存放，避免污染返回对象的可枚举键）。 */
@@ -823,15 +813,7 @@ const billedPromptTokensMap = new WeakMap<Record<string, unknown>, number>()
  */
 export const BILLED_PROMPT_TOKENS_FIELD = '_flr_billed_prompt_tokens'
 
-function extractPromptCount(usage: Record<string, unknown>): number {
-  if (typeof usage.prompt_tokens === 'number' && Number.isFinite(usage.prompt_tokens)) {
-    return usage.prompt_tokens
-  }
-  if (typeof usage.input_tokens === 'number' && Number.isFinite(usage.input_tokens)) {
-    return usage.input_tokens
-  }
-  return 0
-}
+const INPUT_USAGE_FIELDS = new Set(['prompt_tokens', 'input_tokens', ...INPUT_CACHE_FIELDS])
 
 /** 读取由 {@link mergeSegmentUsage} 跨段累计的真实计费输入 Token。 */
 export function getMergedBilledPromptTokens(usage: Record<string, unknown> | undefined): number | undefined {
@@ -856,45 +838,59 @@ export function mergeSegmentUsage(
 ): Record<string, unknown> {
   const prevBilled =
     accumulated !== undefined
-      ? (billedPromptTokensMap.get(accumulated) ?? extractPromptCount(accumulated))
+      ? (billedPromptTokensMap.get(accumulated) ?? inputTokenCount(accumulated) ?? 0)
       : 0
-  const segBilled = extractPromptCount(segmentUsage)
-
-  const out: Record<string, unknown> = accumulated !== undefined ? { ...accumulated } : {}
-  for (const [k, v] of Object.entries(segmentUsage)) {
-    if (
-      k === 'prompt_tokens' ||
-      k === 'prompt_cache_hit_tokens' ||
-      k === 'prompt_cache_miss_tokens' ||
-      k === 'prompt_tokens_details'
-    ) {
+  // 积分与输出明细先在各自段内去重，再跨段相加，避免同一增量被计算两次。
+  const segment = normalizeUsageAliases(segmentUsage)
+  const out = accumulated !== undefined ? normalizeUsageAliases(accumulated) : {}
+  const input = inputTokenCount(segment)
+  const output = outputTokenCount(segment)
+  const prevInput = inputTokenCount(out)
+  const prevOutput = outputTokenCount(out)
+  const prevReasoning = reasoningTokenCount(out)
+  const reasoning = reasoningTokenCount(segment)
+  // 新输入快照没有上报的缓存明细不能沿用上一段。零也是有效计数。
+  if (input !== undefined) {
+    for (const key of INPUT_USAGE_FIELDS) delete out[key]
+  } else {
+    alignInputUsage(out, segment)
+  }
+  const totalOutput = output === undefined ? prevOutput : finiteCount((prevOutput ?? 0) + output)
+  if (output !== undefined && totalOutput !== undefined) {
+    delete out.completion_tokens
+    delete out.output_tokens
+  }
+  for (const [k, v] of Object.entries(segment)) {
+    // 积分只按单数键累计，出站时再同步复数键。
+    if (k === 'credits') continue
+    if (INPUT_USAGE_FIELDS.has(k) || k === 'total_tokens') {
       out[k] = v
       continue
     }
-    if (k === 'total_tokens') {
-      out[k] = v
+    if (k === 'completion_tokens' || k === 'output_tokens') {
+      if (totalOutput !== undefined) out[k] = totalOutput
       continue
     }
-    if (typeof v === 'number' && Number.isFinite(v)) {
-      const prev = out[k]
-      out[k] = typeof prev === 'number' && Number.isFinite(prev) ? prev + v : v
-      continue
+    let prev = out[k]
+    if (k === 'completion_tokens_details' || k === 'output_tokens_details') {
+      prev = out.completion_tokens_details ?? out.output_tokens_details
+      delete out[k === 'completion_tokens_details' ? 'output_tokens_details' : 'completion_tokens_details']
     }
-    if (isObject(v)) {
-      const prev = out[k]
-      const merged: Record<string, unknown> = isObject(prev) ? { ...prev } : {}
-      sumNestedNumbers(merged, v)
-      out[k] = merged
-      continue
-    }
-    out[k] = v
+    out[k] = addUsageValue(prev, v)
   }
 
-  if (typeof out.prompt_tokens === 'number') {
-    const comp = typeof out.completion_tokens === 'number' ? out.completion_tokens : 0
-    out.total_tokens = out.prompt_tokens + comp
+  const totalReasoning = reasoning === undefined ? prevReasoning : finiteCount((prevReasoning ?? 0) + reasoning)
+  syncUsageAliases(out, segment, totalReasoning ?? prevReasoning)
+  // 后段没有总量且计数变化时，首段即使只报了总量也要失效。
+  // 后段带总量时，仅在已有前段计数的情况下改用跨段合计。
+  const hadCounts = prevInput !== undefined || prevOutput !== undefined
+  const changed = prevInput !== inputTokenCount(out) || prevOutput !== totalOutput
+  if (output !== undefined && totalOutput === undefined) {
+    delete out.total_tokens
+  } else if (out.total_tokens === undefined || (segment.total_tokens === undefined ? changed : hadCounts)) {
+    updateUsageTotal(out)
   }
-  billedPromptTokensMap.set(out, prevBilled + segBilled)
+  billedPromptTokensMap.set(out, finiteCount(prevBilled + (input ?? 0)) ?? prevBilled)
   return out
 }
 
@@ -1157,18 +1153,10 @@ export function wrapContinuationStream(
             let hasUsage = false
             if (isObject(frame.usage)) {
               hasUsage = true
-              segLatestUsage = frame.usage
-              if (typeof frame.usage.completion_tokens === 'number') {
-                segCompletionTokens = frame.usage.completion_tokens
-              }
-              if (typeof frame.usage.completion_thinking_tokens === 'number') {
-                segReasoningTokens = frame.usage.completion_thinking_tokens
-              } else if (
-                isObject(frame.usage.completion_tokens_details) &&
-                typeof frame.usage.completion_tokens_details.reasoning_tokens === 'number'
-              ) {
-                segReasoningTokens = frame.usage.completion_tokens_details.reasoning_tokens
-              }
+              segLatestUsage = mergeUsageObjects(segLatestUsage, frame.usage)
+              segCompletionTokens = outputTokenCount(frame.usage) ?? segCompletionTokens
+              // 积分尾帧没有推理计数，不能从历史明细回填旧值。
+              segReasoningTokens = reasoningTokenCount(frame.usage) ?? segReasoningTokens
               delete frame.usage
               rebuilt = true
             }
@@ -1320,7 +1308,10 @@ export function wrapContinuationStream(
             }
           }
 
-          if (nextBody === undefined && enableNarr && !browserIncomplete && !browserCompleteSeen) {
+          if (
+            nextBody === undefined && enableNarr && segmentIndex + 1 < maxSegments &&
+            !browserIncomplete && !browserCompleteSeen
+          ) {
             const narrDecision = shouldRescueNarrationHover({
               finishReason: segFinishReason,
               text: fullText,
@@ -1428,7 +1419,7 @@ export function wrapContinuationStream(
               segmentIndex > 0 &&
               billedPrompt !== undefined &&
               billedPrompt > 0 &&
-              billedPrompt !== mergedUsage.prompt_tokens
+              billedPrompt !== inputTokenCount(mergedUsage)
                 ? { ...mergedUsage, [BILLED_PROMPT_TOKENS_FIELD]: billedPrompt }
                 : mergedUsage
             // 兼容 Google Antigravity 等严格流式客户端：尾部 usage 帧不得下发空 choices: []，
