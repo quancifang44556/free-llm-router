@@ -440,6 +440,43 @@ export function useSetPermanentLock() {
   })
 }
 
+interface BuddyGuard {
+  active: boolean
+  until: number
+  recentUids: number
+  threshold: number
+  windowMs: number
+  pauseMs: number
+  limitChat: boolean
+  rpm: number
+}
+
+export function useBuddyGuard() {
+  const qc = useQueryClient()
+  const queryKey = ['buddy-guard']
+  const path = '/admin/buddy/guard'
+  const query = useQuery({
+    queryKey,
+    queryFn: ({ signal }) => api<BuddyGuard>(path, { signal }),
+    refetchInterval: (q) => {
+      const until = q.state.data?.until
+      return until ? Math.max(1000, Math.min(15_000, until - Date.now())) : 30_000
+    },
+  })
+  const save = useMutation({
+    mutationFn: (change: 'clear' | boolean) => change === 'clear'
+      ? api<BuddyGuard>(path + '/clear', { method: 'POST' })
+      : api<BuddyGuard>(path, { json: { limitChat: change } }),
+    onSuccess: async (status, change) => {
+      await qc.cancelQueries({ queryKey })
+      qc.setQueryData(queryKey, status)
+      toast.success(change === 'clear' ? '已解除国内版会话熔断' : status.limitChat ? '已开启国内版保守模式' : '已关闭国内版保守模式')
+    },
+    onError: (e) => toast.error('操作失败', { description: e.message }),
+  })
+  return { query, save }
+}
+
 export interface WafStatus {
   realm: Realm
   active: boolean

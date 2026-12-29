@@ -26,6 +26,9 @@
 import { DurableObject } from 'cloudflare:workers'
 import type { Env } from '../env.js'
 import { resolveBurnRate, resolveMaxContextMessages } from '../env.js'
+import {
+  CHAT_RPM, loginWarning, recentLogins, validBuddyUid, type LoginAttempt, type LoginWarning,
+} from './buddy-guard.js'
 // ⚠️ 限速参数解析放在 `gateway/safety.ts`（与 `envFallback` 同处），
 // 由 DO 在"面板没存值"时回落到此 —— 这是限速唯一的开启途径。
 import { resolveRateJitterMs, resolveRateLimitQps, resolveSafetyFor } from '../gateway/safety.js'
@@ -45,6 +48,7 @@ import {
 } from '../gateway/middleware.js'
 import { sanitizeModelFallbackMap } from '../gateway/model-fallback.js'
 import { findProvider } from '../providers/index.js'
+import type { ProviderCredential } from '../providers/types.js'
 import {
   sanitizeAggregateCustomGroups,
   sanitizeAggregateHiddenGroups,
@@ -1247,6 +1251,7 @@ export class AccountPoolDO extends DurableObject<Env> {
     this.accountChanged(this.realm, uid, prevSqlVersion)
     this.recentlyPicked.delete(uid)
     this.credentialCache.delete(uid)
+    if (this.realm === 'cn') await this.ctx.storage.delete(`buddy:chat:${uid}`)
     this.ctx.storage.sql.exec('DELETE FROM sessions WHERE uid = ?', uid)
     // ⚠️ 连带清掉指向它的「指定账号」：否则「只用它」会让该供应商永远报
     // 「指定的账号不存在」，而用户已经不记得设过指定了。
@@ -1267,6 +1272,8 @@ export class AccountPoolDO extends DurableObject<Env> {
     if (await this.wafGateActive(now)) return undefined
 
     const provider = request.provider ?? ''
+    const buddyPaused = (provider === 'buddy' || provider === '') && (await this.buddyPausedUntil(now)) > 0
+    if (buddyPaused && provider === 'buddy') return undefined
     const requestPin = request.pinned?.trim()
     const pin: AccountPin | undefined = requestPin
       ? { uid: requestPin, mode: 'only' }
@@ -1285,7 +1292,7 @@ export class AccountPoolDO extends DurableObject<Env> {
     const index = this.accounts(realm)
     const excluded = exclude.length > 0 ? new Set(exclude) : undefined
     const rules = { now, model, free, permanentLocks, expiringStrict: request.expiringStrict }
-    const block = (state: AccountState) => candidateBlock(
+    const block = (state: AccountState) => buddyPaused && state.provider === 'buddy' ? 'paused' : candidateBlock(
       state, rules, state.safetyOverride?.modelCooldownEnabled ?? safety.modelCooldownEnabled,
     )
 
@@ -1301,7 +1308,7 @@ export class AccountPoolDO extends DurableObject<Env> {
         const tried = excluded?.has(state.uid) === true
         const blocked = tried ? undefined : block(state)
         if (!tried && !blocked) return this.picked(state, now)
-        reason = blocked === 'expired'
+        reason = blocked === 'paused' ? '国内版会话吊销保护已暂停派发' : blocked === 'expired'
           ? '该账号已无即将过期的积分（严格临期模式）'
           : unavailableReason(state, now, model, {
               excluded: tried, permLocked: blocked === 'locked', isFreeModel: free,
@@ -2212,6 +2219,8 @@ export class AccountPoolDO extends DurableObject<Env> {
     const state = this.readState(uid)
     if (state === undefined) return
 
+    // 本次成功可能清除临时待重登标记，熔断自愈资格以入场状态为准。
+    const canHealCircuit = !state.refreshRevoked && !state.needsRelogin
     if (countSuccess) state.successCount += 1
     state.lastSuccess = now
     state.fails = 0
@@ -2230,7 +2239,7 @@ export class AccountPoolDO extends DurableObject<Env> {
     delete state.refreshFailSignature
     delete state.refreshBackoffUntil
     delete state.refreshBackoffKind
-    if (state.refreshRevoked !== true) {
+    if (state.refreshRevoked !== true && state.refreshIdentityMismatch !== true) {
       const prevReloginReason = state.reloginReason ?? ''
       if (state.needsRelogin === true || state.reloginReason !== undefined || state.nonRenewable === true) {
         delete state.needsRelogin
@@ -2337,7 +2346,7 @@ export class AccountPoolDO extends DurableObject<Env> {
     this.writeAccount(state, now)
 
     // 自愈：已被上游明确吊销或待重登的账号即使在途请求回 200，绝不得清 hit 或解除 12153 熔断
-    if (state.refreshRevoked !== true && state.needsRelogin !== true) {
+    if (canHealCircuit) {
       const providerKey = this.normalizeCircuitProvider(state.provider)
       await this.healSessionDeadCircuitOnSuccess(providerKey, uid, now, requestStartedAt)
     }
@@ -2653,6 +2662,12 @@ export class AccountPoolDO extends DurableObject<Env> {
     const state = this.readState(uid)
     if (state === undefined) return false
 
+    this.resetForRevive(state, now, credits)
+    this.writeAccount(state, now)
+    return true
+  }
+
+  private resetForRevive(state: AccountState, now: number, credits?: number): void {
     state.until = 0
     state.coolKind = ''
     // ⚠️ **`reason` 是共用字段**：它同时承载「冷却原因」与「停用原因」
@@ -2686,6 +2701,7 @@ export class AccountPoolDO extends DurableObject<Env> {
     delete state.reloginReason
     delete state.nonRenewable
     delete state.refreshRevoked
+    delete state.refreshIdentityMismatch
     delete state.lastAuthError
     delete state.lastAuthErrorAt
     delete state.refreshFailStreak
@@ -2704,9 +2720,6 @@ export class AccountPoolDO extends DurableObject<Env> {
     delete state.ceilingPeakExpiryBuckets
     delete state.ceilingPeakExpiryRounding
     if (credits !== undefined) state.credits = credits
-
-    this.writeAccount(state, now)
-    return true
   }
 
   /**
@@ -2857,7 +2870,7 @@ export class AccountPoolDO extends DurableObject<Env> {
   async noteRefreshTransientFailure(
     uid: string,
     now: number,
-    input: { kind: 'unsure_refresh' | 'post_refresh_401'; reason: string },
+    input: { kind: 'unsure_refresh' | 'post_refresh_401'; reason: string; version?: string | null },
   ): Promise<{
     streak: number
     sameStreak: number
@@ -2867,7 +2880,7 @@ export class AccountPoolDO extends DurableObject<Env> {
     deduped: boolean
   }> {
     const state = this.readState(uid)
-    if (state === undefined) {
+    if (state === undefined || !this.matchesCredential(uid, input.version)) {
       return { streak: 0, sameStreak: 0, backoffUntil: 0, waitMs: 0, markedRelogin: false, deduped: false }
     }
     const step = advanceRefreshBackoff(
@@ -2997,6 +3010,7 @@ export class AccountPoolDO extends DurableObject<Env> {
       delete state.reloginReason
       delete state.nonRenewable
       delete state.refreshRevoked
+      delete state.refreshIdentityMismatch
       delete state.refreshFailStreak
       delete state.refreshFailSameStreak
       delete state.refreshFailSignature
@@ -3020,8 +3034,16 @@ export class AccountPoolDO extends DurableObject<Env> {
     uid: string,
     reason: string,
     now = Date.now(),
-    opts?: { nonRenewable?: boolean; refreshRevoked?: boolean },
+    opts?: { nonRenewable?: boolean; refreshRevoked?: boolean; refreshIdentityMismatch?: boolean; version?: string },
   ): Promise<boolean> {
+    if (!this.matchesCredential(uid, opts?.version)) return false
+    return this.markRelogin(uid, reason, now, opts)
+  }
+
+  private markRelogin(
+    uid: string, reason: string, now: number,
+    opts?: { nonRenewable?: boolean; refreshRevoked?: boolean; refreshIdentityMismatch?: boolean },
+  ): boolean {
     const state = this.readState(uid)
     if (state === undefined) return false
     const cleanReason = reason.trim() || '凭据已过期，请重新登录'
@@ -3031,6 +3053,7 @@ export class AccountPoolDO extends DurableObject<Env> {
     state.lastAuthErrorAt = now
     if (opts?.nonRenewable === true) state.nonRenewable = true
     if (opts?.refreshRevoked === true) state.refreshRevoked = true
+    if (opts?.refreshIdentityMismatch === true) state.refreshIdentityMismatch = true
     if (!state.disabled) {
       state.reason = cleanReason
     }
@@ -3050,6 +3073,7 @@ export class AccountPoolDO extends DurableObject<Env> {
       state.reloginReason === undefined &&
       state.nonRenewable !== true &&
       state.refreshRevoked !== true &&
+      state.refreshIdentityMismatch !== true &&
       state.lastAuthError === undefined &&
       state.refreshFailStreak === undefined &&
       state.refreshBackoffUntil === undefined &&
@@ -3062,6 +3086,7 @@ export class AccountPoolDO extends DurableObject<Env> {
     delete state.reloginReason
     delete state.nonRenewable
     delete state.refreshRevoked
+    delete state.refreshIdentityMismatch
     delete state.lastAuthError
     delete state.lastAuthErrorAt
     delete state.refreshFailStreak
@@ -3118,6 +3143,28 @@ export class AccountPoolDO extends DurableObject<Env> {
 
   // ─────────────────────── 凭据（加密存储） ───────────────────────
 
+  /** 每次加密都更换随机 IV，用作内部写入版本。重登即使在同一毫秒也能区分。 */
+  private credentialVersion(uid: string): string | undefined {
+    const raw = readCredential(this.ctx.storage.sql, uid)
+    if (!raw) return
+    const { iv } = JSON.parse(raw)
+    return typeof iv === 'string' && iv ? iv : undefined
+  }
+
+  private matchesCredential(uid: string, version?: string | null): boolean {
+    return version === undefined || (version !== null && this.credentialVersion(uid) === version)
+  }
+
+  /** 先核对发起操作的快照，防止排队期间已换号或重登。版本仅在内部 RPC 使用。 */
+  async buddyCredentialVersion(uid: string, accessToken: string, refreshToken: string): Promise<string | null> {
+    if (this.realm !== 'cn' || this.readState(uid)?.provider !== 'buddy') return null
+    const version = this.credentialVersion(uid)
+    if (!version) return null
+    const current = await this.getCredential(uid) as ProviderCredential | undefined
+    return current?.accessToken === accessToken && current.refreshToken === refreshToken &&
+      this.matchesCredential(uid, version) && this.readState(uid)?.provider === 'buddy' ? version : null
+  }
+
   /**
    * 写入凭据（**自动加密**）。
    *
@@ -3126,15 +3173,35 @@ export class AccountPoolDO extends DurableObject<Env> {
    * 若凭据自身携带明确的付费状态（`isPaid` / `extras.isPaid` 等），同步记录到已有账号状态。
    */
   async putCredential(uid: string, credential: unknown, now: number): Promise<void> {
+    // migrateBuddyIds 只改账号状态。旧凭据的 provider 可能仍是 workbuddy 或缺失，
+    // 不能用它决定是否执行版本检查。仅国内版续期携带前置版本。
+    let version: string | undefined
+    if (credential && typeof credential === 'object' && 'refreshOfVersion' in credential) {
+      const { refreshOfVersion, ...clean } = credential
+      if (typeof refreshOfVersion !== 'string' || !refreshOfVersion) throw new Error('续期凭据版本无效。')
+      version = refreshOfVersion
+      credential = { ...clean, provider: 'buddy' }
+    }
     const key = requireCredentialKey(this.env.CREDENTIAL_KEY)
     const ciphertext = await encryptCredential(key, credential)
+    // 加密期间账号可能重登、删除或改变归属。核验通过后到写入之间不能再让出执行权。
+    const state = this.readState(uid)
+    if (version !== undefined && (this.realm !== 'cn' || state?.provider !== 'buddy')) {
+      throw new Error('国内版账号归属已改变，已丢弃续期结果。')
+    }
+    if (!this.matchesCredential(uid, version)) {
+      // 单飞的另一等待方可能已经保存同一结果，不能重复落库或清除后来设置的状态。
+      const saved = await this.getCredential(uid) as ProviderCredential | undefined
+      const fresh = credential as ProviderCredential
+      if (saved && saved.accessToken === fresh.accessToken && saved.refreshToken === fresh.refreshToken) return
+      throw new Error('账号凭据已更新，已丢弃旧版本的续期结果。')
+    }
     writeCredential(this.ctx.storage.sql, uid, ciphertext, now)
     // ⚠️ 必须先加密并成功落盘，再写内存缓存 —— 若先写缓存，缺密钥/写库失败会留下
     // 一条「幽灵凭据」：getCredential 命中缓存返回未落盘的新值，重启后又变回旧值。
     this.credentialCache.set(uid, credential)
 
     const inferredPaid = extractPaidStatusFromSummary(credential)
-    const state = this.readState(uid)
     if (state !== undefined) {
       let stateChanged = false
       if (typeof inferredPaid === 'boolean' && state.isPaid !== inferredPaid) {
@@ -3147,6 +3214,7 @@ export class AccountPoolDO extends DurableObject<Env> {
         state.reloginReason !== undefined ||
         state.nonRenewable === true ||
         state.refreshRevoked === true ||
+        state.refreshIdentityMismatch === true ||
         state.refreshFailStreak !== undefined ||
         state.refreshBackoffUntil !== undefined ||
         state.authFailStreak !== 0
@@ -3156,6 +3224,7 @@ export class AccountPoolDO extends DurableObject<Env> {
         delete state.reloginReason
         delete state.nonRenewable
         delete state.refreshRevoked
+        delete state.refreshIdentityMismatch
         delete state.lastAuthError
         delete state.lastAuthErrorAt
         delete state.refreshFailStreak
@@ -3236,7 +3305,7 @@ export class AccountPoolDO extends DurableObject<Env> {
       state.refreshFailStreak !== undefined ||
       state.refreshBackoffUntil !== undefined ||
       state.refreshFailSignature !== undefined
-    const canClearRelogin = state.refreshRevoked !== true && (state.needsRelogin === true || state.reloginReason !== undefined || state.nonRenewable === true)
+    const canClearRelogin = state.refreshRevoked !== true && state.refreshIdentityMismatch !== true && (state.needsRelogin === true || state.reloginReason !== undefined || state.nonRenewable === true)
     if (state.authFailStreak === 0 && !hasBackoff && !canClearRelogin && state.lastAuthError === undefined) return
     const prevReloginReason = state.reloginReason ?? ''
     state.authFailStreak = 0
@@ -3245,7 +3314,7 @@ export class AccountPoolDO extends DurableObject<Env> {
     delete state.refreshFailSignature
     delete state.refreshBackoffUntil
     delete state.refreshBackoffKind
-    if (state.refreshRevoked !== true) {
+    if (state.refreshRevoked !== true && state.refreshIdentityMismatch !== true) {
       delete state.needsRelogin
       delete state.reloginReason
       delete state.nonRenewable
@@ -3309,6 +3378,9 @@ export class AccountPoolDO extends DurableObject<Env> {
       if (ciphertext === undefined) return undefined
       const key = requireCredentialKey(this.env.CREDENTIAL_KEY)
       cred = await decryptCredential(key, ciphertext)
+      if (readCredential(this.ctx.storage.sql, uid) !== ciphertext) return this.getCredential(uid)
+      // 旧版可能已误存续期前置条件，读回时剔除，避免后续合并 extras 再次写入。
+      if (cred && typeof cred === 'object' && 'refreshOfVersion' in cred) delete cred.refreshOfVersion
       this.credentialCache.set(uid, cred)
     }
     if (cred !== null && typeof cred === 'object' && !Array.isArray(cred)) {
@@ -3713,6 +3785,179 @@ export class AccountPoolDO extends DurableObject<Env> {
     return cleared
   }
 
+  // ─────────────────────── 国内版会话保护 ───────────────────────
+
+  // 沿用 v2.4.3 的熔断状态与写入队列，所有入口都读取同一份记录。
+  async buddyPausedUntil(now = Date.now()): Promise<number> {
+    if (this.realm !== 'cn') return 0
+    const gate = await this.sessionDeadCircuitStatus('buddy', now)
+    return gate.active ? gate.until : 0
+  }
+
+  /** 后台成功只能移除本账号更早的命中，不能当作熔断后的主动测活。 */
+  async noteBuddyRefreshSuccess(uid: string, now = Date.now(), version?: string, startedAt?: number): Promise<void> {
+    const account = this.readState(uid)
+    if (this.realm !== 'cn' || account?.provider !== 'buddy' || account.needsRelogin || account.disabled) return
+    await this.healSessionDeadCircuitOnSuccess(this.normalizeCircuitProvider('buddy'), uid, now, startedAt, { version })
+  }
+
+  /** 仅由已校验业务码和吊销信号的调用方写入。禁用账号的手动复测不参与统计。 */
+  async noteBuddyRevocation(uid: string, now = Date.now(), reason?: string, version?: string): Promise<number> {
+    if (this.realm !== 'cn') return 0
+    const gate = await this.noteSessionDeadRevoked('buddy', uid, now, reason, version)
+    return gate.active ? gate.until : 0
+  }
+
+  async clearBuddyGate(): Promise<void> {
+    await this.clearSessionDeadCircuit('buddy')
+  }
+
+  async buddyGuardStatus(now = Date.now()) {
+    const gate = await this.sessionDeadCircuitStatus('buddy', now)
+    return {
+      ...gate, until: gate.active ? gate.until : 0, pauseMs: SESSION_DEAD_CIRCUIT_HOLD_MS,
+      limitChat: await this.buddyConservativeMode(), rpm: CHAT_RPM,
+    }
+  }
+
+  async buddyConservativeMode(): Promise<boolean> {
+    return this.realm === 'cn' && (await this.ctx.storage.get<boolean>('buddy:limitChat')) === true
+  }
+
+  async setBuddyChatLimit(enabled: boolean): Promise<void> {
+    await this.ctx.storage.put('buddy:limitChat', enabled)
+  }
+
+  /** 每分钟最多启动一个定时计划。占不到名额的计划仍留在各自的 TaskRunner 队列。 */
+  async reserveBuddyTaskStart(now: number): Promise<number> {
+    if (!await this.buddyConservativeMode()) return 0
+    return this.runCircuitMutation(async () => {
+      const key = 'buddy:nextTaskStart'
+      const next = await this.ctx.storage.get<number>(key) ?? 0
+      if (next > now) return next
+      await this.ctx.storage.put(key, now + 60_000)
+      return 0
+    })
+  }
+
+  /** 在实际派发前复核熔断并占用名额。重试与自动续写也经过此处。 */
+  async reserveBuddyChat(uid: string, now = Date.now()): Promise<{ until: number; rateLimited: boolean } | undefined> {
+    if (this.realm !== 'cn') return
+    return this.runCircuitMutation(async () => {
+      const until = await this.buddyPausedUntil(now)
+      if (until) return { until, rateLimited: false }
+      if (!await this.buddyConservativeMode()) return
+      const key = `buddy:chat:${uid}`
+      const recent = (await this.ctx.storage.get<number[]>(key) ?? []).filter((t) => t > now - 60_000)
+      if (recent.length >= CHAT_RPM) return { until: recent[0]! + 60_000, rateLimited: true }
+      await this.ctx.storage.put(key, [...recent, now])
+      return undefined
+    })
+  }
+
+  private buddySession(state: string, now: number): { attemptId?: string; completedUid?: string } | undefined {
+    const raw = readLoginSession(this.ctx.storage.sql, state, now)
+    if (!raw) return
+    const session = JSON.parse(raw)
+    if (this.realm !== 'cn' || session.kind !== 'buddy' || session.provider !== 'buddy' || session.realm !== 'cn') return
+    return session
+  }
+
+  private buddyLogins(now: number): LoginAttempt[] {
+    return recentLogins(this.ctx.storage.kv.get<LoginAttempt[]>('buddy:loginAttempts'), now)
+  }
+
+  /** 全池门禁限制发起次数。OAuth 的 state 和凭据不进入频控记录。 */
+  async beginBuddyLogin(uid: string | undefined, force: boolean, now = Date.now()): Promise<{ id: string } | LoginWarning> {
+    const attempts = this.buddyLogins(now)
+    const warning = loginWarning(attempts, now, uid, force)
+    if (warning) return warning
+    const id = crypto.randomUUID()
+    attempts.push({ id, startedAt: now, uid, force })
+    this.ctx.storage.kv.put('buddy:loginAttempts', attempts)
+    return { id }
+  }
+
+  /** 两个上游请求各至多 15 秒，额外留出落库时间。调用方消失时租约会自行过期。 */
+  async claimBuddyPoll(state: string, id: string, now = Date.now()): Promise<{ lease: string } | 'busy' | 'expired'> {
+    // 查会话和抢租约之间，另一轮询可能已落盘并终结授权。只凭旧 id 不能再次发请求。
+    const session = this.buddySession(state, now)
+    if (session?.attemptId !== id) return 'expired'
+    const attempts = this.buddyLogins(now)
+    const a = attempts.find((item) => item.id === id)
+    if (!a || a.completedAt !== undefined) return 'expired'
+    if (a.poll && a.poll.until > now) return 'busy'
+    a.poll = { id: crypto.randomUUID(), until: now + 60_000 }
+    this.ctx.storage.kv.put('buddy:loginAttempts', attempts)
+    return { lease: a.poll.id }
+  }
+
+  async releaseBuddyPoll(id: string, lease: string, now = Date.now()): Promise<void> {
+    const attempts = this.buddyLogins(now)
+    const a = attempts.find((item) => item.id === id)
+    if (a?.poll?.id !== lease) return
+    delete a.poll
+    this.ctx.storage.kv.put('buddy:loginAttempts', attempts)
+  }
+
+  /**
+   * 加密可能让出执行权，完成后在同一个同步事务中复核租约、写凭据和终结授权。
+   * 终态只保留两分钟的脱敏回执，不含轮询租约、授权材料或余额。
+   */
+  async commitBuddyLogin(
+    state: string, id: string, lease: string, credential: ProviderCredential, at?: number,
+  ): Promise<LoginWarning | { committed: boolean; uid: string }> {
+    const { uid } = credential
+    const expired: LoginWarning = { type: 'buddy_login_expired', message: '本次授权的轮询已过期，未保存凭据。' }
+    if (this.realm !== 'cn' || credential.provider !== 'buddy' || credential.extras.realm !== 'cn' ||
+        !validBuddyUid(uid) || 'refreshOfVersion' in credential) {
+      return expired
+    }
+    const ciphertext = await encryptCredential(requireCredentialKey(this.env.CREDENTIAL_KEY), credential)
+    const { storage } = this.ctx
+    const now = at ?? Date.now()
+    try {
+      const result = storage.transactionSync(() => {
+        const session = this.buddySession(state, now)
+        if (session?.completedUid) return { committed: false, uid: session.completedUid }
+        const attempts = this.buddyLogins(now)
+        const a = attempts.find((item) => item.id === id)
+        if (session?.attemptId !== id || !a || a.completedAt !== undefined || a.poll?.id !== lease || a.poll.until <= now) {
+          return expired
+        }
+        const account = this.readState(uid)
+        // 已指定的账号在发起时占过名额，只对未指定的授权复核滑窗。
+        const warning: LoginWarning | undefined = (a.uid && a.uid !== uid) || (account && account.provider !== 'buddy')
+          ? { type: 'buddy_login_mismatch', message: '授权账号与指定账号不一致，已拒绝写入。请核对登录账号。' }
+          : a.uid ? undefined : loginWarning(attempts, now, uid, a.force, id)
+        if (warning) {
+          deleteLoginSession(storage.sql, state)
+          return warning
+        }
+        const next = account ?? createAccountState({ uid, nickname: credential.nickname, realm: 'cn', provider: 'buddy' })
+        this.resetForRevive(next, now)
+        const paid = extractPaidStatusFromSummary(credential)
+        if (paid !== undefined) next.isPaid = paid
+        writeCredential(storage.sql, uid, ciphertext, now)
+        this.writeAccount(next, now)
+        a.uid = uid
+        a.completedAt = now
+        delete a.poll
+        storage.kv.put('buddy:loginAttempts', attempts)
+        writeLoginSession(storage.sql, state, JSON.stringify({
+          kind: 'buddy', provider: 'buddy', realm: 'cn', completedUid: uid,
+        }), now + 120_000)
+        return { committed: true, uid }
+      })
+      if ('committed' in result && result.committed) this.credentialCache.set(uid, credential)
+      return result
+    } catch (error) {
+      // SQL 已回滚，下一次读取须从库里重建索引。
+      this.accountIndex = undefined
+      throw error
+    }
+  }
+
   // ─────────────────────── IP 级 WAF 拦截护栏 ───────────────────────
 
   /**
@@ -3884,10 +4129,13 @@ export class AccountPoolDO extends DurableObject<Env> {
   private circuitWriteChain: Promise<void> = Promise.resolve()
 
   private normalizeCircuitProvider(provider: string | undefined): string {
-    return (provider ?? 'buddy').trim().toLowerCase() || 'buddy'
+    const id = (provider ?? 'buddy').trim().toLowerCase() || 'buddy'
+    // 直连保留上游存储键。国内代理只使用部署端生成的匿名摘要，分片由 DO 隔离。
+    const egress = this.env.BUDDY_CN_EGRESS_ID
+    return this.realm === 'cn' && id === 'buddy' && egress ? id + ':' + egress : id
   }
 
-  /** 串行化 `sessionDeadCircuit` 的跨 `await` 读改写，防止并发触发丢失更新。 */
+  /** 串行化熔断与限额的跨 `await` 读改写，防止并发触发丢失更新。 */
   private runCircuitMutation<T>(fn: () => Promise<T>): Promise<T> {
     const task = this.circuitWriteChain.then(fn, fn)
     this.circuitWriteChain = task.then(
@@ -3918,6 +4166,7 @@ export class AccountPoolDO extends DurableObject<Env> {
     uid: string,
     now: number,
     requestStartedAt?: number,
+    background?: { version?: string },
   ): Promise<void> {
     // 热路径快筛：缓存已加载且无对应 provider 记录时零额外 I/O、零入队开销
     if (this.sessionDeadCircuitCache !== undefined && this.sessionDeadCircuitCache[providerKey] === undefined) {
@@ -3933,13 +4182,17 @@ export class AccountPoolDO extends DurableObject<Env> {
       const map = await this.loadSessionDeadCircuitMap()
       const existing = map[providerKey]
       if (existing === undefined) return
+      // 排队期间可能刚刚被吊销或更换凭据。
+      const current = this.readState(uid)
+      if (!current || current.refreshRevoked || current.needsRelogin) return
+      if (background && !this.matchesCredential(uid, background.version)) return
       const normalized = normalizeSessionDeadCircuitEntry(existing, now)
       const wasActive = normalized.until > now
 
       if (wasActive) {
         // 熔断已激活：仅允许「熔断触发之后新发起且时间有效」的请求成功提前自愈，
         // 严禁熔断前已在途的旧请求（或缺失时间戳的调用）误解除止损保护。
-        if (!hasValidStartedAt || requestStartedAt <= normalized.lastTriggeredAt) {
+        if (background || !hasValidStartedAt || requestStartedAt <= normalized.lastTriggeredAt) {
           return
         }
         const nextMap: SessionDeadCircuitMap = { ...map }
@@ -3994,13 +4247,17 @@ export class AccountPoolDO extends DurableObject<Env> {
     provider: string,
     uid: string,
     now: number,
+    reloginReason?: string,
+    version?: string,
   ): Promise<{ active: boolean; until: number; retryAfterSec: number; justTriggered: boolean; counted: boolean }> {
     return await this.runCircuitMutation(async () => {
       const key = this.normalizeCircuitProvider(provider)
       const map = await this.loadSessionDeadCircuitMap(now)
       const cur = normalizeSessionDeadCircuitEntry(map[key], now)
       const st = this.readState(uid)
-      if (st !== undefined && (st.disabled || st.needsRelogin)) {
+      const cnBuddy = this.realm === 'cn' && provider === 'buddy'
+      if ((cnBuddy && (st?.provider !== 'buddy' || st.refreshRevoked || !this.matchesCredential(uid, version))) ||
+          st?.disabled || st?.needsRelogin) {
         const active = cur.until > now
         return {
           active,
@@ -4013,8 +4270,21 @@ export class AccountPoolDO extends DurableObject<Env> {
 
       const res = stepSessionDeadCircuit(map[key], uid, now)
       const nextMap: SessionDeadCircuitMap = { ...map, [key]: res.next }
-      await this.saveSessionDeadCircuitMap(nextMap)
-
+      if (cnBuddy && reloginReason) {
+        // 从版本检查到写入同一事务之间不让出执行权。失败时索引和熔断缓存均不能领先于磁盘。
+        try {
+          this.ctx.storage.transactionSync(() => {
+            this.ctx.storage.kv.put('sessionDeadCircuit', nextMap)
+            this.markRelogin(uid, reloginReason, now, { nonRenewable: true, refreshRevoked: true })
+          })
+          this.sessionDeadCircuitCache = nextMap
+        } catch (error) {
+          this.accountIndex = undefined
+          throw error
+        }
+      } else {
+        await this.saveSessionDeadCircuitMap(nextMap)
+      }
       if (res.justTriggered) {
         console.warn(
           `[session-dead-circuit] 渠道「${key}」在 ${SESSION_DEAD_CIRCUIT_WINDOW_MS / 1000}s 内连续 ` +

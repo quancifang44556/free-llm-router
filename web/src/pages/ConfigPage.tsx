@@ -46,6 +46,7 @@ import {
   type Strategy,
   type UnifiedModelRule,
   type UnifiedModelsConfig,
+  useBuddyGuard,
   useClearCooldowns,
   useClearWaf,
   useCorsConfig,
@@ -190,7 +191,7 @@ export function ConfigPage() {
       {
         id: 'runtime-status',
         group: 'status',
-        keywords: '运行状态 维护 waf 出口 ip 拦截 解除 冷却 清空 解冻 凭据 加密 备份 迁移 CREDENTIAL_KEY',
+        keywords: '运行状态 维护 waf 出口 ip 拦截 解除 冷却 清空 解冻 凭据 加密 备份 迁移 CREDENTIAL_KEY WorkBuddy 国内版 12153 熔断 会话吊销 账号限额 RPM',
         content: <StatusCard />,
       },
     ],
@@ -1782,6 +1783,53 @@ function LocksCard() {
 
 // ── 5. 运行态与维护：运行状态 ──
 
+function BuddyGuardRows() {
+  const { query, save } = useBuddyGuard()
+  const [confirm, setConfirm] = useState(false)
+  const g = query.data
+  if (!g || query.isError) {
+    return (
+      <Row
+        icon={<ShieldCog className="text-muted-foreground" strokeWidth={1.75} />}
+        title="WorkBuddy 国内版会话保护"
+        desc={query.isError ? '暂时无法读取保护状态。' : '正在读取保护状态…'}
+        action={query.isError && <Button variant="outline" size="sm" onClick={() => query.refetch()}>重试</Button>}
+      />
+    )
+  }
+  const title = '国内版保守模式'
+  return (
+    <>
+      <Row
+        icon={g.active ? <ShieldAlert className="text-danger" /> : <ShieldCheck className="text-success" />}
+        title={g.active ? 'WorkBuddy 国内版已暂停派发（12153）' : 'WorkBuddy 国内版会话保护（12153）'}
+        desc={g.active
+          ? `多个账号的会话被吊销，已暂停选号和续期。预计 ${fmtDateTime(g.until)} 自动恢复。`
+          : `近 ${g.windowMs / 1000} 秒内连续吊销 ${g.recentUids} 个账号。达到 ${g.threshold} 个时暂停选号和续期 ${g.pauseMs / 1000} 秒。`}
+        action={g.active && <Button variant="outline" size="sm" onClick={() => setConfirm(true)}>解除熔断</Button>}
+      />
+      <Row
+        icon={<Gauge className="text-muted-foreground" strokeWidth={1.75} />}
+        title={title}
+        desc={`单账号每分钟最多 ${g.rpm} 次对话，超额返回 429。每轮保活和余额预热各限一个账号，每分钟最多启动一个定时计划。临期续期不受影响。`}
+        action={<Switch label={title} checked={g.limitChat} disabled={save.isPending} onCheckedChange={(v) => save.mutate(v)} />}
+      />
+      <Dialog
+        open={confirm && g.active}
+        onOpenChange={setConfirm}
+        title="提前恢复国内版派发？"
+        description="解除后将恢复选号和续期。已吊销的账号仍需重新登录，其他冷却保持不变。"
+        footer={
+          <>
+            <Button variant="outline" onClick={() => setConfirm(false)}>取消</Button>
+            <Button disabled={save.isPending} onClick={() => save.mutate('clear', { onSuccess: () => setConfirm(false) })}>解除熔断</Button>
+          </>
+        }
+      />
+    </>
+  )
+}
+
 function StatusCard() {
   const pool = usePool()
   const waf = useWaf()
@@ -1817,6 +1865,7 @@ function StatusCard() {
             有 {fmtInt(c.total - creds.data)} 个账号没有存下凭据，网关用不了它们，需要重新登录或导入。
           </div>
         )}
+        <BuddyGuardRows />
         {blocked.length ? (
           <div className="border-danger/30 bg-danger/[0.06] rounded-xl border px-3.5 py-3">
             <div className="text-danger flex items-center gap-2 text-[13px] font-medium">

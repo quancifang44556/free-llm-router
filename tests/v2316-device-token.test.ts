@@ -10,6 +10,7 @@ import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { test } from 'node:test'
 
+import { resolveDeviceTokenMaxAgeSeconds } from '../src/env.ts'
 import { injectBuddyClientExtras } from '../src/gateway/payload.ts'
 import {
   clearDeviceToken,
@@ -17,7 +18,9 @@ import {
   DEVICE_TOKEN_MAX_LEN,
   getDeviceTokenStatus,
   isValidDeviceToken,
+  parseV3TokenIssuedAtMs,
   pushDeviceToken,
+  registerDeviceTokenAutoController,
   registerDeviceTokenFileReader,
   resetDeviceTokenStateForTests,
   resolveDeviceToken,
@@ -78,7 +81,8 @@ test('v2.3.16 X-Device-Token 5 层解析优先级与国际版默认隔离', () =
   // 1: 按号推送优先于文件热读
   assert.equal(pushDeviceToken('v3:acct1', { uid: 'workbuddy:u1', ttlSeconds: 600, now }).ok, true)
   assert.equal(resolveDeviceToken({ realm: 'cn', uid: 'u1', now }), 'v3:acct1')
-  assert.equal(resolveDeviceToken({ realm: 'cn', uid: 'u2', now }), 'v3:file')
+  assert.equal(resolveDeviceToken({ realm: 'cn', uid: 'u2', now }), undefined, '缺号不得借用其他来源')
+  assert.equal(resolveDeviceToken({ realm: 'cn', now }), undefined, '未知账号不使用全局值')
 
   // 启用按号推送且无全局/文件时，未推送的 uid 不回落静态兜底
   registerDeviceTokenFileReader(undefined)
@@ -86,8 +90,10 @@ test('v2.3.16 X-Device-Token 5 层解析优先级与国际版默认隔离', () =
   assert.equal(resolveDeviceToken({ realm: 'cn', uid: 'u2', now }), undefined)
   assert.equal(resolveDeviceToken({ realm: 'cn', uid: 'u1', now }), 'v3:acct1')
 
-  // 过期自动失效
-  assert.equal(resolveDeviceToken({ realm: 'cn', uid: 'u1', now: now + 601_000 }), 'v3:static')
+  // 过期自动失效，不许通过删除最后一条记录恢复静态值。
+  assert.equal(resolveDeviceToken({ realm: 'cn', uid: 'u1', now: now + 601_000 }), undefined)
+  assert.equal(getDeviceTokenStatus(now + 601_000).expired, true)
+  clearDeviceToken({ uid: 'u1' })
 
   // 显式开启国际版后才对 global 注入
   configureDeviceTokenEnv({ intlEnabled: true })
@@ -218,4 +224,207 @@ test('v2.3.16 injectBuddyClientExtras：缺才补、已有不动、UUIDv7 会话
   assert.equal(kept.cache_retention, 'short')
   assert.equal(kept.reasoning_summary, 'detailed')
   assert.deepEqual(kept.extra_vars, { custom: true })
+})
+
+test('内存最长保留时间与 TTL 取较早截止时间，清除正文后保留标记，各账号独立', (t) => {
+  resetDeviceTokenStateForTests()
+  t.after(resetDeviceTokenStateForTests)
+  const now = 1_800_000_000_000
+  configureDeviceTokenEnv({ staticToken: 'v3:fake-static', maxAgeSeconds: 300 })
+  pushDeviceToken('v3:fake-global', { now })
+  pushDeviceToken('v3:fake-first', { now, uid: 'a', ttlSeconds: 60 })
+  pushDeviceToken('v3:fake-second', { now, uid: 'b', ttlSeconds: 86400 })
+  assert.equal(getDeviceTokenStatus(now, 'a').expiresAt, now + 60_000)
+  assert.equal(getDeviceTokenStatus(now, 'b').expiresAt, now + 300_000)
+  assert.equal(getDeviceTokenStatus(now, 'c').ready, false)
+  assert.equal(getDeviceTokenStatus(now, 'c').expired, false)
+  assert.equal(getDeviceTokenStatus(now + 59_999, 'a').ready, true)
+  assert.equal(getDeviceTokenStatus(now + 60_000, 'a').expired, true)
+  assert.equal(getDeviceTokenStatus(now + 60_000).pushedAccountCount, 1)
+  assert.equal(getDeviceTokenStatus(now + 60_000, 'b').ready, true)
+  assert.equal(resolveDeviceToken({ uid: 'a', now: now + 60_000, credentialDeviceToken: 'fake-old' }), undefined)
+  assert.equal(resolveDeviceToken({ uid: 'c', now: now + 60_000 }), undefined)
+  assert.equal(resolveDeviceToken({ uid: 'b', now: now + 300_000 }), undefined)
+  const status = getDeviceTokenStatus(now + 300_000, 'b')
+  assert.equal(status.expired, true)
+  assert.equal(status.stale, true)
+  assert.equal(status.ready, false)
+  assert.equal(status.tokenPrefix, 'v3:')
+  assert.equal(status.tokenLen, 'v3:fake-second'.length)
+  assert.doesNotMatch(JSON.stringify(status), /fake-/)
+  configureDeviceTokenEnv({ maxAgeSeconds: 0 })
+  assert.equal(resolveDeviceToken({ uid: 'a', now }), undefined, '回拨时钟或放宽限制也不能复活已作废记录')
+  clearDeviceToken({ uid: 'a' })
+  clearDeviceToken({ uid: 'b' })
+  assert.equal(getDeviceTokenStatus(now + 300_000).expired, true)
+  assert.equal(resolveDeviceToken({ uid: 'b', now: now + 300_000 }), undefined, '全局条目过期不启用静态值')
+})
+
+test('默认不额外缩短有效期，拒绝首尾控制字符、非法 TTL 与错误上限配置', (t) => {
+  resetDeviceTokenStateForTests()
+  t.after(resetDeviceTokenStateForTests)
+  const now = 1_800_000_000_000
+  for (const char of ['\r', '\n', '\t', '\x00', '\x1f', '\x7f', ' ', '汉']) {
+    assert.equal(pushDeviceToken(char + 'fake').ok, false)
+    assert.equal(pushDeviceToken('fake' + char).ok, false)
+  }
+  for (const ttlSeconds of [-1, 0.1, 86401, NaN, Infinity]) {
+    assert.equal(pushDeviceToken('fake', { ttlSeconds }).ok, false)
+  }
+  assert.equal(pushDeviceToken('abc', { ttlSeconds: 0, now }).ok, true)
+  const initial = getDeviceTokenStatus(now + 86_400_000)
+  assert.equal(initial.maxAgeSeconds, 0)
+  assert.equal(initial.ready, true)
+  assert.equal(initial.stale, true)
+  assert.equal(initial.expired, false)
+  assert.equal(initial.tokenPrefix, '')
+  configureDeviceTokenEnv({ maxAgeSeconds: resolveDeviceTokenMaxAgeSeconds({ DEVICE_TOKEN_MAX_AGE_SECONDS: '12x' }) })
+  assert.equal(getDeviceTokenStatus(now).maxAgeSeconds, null)
+  assert.equal(getDeviceTokenStatus(now).expired, true)
+  assert.equal(pushDeviceToken('fake-invalid-config').ok, false)
+})
+
+test('文件路径、自动供给器原始诊断与短字符串均不出现在状态中', (t) => {
+  resetDeviceTokenStateForTests()
+  t.after(resetDeviceTokenStateForTests)
+  registerDeviceTokenFileReader(() => ({ error: 'fake-secret-in-diagnostic', sourcePath: '/fake-private-path' }))
+  registerDeviceTokenAutoController({
+    getStatus: () => ({
+      mode: 'off', enabled: false, lastAttemptAt: 0, lastSuccessAt: 0, nextAttemptAt: 0,
+      lastError: 'fake-secret-in-error', sdkDir: '/fake-location',
+    }),
+    triggerRefresh: async () => false,
+  })
+  const status = getDeviceTokenStatus()
+  assert.doesNotMatch(JSON.stringify(status), /fake-/)
+  assert.ok(status.fileError)
+  assert.ok(status.auto.lastError)
+})
+
+// 只含测试时间和填充字符的空壳，不含设备数据、签名或凭据。
+function fakeOuterBytes(kind: number, when: number, size = 10) {
+  const bytes = new Uint8Array(size).fill(0x46)
+  bytes[0] = kind
+  new DataView(bytes.buffer).setBigUint64(1, BigInt(when))
+  return 'v3:' + btoa(String.fromCharCode(...bytes)) + '#fake-test-only'
+}
+
+test('只读外层时间支持有无填充两种形式，排除未知标志、过短、损坏和未来签发值', (t) => {
+  resetDeviceTokenStateForTests()
+  t.after(resetDeviceTokenStateForTests)
+  const now = Date.UTC(2026, 11, 29)
+  const online = fakeOuterBytes(0, now)
+  for (const raw of [online, online.replace(/=/g, '')]) {
+    assert.equal(parseV3TokenIssuedAtMs(raw, now), now)
+    pushDeviceToken(raw, { now })
+    const status = getDeviceTokenStatus(now)
+    assert.equal(status.issuedAt, now)
+    assert.equal(status.downgraded, false)
+    assert.equal(getDeviceTokenStatus(now + 300_000).stale, false)
+    assert.equal(getDeviceTokenStatus(now + 300_001).stale, true)
+    assert.equal(getDeviceTokenStatus(now + 300_001).expired, false)
+    assert.doesNotMatch(JSON.stringify(status), /fake-test-only/)
+  }
+  for (const raw of [
+    fakeOuterBytes(2, now), fakeOuterBytes(0, now, 9), fakeOuterBytes(0, 0),
+    fakeOuterBytes(0, Date.UTC(2019, 11, 31)), fakeOuterBytes(0, Date.UTC(2101, 0, 1)),
+    fakeOuterBytes(0, now + 300_001), online.replace('#', '!#'), 'v3:AAAAA', 'v3:fake-test',
+  ]) assert.equal(parseV3TokenIssuedAtMs(raw, now), undefined)
+  for (const length of [272, 273, 274]) {
+    pushDeviceToken(fakeOuterBytes(1, now, length), { now })
+    const status = getDeviceTokenStatus(now)
+    assert.equal(status.downgraded, length >= 273)
+    assert.equal(status.issuedAt, undefined)
+  }
+})
+
+test('最早时间决定失效，旧签发值不能通过刚更新的文件或内存延长，也不能回退', (t) => {
+  resetDeviceTokenStateForTests()
+  t.after(resetDeviceTokenStateForTests)
+  const now = Date.UTC(2026, 11, 29)
+  configureDeviceTokenEnv({ staticToken: 'v3:fake-fallback', maxAgeSeconds: 300 })
+  const past = fakeOuterBytes(0, now - 301_000)
+  const future = fakeOuterBytes(0, now + 120_000)
+  pushDeviceToken('v3:fake-global', { now })
+  for (const [token, updatedAt] of [[past, now], [future, now - 301_000]] as const) {
+    registerDeviceTokenFileReader(() => ({ token, updatedAt }))
+    const status = getDeviceTokenStatus(now)
+    assert.equal(status.source, 'file')
+    assert.equal(status.expiresAt, now - 1000)
+    assert.equal(status.expired, true)
+    assert.equal(resolveDeviceToken({ now, credentialDeviceToken: 'fake-old' }), undefined)
+  }
+  for (const unreadable of [undefined, { error: 'fake-path' }, { token: 'fake-no-modification-time' }]) {
+    registerDeviceTokenFileReader(() => unreadable)
+    const status = getDeviceTokenStatus(now)
+    assert.equal(status.ready, false)
+    assert.equal(status.tokenLen, unreadable?.token?.length ?? 0)
+    assert.ok(status.fileError)
+    assert.equal(resolveDeviceToken({ now, credentialDeviceToken: 'fake-old' }), undefined)
+  }
+  registerDeviceTokenFileReader(() => ({ token: 'fake-file', updatedAt: now }))
+  pushDeviceToken(past, { uid: 'a', ttlSeconds: 86400, now })
+  pushDeviceToken(future, { uid: 'b', now })
+  assert.equal(getDeviceTokenStatus(now, 'a').expired, true)
+  assert.equal(getDeviceTokenStatus(now, 'a').issuedAt, now - 301_000)
+  assert.equal(getDeviceTokenStatus(now, 'b').expiresAt, now + 300_000)
+  assert.equal(getDeviceTokenStatus(now, 'b').ready, true)
+  for (const uid of ['a', 'unknown', undefined]) {
+    assert.equal(resolveDeviceToken({ uid, now, credentialDeviceToken: 'fake-private' }), undefined)
+  }
+  configureDeviceTokenEnv({ maxAgeSeconds: 0 })
+  assert.equal(resolveDeviceToken({ uid: 'a', now: now - 301_000 }), undefined)
+})
+
+test('无设备记录时默认请求头与显式关闭配置时逐字段相同，过期后也不多发头', (t) => {
+  resetDeviceTokenStateForTests()
+  t.after(resetDeviceTokenStateForTests)
+  const now = Date.UTC(2026, 11, 29)
+  t.mock.method(Date, 'now', () => now)
+  const snapshot = () => {
+    const headers = referenceChatHeaders({
+      uid: 'fake-cn', accessToken: 'fake-access', variant: 'buddy',
+      conversationId: 'fake-conversation', turnRequestId: 'fake-turn',
+    })
+    assert.equal(headers['X-Device-Token'], undefined)
+    assert.ok(headers['X-Conversation-Message-ID'])
+    assert.equal(headers['X-Conversation-Message-ID'], headers['X-Request-ID'])
+    // 这两个字段在每次调用中独立生成，比较前只归一化随机值。
+    headers['X-Conversation-Message-ID'] = headers['X-Request-ID'] = 'fake-random-id'
+    return headers
+  }
+  const baseline = snapshot()
+  configureDeviceTokenEnv({ staticToken: '', maxAgeSeconds: 0, intlEnabled: false })
+  assert.deepEqual(snapshot(), baseline)
+  configureDeviceTokenEnv({ maxAgeSeconds: 300 })
+  pushDeviceToken(fakeOuterBytes(0, now - 301_000), { uid: 'fake-cn', now })
+  assert.deepEqual(snapshot(), baseline)
+})
+
+test('有效文件优先于过期全局推送，状态与解析一致且不回退旧值', (t) => {
+  t.after(resetDeviceTokenStateForTests)
+  const now = Date.UTC(2026, 11, 29)
+  for (const maxAgeSeconds of [0, 300]) {
+    resetDeviceTokenStateForTests()
+    configureDeviceTokenEnv({ staticToken: 'fake-static', maxAgeSeconds })
+    pushDeviceToken('fake-expired', { now: now - 60_000, ttlSeconds: 60 })
+    const opts = { uid: 'fake-user', now, credentialDeviceToken: 'fake-credential' }
+    assert.equal(resolveDeviceToken(opts), undefined)
+    assert.equal(getDeviceTokenStatus(now).expired, true)
+    registerDeviceTokenFileReader(() => ({ token: 'fake-file', updatedAt: now }))
+    const status = getDeviceTokenStatus(now, opts.uid)
+    assert.equal(status.source, 'file')
+    assert.equal(status.ready, true)
+    assert.equal(status.expired, false)
+    assert.equal(status.tokenLen, 'fake-file'.length)
+    assert.equal(resolveDeviceToken(opts), 'fake-file')
+    pushDeviceToken('fake-other', { now, uid: 'fake-other' })
+    assert.equal(resolveDeviceToken(opts), undefined)
+    assert.equal(getDeviceTokenStatus(now, opts.uid).ready, false)
+    clearDeviceToken({ uid: 'fake-other' })
+    registerDeviceTokenFileReader(undefined)
+    assert.equal(resolveDeviceToken(opts), undefined)
+    assert.equal(getDeviceTokenStatus(now).source, 'push')
+    assert.equal(getDeviceTokenStatus(now).expired, true)
+  }
 })

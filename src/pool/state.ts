@@ -345,6 +345,8 @@ export interface AccountState {
   nonRenewable?: boolean
   /** refresh token 明确遭遇 `invalid_grant` / `revoked`（多端并发刷新或异地重登导致）。 */
   refreshRevoked?: boolean
+  /** 续期响应属于另一账号，必须人工重登。不能计为上游吊销。 */
+  refreshIdentityMismatch?: boolean
   /** 最近一次持久化鉴权/续期失败诊断原文（上限 500 字符，成功刷新或请求恢复后清零）。 */
   lastAuthError?: string
   /** 最近一次持久化鉴权/续期失败时刻（epoch ms）。 */
@@ -627,6 +629,7 @@ export function normalizeAccountState(raw: unknown, storedRealm?: string): Accou
       : {}),
     ...(o.nonRenewable === true ? { nonRenewable: true } : {}),
     ...(o.refreshRevoked === true ? { refreshRevoked: true } : {}),
+    ...(o.refreshIdentityMismatch === true ? { refreshIdentityMismatch: true } : {}),
     ...(typeof o.lastManualCheckinDay === 'string' && o.lastManualCheckinDay.trim() !== ''
       ? { lastManualCheckinDay: o.lastManualCheckinDay.trim() }
       : {}),

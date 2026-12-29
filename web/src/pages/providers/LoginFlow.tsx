@@ -4,7 +4,7 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import { toast } from 'sonner'
 import { Button, buttonClass } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
-import { api } from '@/lib/api'
+import { api, ApiError } from '@/lib/api'
 import type { Provider } from '@/lib/types'
 
 /** 登录方式不是标准设备码的几家：按钮与说明要写实际方式，别让用户去找不存在的设备码。 */
@@ -60,6 +60,7 @@ interface PollBody {
 type Phase =
   | { kind: 'idle' }
   | { kind: 'starting' }
+  | { kind: 'confirm'; message: string }
   | { kind: 'waiting'; start: StartBody; message: string }
   | { kind: 'bind'; state: string; nickname?: string }
   | { kind: 'done'; who: string }
@@ -146,9 +147,13 @@ export function LoginFlow({ provider }: { provider: Provider }) {
         if (r.status === 'failed' || r.status === 'canceled' || r.message === '会话不存在或已过期')
           return setPhase({ kind: 'failed', message: r.message || '登录失败' })
         if (r.message) setPhase((p) => (p.kind === 'waiting' ? { ...p, message: r.message! } : p))
-      } catch {
+      } catch (e) {
         // 网络抖动继续等待，取消授权或卸载时停止。
         if (signal.aborted) return
+        if (provider.id === 'buddy' && e instanceof ApiError && [404, 409, 429].includes(e.status)) {
+          setPhase({ kind: 'failed', message: e.message })
+          return
+        }
       }
       timer = setTimeout(tick, POLL_MS)
     }
@@ -180,6 +185,12 @@ export function LoginFlow({ provider }: { provider: Provider }) {
         message: r.qrSvg || r.qrImageUrl ? '等待扫码…' : '等待授权中…',
       })
     } catch (e) {
+      if (!alive.current) return
+      if (provider.id === 'buddy' && e instanceof ApiError &&
+          (e.body as { error?: { type?: string } } | null)?.error?.type === 'buddy_login_confirmation') {
+        setPhase({ kind: 'confirm', message: e.message })
+        return
+      }
       setPhase({ kind: 'failed', message: (e as Error).message })
     }
   }
@@ -203,6 +214,17 @@ export function LoginFlow({ provider }: { provider: Provider }) {
       </div>
     )
 
+  if (phase.kind === 'confirm')
+    return (
+      <div className="border-warning/30 bg-warning/5 min-w-0 space-y-3 rounded-lg border p-4">
+        <p role="alert" className="text-[13px] leading-relaxed">{phase.message}</p>
+        <div className="flex flex-wrap gap-2">
+          <Button size="sm" onClick={reset}>暂停重登</Button>
+          <Button size="sm" variant="outline" onClick={() => void start({ force: true })}>已知风险，继续本次授权</Button>
+        </div>
+      </div>
+    )
+
   if (phase.kind === 'failed')
     return (
       <div className="border-danger/30 bg-danger/5 min-w-0 rounded-lg border px-4 py-4">
@@ -210,7 +232,7 @@ export function LoginFlow({ provider }: { provider: Provider }) {
           <XCircle className="size-4 shrink-0" strokeWidth={1.75} /> 登录没有完成
         </div>
         <p className="text-muted-foreground mt-1 text-[13px] break-words [overflow-wrap:anywhere]">{phase.message}</p>
-        <p className="text-muted-foreground mt-1 text-xs">可以重试，或改用下面的「粘贴凭据导入」。</p>
+        {provider.id !== 'buddy' && <p className="text-muted-foreground mt-1 text-xs">可以重试，或改用下面的「粘贴凭据导入」。</p>}
         <Button variant="outline" size="sm" className="mt-3" onClick={reset}>
           <RotateCcw strokeWidth={1.75} /> 重新开始
         </Button>
@@ -294,7 +316,7 @@ export function LoginFlow({ provider }: { provider: Provider }) {
       </Button>
       {provider.id === 'buddy' && (
         <p className="text-muted-foreground text-xs leading-relaxed">
-          国内版风控提示：同一出口下避免短时间批量连续重登多个账号，失效后建议先挑 1 个号验证稳定后再恢复其余账号。
+          国内版风控提示：同一出口下避免短时间批量连续重登多个账号，失效后建议先挑 1 个号验证稳定后再恢复其余账号。同一账号 30 分钟内第 4 次授权需要确认，国内版每分钟最多发起 4 次授权。
         </p>
       )}
     </div>

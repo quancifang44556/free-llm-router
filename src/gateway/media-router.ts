@@ -20,7 +20,7 @@ import type { AccountPoolDO } from '../pool/AccountPoolDO.js'
 import { resolveEffectiveCredits } from '../pool/expiry.js'
 import { isActive, type AccountState } from '../pool/state.js'
 import { DEFAULT_PROVIDER, findProvider } from '../providers/index.js'
-import { bindBuddy, WORKBUDDY_INTL, workbuddyProvider } from '../providers/buddy.js'
+import { bindBuddy, confirmedBuddyFailure, recordRevokedCredential, WORKBUDDY_INTL, workbuddyProvider } from '../providers/buddy.js'
 import type { Provider, ProviderCredential } from '../providers/types.js'
 import { modelAllowed, type ApiKeyRecord } from '../store/apikeys.js'
 import { isRefreshRevokedError, refreshWithSingleflight } from '../upstream/auth.js'
@@ -453,6 +453,7 @@ export async function selectMediaCandidates(
   } = {},
 ): Promise<AccountState[]> {
   const now = options.now ?? Date.now()
+  if (providerId === 'buddy' && await pool.buddyPausedUntil?.(now)) return []
   const accounts = await pool.listAccounts(realm, now)
   const exclude = options.exclude
 
@@ -543,10 +544,10 @@ function normalizePoolCredential(
 function resolveProviderForRefresh(providerId: string, env: Env): Provider | undefined {
   const found = findProvider(providerId)
   if (found !== undefined) {
-    return providerId === DEFAULT_PROVIDER ? bindBuddy(env) : found
+    return providerId === DEFAULT_PROVIDER ? bindBuddy(env, { forRetry: true }) : found
   }
   if (providerId === WORKBUDDY_INTL.id) return workbuddyProvider
-  if (providerId === DEFAULT_PROVIDER) return bindBuddy(env)
+  if (providerId === DEFAULT_PROVIDER) return bindBuddy(env, { forRetry: true })
   return undefined
 }
 
@@ -804,6 +805,22 @@ async function runRefresh(
   return await doRefresh(providerId, credential, env)
 }
 
+/** 业务请求和续期都可能返回明确吊销。第二个账号触发熔断时立即停止本轮媒体请求。 */
+async function recordMediaRevocation(account: SelectedMediaAccount, error: unknown): Promise<boolean> {
+  const { pool, uid, providerId, credential } = account
+  if (!isRefreshRevokedError(error) || typeof pool.markNeedsRelogin !== 'function') return false
+  const gate = await recordRevokedCredential(pool, providerId || DEFAULT_PROVIDER, uid, error, credential)
+  if (gate?.active) {
+    throw new UpstreamError({
+      kind: 'session_dead',
+      httpStatus: 503,
+      message: `短时间内渠道「${providerId || 'buddy'}」连续多个账号触发 12153 会话吊销，已启动 2 分钟止损熔断（请约 ${Math.max(1, gate.retryAfterSec)} 秒后重试）`,
+      detail: 'session_dead_circuit_open',
+    })
+  }
+  return true
+}
+
 /** 查询指定 `(pool, providerId)` 是否处于 `12153` 止损熔断期。 */
 async function checkMediaCircuitOpen(
   pool: DurableObjectStub<AccountPoolDO>,
@@ -862,6 +879,7 @@ export async function executeMediaWithFailover<T>(
     let realmAttempts = 0
     for (const candidate of candidates) {
       if (realmAttempts >= maxPerRealm) break
+      if (target.providerId === 'buddy' && await pool.buddyPausedUntil?.()) break
       const triedKey = `${target.realm}:${candidate.uid}`
       if (tried.has(triedKey)) continue
       tried.add(triedKey)
@@ -898,6 +916,11 @@ export async function executeMediaWithFailover<T>(
         let finalError: unknown = firstError
 
         // 遇到 401 鉴权失败：先走 provider.refresh 刷新并回写池凭据，在当前账号重试一次
+        if (target.providerId === 'buddy' && confirmedBuddyFailure(firstError)) {
+          await recordMediaRevocation(activeAccount, firstError)
+          lastError = firstError
+          continue
+        }
         if (isAuthFailure(firstError)) {
           try {
             const refreshed = await runRefresh(doRefresh, target.providerId, candidate.uid, cred, env)
@@ -923,23 +946,9 @@ export async function executeMediaWithFailover<T>(
               return { value: retryValue, account: activeAccount, attempts: totalAttempts }
             }
           } catch (refreshOrRetryErr) {
-            if (isRefreshRevokedError(refreshOrRetryErr) && typeof pool.markNeedsRelogin === 'function') {
-              const reason = refreshOrRetryErr instanceof Error ? refreshOrRetryErr.message : String(refreshOrRetryErr)
-              const circuitRes =
-                typeof (pool as { noteSessionDeadRevoked?: (p: string, u: string, n: number) => Promise<{ active: boolean; retryAfterSec: number }> }).noteSessionDeadRevoked === 'function'
-                  ? await (pool as { noteSessionDeadRevoked: (p: string, u: string, n: number) => Promise<{ active: boolean; retryAfterSec: number }> })
-                      .noteSessionDeadRevoked(target.providerId || 'buddy', candidate.uid, Date.now())
-                      .catch(() => undefined)
-                  : undefined
-              await pool.markNeedsRelogin(candidate.uid, reason, Date.now(), { nonRenewable: true, refreshRevoked: true }).catch(() => false)
-              if (circuitRes?.active) {
-                throw new UpstreamError({
-                  kind: 'session_dead',
-                  httpStatus: 503,
-                  message: `短时间内渠道「${target.providerId || 'buddy'}」连续多个账号触发 12153 会话吊销，已启动 2 分钟止损熔断（请约 ${Math.max(1, circuitRes.retryAfterSec)} 秒后重试）`,
-                  detail: 'session_dead_circuit_open',
-                })
-              }
+            if (await recordMediaRevocation(activeAccount, refreshOrRetryErr)) {
+              lastError = refreshOrRetryErr
+              continue
             }
             finalError = refreshOrRetryErr
           }
@@ -1170,6 +1179,9 @@ async function callSingleOwnerWithRefresh<T>(
   refreshImpl: RefreshFn = defaultRefreshCredential,
 ): Promise<{ value: T; account: SelectedMediaAccount }> {
   const pool = env.ACCOUNT_POOL.get(env.ACCOUNT_POOL.idFromName(owner.realm))
+  if (owner.providerId === 'buddy' && await pool.buddyPausedUntil?.()) {
+    throw new NoAvailableMediaAccountError('国内版会话吊销保护期间暂停媒体请求。')
+  }
   const rawCred = await pool.getCredential(owner.uid)
   const cred = normalizePoolCredential(rawCred, owner.uid, owner.providerId, owner.realm)
   if (cred === undefined) {
@@ -1188,30 +1200,16 @@ async function callSingleOwnerWithRefresh<T>(
     const value = await fn(account)
     return { value, account }
   } catch (error) {
+    if (owner.providerId === 'buddy' && confirmedBuddyFailure(error)) {
+      await recordMediaRevocation(account, error)
+      throw error
+    }
     if (isAuthFailure(error)) {
       let refreshed: ProviderCredential | undefined
       try {
         refreshed = await runRefresh(refreshImpl, owner.providerId, owner.uid, cred, env)
       } catch (refreshErr) {
-        if (isRefreshRevokedError(refreshErr) && typeof pool.markNeedsRelogin === 'function') {
-          const reason = refreshErr instanceof Error ? refreshErr.message : String(refreshErr)
-          const noteProbe = pool as {
-            noteSessionDeadRevoked?: (p: string, u: string, n: number) => Promise<{ active: boolean; retryAfterSec: number }>
-          }
-          const circuitRes =
-            typeof noteProbe.noteSessionDeadRevoked === 'function'
-              ? await noteProbe.noteSessionDeadRevoked(owner.providerId || 'buddy', owner.uid, Date.now()).catch(() => undefined)
-              : undefined
-          await pool.markNeedsRelogin(owner.uid, reason, Date.now(), { nonRenewable: true, refreshRevoked: true }).catch(() => false)
-          if (circuitRes?.active) {
-            throw new UpstreamError({
-              kind: 'session_dead',
-              httpStatus: 503,
-              message: `短时间内渠道「${owner.providerId || 'buddy'}」连续多个账号触发 12153 会话吊销，已启动 2 分钟止损熔断（请约 ${Math.max(1, circuitRes.retryAfterSec)} 秒后重试）`,
-              detail: 'session_dead_circuit_open',
-            })
-          }
-        }
+        await recordMediaRevocation(account, refreshErr)
         refreshed = undefined
       }
       if (
@@ -1223,8 +1221,12 @@ async function callSingleOwnerWithRefresh<T>(
           await pool.putCredential(owner.uid, refreshed, Date.now())
         }
         account = { ...account, credential: refreshed }
-        const retryVal = await fn(account)
-        return { value: retryVal, account }
+        try {
+          return { value: await fn(account), account }
+        } catch (retryErr) {
+          await recordMediaRevocation(account, retryErr)
+          throw retryErr
+        }
       }
     }
     throw error
@@ -1253,6 +1255,7 @@ async function probeAndAdoptTask<T>(
     const accounts = await pool.listAccounts(target.realm, Date.now())
     for (const acc of accounts) {
       if (realmProbed >= MAX_PROBE_ACCOUNTS || totalProbed >= MAX_PROBE_TOTAL_ACCOUNTS) break
+      if (target.providerId === 'buddy' && await pool.buddyPausedUntil?.()) break
       if (acc.disabled || acc.needsRelogin === true) continue
       if ((acc.provider ?? DEFAULT_PROVIDER) !== target.providerId) continue
 
@@ -1283,6 +1286,10 @@ async function probeAndAdoptTask<T>(
         return { value, account: selected }
       } catch (firstErr) {
         let err: unknown = firstErr
+        if (target.providerId === 'buddy' && confirmedBuddyFailure(firstErr)) {
+          await recordMediaRevocation(selected, firstErr)
+          continue
+        }
         if (isAuthFailure(firstErr)) {
           try {
             const refreshed = await runRefresh(refreshImpl, target.providerId, acc.uid, cred, env)
@@ -1307,24 +1314,7 @@ async function probeAndAdoptTask<T>(
               return { value: retryVal, account: selected }
             }
           } catch (retryErr) {
-            if (isRefreshRevokedError(retryErr) && typeof pool.markNeedsRelogin === 'function') {
-              const reason = retryErr instanceof Error ? retryErr.message : String(retryErr)
-              const circuitRes =
-                typeof (pool as { noteSessionDeadRevoked?: (p: string, u: string, n: number) => Promise<{ active: boolean; retryAfterSec: number }> }).noteSessionDeadRevoked === 'function'
-                  ? await (pool as { noteSessionDeadRevoked: (p: string, u: string, n: number) => Promise<{ active: boolean; retryAfterSec: number }> })
-                      .noteSessionDeadRevoked(target.providerId || 'buddy', acc.uid, Date.now())
-                      .catch(() => undefined)
-                  : undefined
-              await pool.markNeedsRelogin(acc.uid, reason, Date.now(), { nonRenewable: true, refreshRevoked: true }).catch(() => false)
-              if (circuitRes?.active) {
-                throw new UpstreamError({
-                  kind: 'session_dead',
-                  httpStatus: 503,
-                  message: `短时间内渠道「${target.providerId || 'buddy'}」连续多个账号触发 12153 会话吊销，已启动 2 分钟止损熔断（请约 ${Math.max(1, circuitRes.retryAfterSec)} 秒后重试）`,
-                  detail: 'session_dead_circuit_open',
-                })
-              }
-            }
+            await recordMediaRevocation(selected, retryErr)
             err = retryErr
           }
         }

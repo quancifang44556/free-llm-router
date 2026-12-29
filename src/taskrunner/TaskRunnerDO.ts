@@ -357,6 +357,21 @@ export class TaskRunnerDO extends DurableObject<Env> {
     }
     if (this.run !== snapshot) return
 
+    // 不消费队首，也不把预检异常记为业务失败。等待池返回期间可能已取消或替换运行。
+    if (context.realm === 'cn' && (accountState?.provider ?? 'buddy') === 'buddy') {
+      let until = await pool.buddyPausedUntil?.(now)
+      if (this.run !== snapshot) return
+      if (!until && context.triggeredBy === 'cron' && snapshot.done.length === 0) {
+        until = await pool.reserveBuddyTaskStart?.(now)
+        if (this.run !== snapshot) return
+      }
+      if (until) {
+        return this.mutate(async () => {
+          if (this.run === snapshot) await this.ctx.storage.setAlarm(until)
+        })
+      }
+    }
+
     let result: ActionResult
     try {
       // ⚠️ Cron 扇出时刻意**不读凭据**（`src/index.ts` 的 scheduled() 传

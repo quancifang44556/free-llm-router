@@ -23,7 +23,7 @@
  * 表现为「轮询永远说 state 未知」（Go 侧进程内 map 在多实例下就是这个问题）。
  */
 
-import { callUpstream, classify, isGatewayAuthRejection, UpstreamError } from './client.js'
+import { callUpstream, classify, isGatewayAuthRejection, parseEnvelope, UpstreamError } from './client.js'
 import { resolveDeviceToken } from './device-token.js'
 import {
   CLIENT_VERSION,
@@ -194,14 +194,15 @@ export async function startLogin(input: { chatBase: string; realm: string }): Pr
   })
 
   if (!res.ok || res.envelope === undefined) {
-    throw new LoginError('state', `发起登录失败：http=${res.httpStatus} ${res.raw.slice(0, 200)}`)
+    // 上游可能在失败信封里也附带授权材料，不把原始响应转发给面板。
+    throw new LoginError('state', `发起登录失败（HTTP ${res.httpStatus}，业务码 ${res.envelope?.code ?? '未知'}）`)
   }
 
   const data = res.envelope.data
   const state = typeof data?.state === 'string' ? data.state : ''
   const rawAuthUrl = typeof data?.authUrl === 'string' ? data.authUrl : ''
   if (state === '' || rawAuthUrl === '') {
-    throw new LoginError('state', `上游未返回 state/authUrl：${res.raw.slice(0, 200)}`)
+    throw new LoginError('state', '上游缺少授权会话或登录地址，请稍后重试。')
   }
   return { state, authUrl: decorateAuthUrl(rawAuthUrl, normalized) }
 }
@@ -324,6 +325,28 @@ export function isValidUid(uid: string): boolean {
   return /^[A-Za-z0-9_:-]+$/.test(uid)
 }
 
+/** 仅用于发现冲突。未经验证的声明不能用于确认身份或选择要更新的账号。 */
+function refreshSubject(token: string): string | undefined {
+  const parts = token.split('.')
+  const payload = parts[1]
+  if (parts.length !== 3 || !payload || payload.length > 65_536) return undefined
+  try {
+    const raw = atob(payload.replace(/-/g, '+').replace(/_/g, '/'))
+    const claims = JSON.parse(new TextDecoder().decode(Uint8Array.from(raw, (ch) => ch.charCodeAt(0))))
+    return typeof claims?.sub === 'string' && claims.sub.trim() ? claims.sub.trim() : undefined
+  } catch {
+    // 旧版和不透明凭据没有可比对的声明，保留原续期行为。
+    return undefined
+  }
+}
+
+export class RefreshIdentityMismatchError extends Error {
+  constructor() {
+    super('续期响应与当前账号身份不一致，已拒绝写入。请核对账号并重新登录。')
+    this.name = 'RefreshIdentityMismatchError'
+  }
+}
+
 /**
  * 续期 access token。
  *
@@ -405,10 +428,9 @@ export async function refreshCredential(input: {
   // 也会返回 HTTP 401/500 + code=12153。**仅**明确含 `invalid_grant` / `revoked` / `refresh_token_expired`
   // 才属于不可逆吊销终态；其余非吊销 12153/10000 或未说明吊销的 401/403 一律标为 `refresh_unsure`，
   // 交由上层走 1/2/4/8/16 分钟指数退避，连续多次仍失败才标待重登，避免瞬时抖动一棍子把好号打死。
-  const rawCombined = `${msg} ${res.raw}`
-  const isRevoked =
-    /invalid_grant|refresh_token_expired/i.test(rawCombined) ||
-    ((code === 12153 || res.httpStatus === 401 || res.httpStatus === 403) && /revoked/i.test(rawCombined))
+  // 单号终态和池级计数分开判定。12153 只信业务消息，不能把诊断字段当成吊销证据。
+  const reason = code === 12153 ? msg : msg || res.raw
+  const isRevoked = hasRevocationSignal(reason, code === 12153 || res.httpStatus === 401 || res.httpStatus === 403)
 
   if (isRevoked) {
     throw new UpstreamError({
@@ -434,8 +456,8 @@ export async function refreshCredential(input: {
       kind: 'auth_error',
       httpStatus: res.httpStatus,
       code: typeof code === 'number' ? code : undefined,
-      message: `refresh_unsure: 上游暂拒续期（非吊销，稍后退避重试）：${msg || res.raw.slice(0, 120)}`,
-      detail: res.raw.slice(0, 400),
+      message: `refresh_unsure: 上游暂拒续期（非吊销，稍后退避重试）：${msg || (code === 12153 ? '12153' : res.raw.slice(0, 120))}`,
+      detail: (code === 12153 ? msg : res.raw).slice(0, 400),
     })
   }
 
@@ -461,6 +483,10 @@ export async function refreshCredential(input: {
     })
   }
 
+  if (normalized === 'cn') {
+    const subject = refreshSubject(accessToken)
+    if (subject !== undefined && subject !== input.uid) throw new RefreshIdentityMismatchError()
+  }
   const expiresIn = typeof data?.expiresIn === 'number' ? data.expiresIn : 0
   // ⚠️ 缺省或异常大的 expiresIn 视为脏值 → 0（表示「不知道」），不编造一个假的过期时间。
   const MAX_REASONABLE_SECONDS = 10 * 365 * 24 * 3600
@@ -492,16 +518,41 @@ export function needsRefresh(expiresAt: number, now: number): boolean {
  * 而是交给 {@link isRefreshUnsureError} 走指数退避。
  */
 export function isRefreshRevokedError(error: unknown): boolean {
-  const text =
-    error instanceof Error
-      ? `${error.message} ${String((error as { detail?: unknown }).detail ?? '')}`
-      : String(error ?? '')
-  if (/refresh_unsure:/i.test(text) && !/invalid_grant|revoked|refresh_token_expired/i.test(text)) {
-    return false
+  const message = error instanceof Error ? error.message : String(error ?? '')
+  if (error instanceof UpstreamError) {
+    if (error.code === 12153) return hasRevocationSignal(businessMessage(error))
+    // callUpstream 截断超大响应时，detail 只有不完整的原文片段，不能作为吊销证据。
+    if (error.kind === 'network') return false
+    if (error.kind === 'unknown' && error.code === undefined) return hasRevocationSignal(message)
   }
-  return /invalid_grant|refresh_revoked|refresh[_ ]token[_ ]revoked|token has been revoked|refresh_token_expired|refreshToken 已被吊销|refresh_token\s*已失效/i.test(
-    text,
+  const detail = error instanceof Error ? (error as { detail?: unknown }).detail : undefined
+  return hasRevocationSignal(detail ? message + ' ' + String(detail) : message)
+}
+
+/** 媒体等接口可能用通用文案包装错误，信封完整时只取该业务码对应的消息。 */
+function businessMessage(error: UpstreamError): string {
+  if (/refresh_unsure:/i.test(error.message)) return ''
+  const envelope = parseEnvelope(error.detail)
+  if (envelope) return envelope.code === error.code ? envelope.msg : ''
+  return error.message
+}
+
+function hasRevocationSignal(text: string, allowRevoked = true): boolean {
+  if (/refresh_unsure:|\b(?:not|never)\s+(?:been\s+|an?\s+)?(?:revoked|invalid_grant)/i.test(text)) return false
+  if (/(?:revoked|invalid_grant|refresh_token_expired)["']?\s*[:=]\s*["']?(?:false|0)\b/i.test(text)) return false
+  if (/\binvalid_grant\b|\brefresh_token_expired\b|refreshToken 已被吊销|refresh_token\s*已失效/i.test(text)) return true
+  return allowRevoked && (
+    /\brefresh_revoked\b|\b(?:session|(?:refresh[_ ]?)?token)[_ ]+(?:(?:has been|was|is)\s+)?revoked\b/i.test(text) ||
+    /(?:^|[:：]\s*)revoked[.!]?$/i.test(text.trim())
   )
+}
+
+/** 池级门禁比单号判据更窄。不能从日志或显示文案中猜业务码。 */
+export function isConfirmedBuddyRevocation(code: number | undefined, error: unknown): boolean {
+  if (code !== 12153) return false
+  if (error instanceof UpstreamError) return error.code === code && hasRevocationSignal(businessMessage(error))
+  const message = error instanceof Error ? error.message : String(error ?? '')
+  return hasRevocationSignal(message)
 }
 
 /**
@@ -711,7 +762,10 @@ export async function refreshWithSingleflight<TCred extends { refreshToken?: str
   const now = Date.now()
   pruneRefreshResultCache(now)
 
-  const tokenPart = credential.refreshToken || credential.accessToken || ''
+  // 国内版重登时 refreshToken 可能沿用，不能把新 accessToken 合并进旧续期。
+  const tokenPart = provider.id === 'buddy'
+    ? JSON.stringify([credential.refreshToken, credential.accessToken])
+    : credential.refreshToken || credential.accessToken || ''
   const key = `${provider.id}:${uid}:${tokenPart}`
 
   const cached = refreshResultCache.get(key)
