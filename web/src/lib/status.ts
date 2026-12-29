@@ -69,38 +69,91 @@ export function isExpiringAlreadyExpired(
   return expiring > 0 && earliest > 0 && earliest <= now
 }
 
-/** 实时有效临期积分：优先按 expiryBuckets 分桶扣减，与后端 resolveEffectiveCredits 同口径。 */
+/** 超过 366 天（兼容闰年一年期包）到期的资源包视为永久/超长期额度，不纳入临期统计与到期扣减。 */
+const PERMANENT_PACKAGE_HORIZON_MS = 366 * 24 * 60 * 60 * 1000
+
+function round6(value: number): number {
+  if (!Number.isFinite(value) || value <= 0) return 0
+  const rounded = Math.round(value * 1_000_000) / 1_000_000
+  return rounded === 0 ? 0 : rounded
+}
+
+/** 严格对齐后端 `resolveEffectiveCredits` 的纯前端计算（零运行时依赖）。 */
+function computeEffectiveCredits(
+  a: Pick<Account, 'credits' | 'creditsExpiring' | 'creditsEarliestExpiry' | 'expiryBuckets'>,
+  now: number,
+): { credits: number; expiring: number } {
+  const safeCredits = round6(a.credits)
+  const safeExpiring = round6(a.creditsExpiring ?? 0)
+  const earliest =
+    typeof a.creditsEarliestExpiry === 'number' &&
+    Number.isFinite(a.creditsEarliestExpiry) &&
+    a.creditsEarliestExpiry > 0
+      ? Math.trunc(a.creditsEarliestExpiry)
+      : 0
+
+  const validBuckets: Array<{ expiry: number; amount: number }> = []
+  if (Array.isArray(a.expiryBuckets)) {
+    for (const b of a.expiryBuckets) {
+      if (b === null || b === undefined) continue
+      if (
+        !Number.isFinite(b.expiry) ||
+        b.expiry <= 0 ||
+        b.expiry - now > PERMANENT_PACKAGE_HORIZON_MS ||
+        !Number.isFinite(b.amount) ||
+        b.amount <= 0
+      ) {
+        continue
+      }
+      validBuckets.push({ expiry: Math.trunc(b.expiry), amount: round6(b.amount) })
+    }
+  }
+
+  if (validBuckets.length > 0) {
+    if (safeExpiring <= 0) {
+      return { credits: safeCredits, expiring: 0 }
+    }
+    let expiredSum = 0
+    let hasActive = false
+    for (const b of validBuckets) {
+      if (b.expiry <= now) expiredSum += b.amount
+      else hasActive = true
+    }
+    const expiredUnrefreshed = Math.min(safeCredits, Math.min(safeExpiring, round6(expiredSum)))
+    const credits = Math.max(0, round6(safeCredits - expiredUnrefreshed))
+    const expiring = hasActive
+      ? Math.min(credits, expiredSum > 0 ? Math.max(0, round6(safeExpiring - expiredSum)) : safeExpiring)
+      : 0
+    return { credits, expiring }
+  }
+
+  if (earliest > 0 && earliest - now > PERMANENT_PACKAGE_HORIZON_MS) {
+    return { credits: safeCredits, expiring: 0 }
+  }
+  if (safeExpiring > 0 && earliest > 0 && earliest <= now) {
+    const expiredUnrefreshed = Math.min(safeCredits, safeExpiring)
+    return { credits: Math.max(0, round6(safeCredits - expiredUnrefreshed)), expiring: 0 }
+  }
+  if (safeExpiring === 0 && earliest > 0 && earliest <= now) {
+    return { credits: safeCredits, expiring: 0 }
+  }
+  return { credits: safeCredits, expiring: Math.min(safeCredits, safeExpiring) }
+}
+
+/** 实时有效临期积分：与后端 `resolveEffectiveCredits` 100% 同口径。 */
 export function effectiveExpiringCredits(
   a: Pick<Account, 'credits' | 'creditsExpiring' | 'creditsEarliestExpiry' | 'expiryBuckets'>,
   now = Date.now(),
 ): number {
-  const buckets = a.expiryBuckets
-  if (Array.isArray(buckets) && buckets.length > 0) {
-    const validSum = buckets.reduce((s, b) => s + (b.expiry > now && b.amount > 0 ? b.amount : 0), 0)
-    const avail = effectiveAvailableCredits(a, now)
-    return Math.min(avail, Math.round(Math.max(0, validSum) * 1e6) / 1e6)
-  }
-  if (isExpiringAlreadyExpired(a, now)) return 0
-  return Math.max(0, a.creditsExpiring || 0)
+  return computeEffectiveCredits(a, now).expiring
 }
 
-/** 实时有效可用积分：优先按 expiryBuckets 仅剔除已过期批次，绝不误扣未过期桶。 */
+/** 实时有效可用积分：与后端 `resolveEffectiveCredits` 100% 同口径。 */
 export function effectiveAvailableCredits(
   a: Pick<Account, 'credits' | 'creditsExpiring' | 'creditsEarliestExpiry' | 'expiryBuckets'>,
   now = Date.now(),
 ): number {
-  const total = Math.max(0, a.credits || 0)
-  const buckets = a.expiryBuckets
-  if (Array.isArray(buckets) && buckets.length > 0) {
-    const expiredSum = buckets.reduce((s, b) => s + (b.expiry <= now && b.amount > 0 ? b.amount : 0), 0)
-    return Math.max(0, Math.round((total - Math.min(total, expiredSum)) * 1e6) / 1e6)
-  }
-  const expiring = a.creditsExpiring ?? 0
-  const earliest = a.creditsEarliestExpiry ?? 0
-  if (expiring > 0 && earliest > 0 && earliest <= now) {
-    return Math.max(0, total - Math.max(0, expiring))
-  }
-  return total
+  return computeEffectiveCredits(a, now).credits
 }
 
 /**

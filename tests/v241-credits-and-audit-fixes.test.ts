@@ -4,6 +4,7 @@ import { test } from 'node:test'
 import {
   extractExpiryBuckets,
   normalizeBalanceUnit,
+  PERMANENT_PACKAGE_HORIZON_MS,
   resolveEffectiveCredits,
 } from '../src/pool/expiry.ts'
 import {
@@ -31,7 +32,11 @@ import { wrapInboundStreamHooks } from '../src/gateway/hook-pipeline.ts'
 import { defaultGatewayMiddlewareConfig } from '../src/gateway/middleware.ts'
 import worker from '../src/index.ts'
 import { createNodeRuntime } from '../src/server/env.ts'
-import { isStandardCreditAccount } from '../web/src/lib/status.ts'
+import {
+  effectiveAvailableCredits,
+  effectiveExpiringCredits,
+  isStandardCreditAccount,
+} from '../web/src/lib/status.ts'
 import type { SqlStorage } from '../src/store/db.ts'
 
 function createMemSql(): { db: DatabaseSync; sql: SqlStorage } {
@@ -526,5 +531,275 @@ test('credits-unit: 纯 credit 汇总排除 zcode(token) / gemini(%) / cline(usd
     assert.equal(balBody.byProvider.cline?.totalCredits, 25)
   } finally {
     runtime.db.close()
+  }
+})
+
+test('expiry-v242: 排除 2035 年永久包与超临期长期包，前后端同口径且不击穿永久积分锁', async () => {
+  const now = Date.UTC(2026, 11, 29, 6, 0, 0)
+  const DAY = 86_400_000
+  const HOUR = 3_600_000
+  const permExpiry = now + 8 * 365 * DAY // 2035 年永久包
+
+  // 1) 国内 buddy：9 个 7 天内签到包合计 542 + 1 个 2035 年 2568 永久包
+  const cnPkgs = [
+    ...Array.from({ length: 8 }, (_, idx) => ({ amount: 60, expiry: now + (idx + 1) * 12 * HOUR })),
+    { amount: 62, expiry: now + 5 * DAY },
+    { amount: 2568, expiry: permExpiry },
+  ]
+  const cnBuckets = extractExpiryBuckets(cnPkgs, 542, now + 12 * HOUR, now, { capToExpiring: true })
+  assert.equal(cnBuckets.length, 8)
+  assert.equal(
+    Math.round(cnBuckets.reduce((s, b) => s + b.amount, 0) * 1e6) / 1e6,
+    542,
+  )
+  assert.ok(cnBuckets.every((b) => b.expiry - now <= PERMANENT_PACKAGE_HORIZON_MS))
+
+  // 2) 国际 workbuddy：253.32(2d) + 250(6d) + 100(80d)，fallbackExpiring=503.32 精准截断长期包
+  const intlBuckets = extractExpiryBuckets(
+    [
+      { amount: 253.32, expiry: now + 2 * DAY },
+      { amount: 250, expiry: now + 6 * DAY },
+      { amount: 100, expiry: now + 80 * DAY },
+    ],
+    503.32,
+    now + 2 * DAY,
+    now,
+    { capToExpiring: true },
+  )
+  assert.equal(intlBuckets.length, 2)
+  assert.equal(
+    Math.round(intlBuckets.reduce((s, b) => s + b.amount, 0) * 1e6) / 1e6,
+    503.32,
+  )
+
+  // 3) 上游报 expiring=0 但含 2035 年永久包 => 直接返回空数组
+  assert.deepEqual(
+    extractExpiryBuckets([{ amount: 2685, expiry: permExpiry }], 0, permExpiry, now, {
+      capToExpiring: true,
+    }),
+    [],
+  )
+
+  // 4) 已落盘脏数据兜底：前后端均精确返回 542，绝不把 2035 年 2685 算进临期
+  const dirtyAccount = {
+    credits: 3110,
+    creditsExpiring: 542,
+    creditsEarliestExpiry: now + 2 * DAY,
+    expiryBuckets: [
+      { expiry: now + 2 * DAY, amount: 100 },
+      { expiry: now + 3 * DAY, amount: 442 },
+      { expiry: permExpiry, amount: 2685 },
+    ],
+  }
+  const backendEff = resolveEffectiveCredits(dirtyAccount, now)
+  const frontendExp = effectiveExpiringCredits(dirtyAccount, now)
+  assert.equal(backendEff.expiring, 542)
+  assert.equal(frontendExp, 542)
+  assert.equal(backendEff.earliestExpiry, now + 2 * DAY)
+
+  // 5) creditsExpiring=0 但残留远期脏桶 => expiring=0 且 permanentLocks 必须拦截
+  const permState = createAccountState({ uid: 'buddy:perm', nickname: 'perm', realm: 'cn', provider: 'buddy' })
+  permState.credits = 2685
+  permState.creditsExpiring = 0
+  permState.creditsEarliestExpiry = permExpiry
+  permState.expiryBuckets = [{ expiry: permExpiry, amount: 2685 }]
+  const permView = resolveEffectiveCredits(permState, now)
+  assert.equal(permView.expiring, 0)
+  assert.equal(permView.earliestExpiry, 0)
+  assert.equal(
+    candidateBlock(permState, { now, model: 'claude-sonnet', free: false, permanentLocks: { buddy: true } }, true),
+    'locked',
+  )
+
+  // 6) 红队 #3/#5：前后端在「全桶被 366d 过滤回退」及「creditsExpiring=0 残留已过期桶」上 100% 同口径
+  const fallbackExpired = {
+    credits: 3110,
+    creditsExpiring: 542,
+    creditsEarliestExpiry: now - 1000,
+    expiryBuckets: [{ expiry: permExpiry, amount: 2685 }],
+  }
+  assert.equal(resolveEffectiveCredits(fallbackExpired, now).credits, 2568)
+  assert.equal(effectiveAvailableCredits(fallbackExpired, now), 2568)
+  assert.equal(effectiveExpiringCredits(fallbackExpired, now), 0)
+
+  const staleZeroExpiring = {
+    credits: 1000,
+    creditsExpiring: 0,
+    creditsEarliestExpiry: 0,
+    expiryBuckets: [
+      { expiry: now - 1000, amount: 100 },
+      { expiry: now + 3 * DAY, amount: 200 },
+    ],
+  }
+  assert.equal(resolveEffectiveCredits(staleZeroExpiring, now).credits, 1000)
+  assert.equal(resolveEffectiveCredits(staleZeroExpiring, now).expiring, 0)
+  assert.equal(effectiveAvailableCredits(staleZeroExpiring, now), 1000)
+  assert.equal(effectiveExpiringCredits(staleZeroExpiring, now), 0)
+
+  // 7) 红队 #4：noteSuccess 滤空/扣空 expiryBuckets 时同步清零 creditsExpiring，绝不反向击穿 permanentLocks
+  const rt = createNodeRuntime(':memory:')
+  try {
+    const pool = rt.env.ACCOUNT_POOL.get(rt.env.ACCOUNT_POOL.idFromName('cn'))
+    const dirtyNote = createAccountState({ uid: 'buddy:dirty-note', nickname: 'd', realm: 'cn', provider: 'buddy' })
+    dirtyNote.credits = 3110
+    dirtyNote.creditsExpiring = 500
+    dirtyNote.creditsEarliestExpiry = now + 2 * DAY
+    dirtyNote.expiryBuckets = [{ expiry: permExpiry, amount: 2685 }]
+    await pool.upsertAccount(dirtyNote, now)
+    await pool.noteSuccess('buddy:dirty-note', now, undefined, 'claude-sonnet', 10)
+    const after = await pool.getAccount('buddy:dirty-note')
+    assert.ok(after !== undefined)
+    assert.equal(after.credits, 3100)
+    assert.equal(after.creditsExpiring, 0)
+    assert.equal(after.creditsEarliestExpiry, 0)
+    assert.equal(after.expiryBuckets, undefined)
+    assert.equal(
+      candidateBlock(after, { now, model: 'claude-sonnet', free: false, permanentLocks: { buddy: true } }, true),
+      'locked',
+    )
+  } finally {
+    rt.db.close()
+  }
+})
+
+test('db-v242: v2 回填修复同日漏算（先有 warm_sweep 也不漏上午快照）并保护 90 天历史边界', () => {
+  const { db, sql } = createMemSql()
+  try {
+    const t28 = Date.parse('2026-12-28T20:00:00+08:00')
+    const t29_00 = Date.parse('2026-12-29T00:00:00+08:00')
+    const t29_09 = Date.parse('2026-12-29T09:01:00+08:00')
+    const t29_1110 = Date.parse('2026-12-29T11:10:00+08:00')
+    const t29_1134 = Date.parse('2026-12-29T11:34:00+08:00')
+
+    // 模拟 12-28 到 12-29 完整快照（+25 签到，-50 与 -27 两次消耗）
+    sql.exec(
+      `INSERT INTO credit_snapshots (realm, uid, provider, credits, expiring, earliest_expiry, unit, expiry_buckets, at)
+       VALUES ('global', 'wb:1', 'workbuddy', 589, 489, 0, 'credit', '[]', ?),
+              ('global', 'wb:1', 'workbuddy', 585, 485, 0, 'credit', '[]', ?),
+              ('global', 'wb:1', 'workbuddy', 610, 510, 0, 'credit', '[]', ?),
+              ('global', 'wb:1', 'workbuddy', 560, 460, 0, 'credit', '[]', ?),
+              ('global', 'wb:1', 'workbuddy', 533, 433, 0, 'credit', '[]', ?)`,
+      t28, t29_00, t29_09, t29_1110, t29_1134,
+    )
+    // 模拟 v2.4.1 故障态：credit_account_daily 仅存 11:34 单条（burned=27, samples=1）且已写旧 v1 标志
+    sql.exec(
+      `INSERT INTO credit_account_daily (realm, day, uid, provider, unit, burned, gained, expired, net_delta, start_credits, end_credits, samples, updated_at)
+       VALUES ('global', '2026-12-29', 'wb:1', 'workbuddy', 'credit', 27, 0, 0, -27, 560, 533, 1, ?)`,
+      t29_1134,
+    )
+    sql.exec(
+      `INSERT INTO credit_ledger_meta (realm, key, done_at) VALUES ('global', 'account_daily_backfilled', ?)`,
+      t29_1134,
+    )
+
+    ensureCreditLedgersBackfilled(sql, 'global')
+    const res = queryCreditsPeriodSummary(sql, 'global', {
+      sinceDay: '2026-12-29',
+      untilDay: '2026-12-29',
+      trendGranularity: 'day',
+    })
+    const wb = res.deltas.accounts.find((a) => a.uid === 'wb:1')
+    assert.ok(wb !== undefined)
+    // 12-29：00:00 (-4) + 09:01 (+25) + 11:10 (-50) + 11:34 (-27) => burned=81, gained=25, netDelta=-56, samples=4
+    assert.equal(wb.burned, 81)
+    assert.equal(wb.gained, 25)
+    assert.equal(wb.netDelta, -56)
+    assert.equal(wb.samples, 4)
+
+    // 90 天裁剪边界保护测试（独立 realm = 'cn'）
+    sql.exec(
+      `INSERT INTO credit_account_daily (realm, day, uid, provider, unit, burned, gained, expired, net_delta, start_credits, end_credits, samples, updated_at)
+       VALUES ('cn', '2026-09-01', 'b:old', 'buddy', 'credit', 10, 0, 0, -10, 100, 90, 2, 1000),
+              ('cn', '2026-12-01', 'b:old', 'buddy', 'credit', 5, 0, 0, -5, 90, 85, 1, 2000)`,
+    )
+    const tDec01 = Date.parse('2026-12-01T12:00:00+08:00')
+    const tDec02 = Date.parse('2026-12-02T12:00:00+08:00')
+    sql.exec(
+      `INSERT INTO credit_snapshots (realm, uid, provider, credits, expiring, earliest_expiry, unit, expiry_buckets, at)
+       VALUES ('cn', 'b:old', 'buddy', 85, 0, 0, 'credit', '[]', ?),
+              ('cn', 'b:old', 'buddy', 75, 0, 0, 'credit', '[]', ?)`,
+      tDec01, tDec02,
+    )
+    ensureCreditLedgersBackfilled(sql, 'cn')
+    const rows = sql
+      .exec<{ day: string; burned: number }>(
+        `SELECT day, burned FROM credit_account_daily WHERE realm = 'cn' ORDER BY day ASC`,
+      )
+      .toArray()
+    assert.deepEqual(
+      rows.map((r) => [r.day, r.burned]),
+      [
+        ['2026-09-01', 10],
+        ['2026-12-01', 5],
+        ['2026-12-02', 10],
+      ],
+    )
+  } finally {
+    db.close()
+  }
+})
+
+test('db-v242: netDelta 扣除 expired 严格满足 start + gained - burned - expired === end', () => {
+  const { db, sql } = createMemSql()
+  try {
+    const t0 = Date.parse('2026-12-27T10:00:00+08:00')
+    const expAt = Date.parse('2026-12-28T00:00:00+08:00')
+    const t1 = Date.parse('2026-12-27T12:00:00+08:00')
+    const t2 = Date.parse('2026-12-27T18:00:00+08:00')
+    const t3 = Date.parse('2026-12-28T02:00:00+08:00')
+
+    recordCreditSnapshot(sql, { realm: 'cn', uid: 'zcode:z1', provider: 'zcode', unit: 'token', credits: 8_000_000, expiring: 0, earliestExpiry: 0, at: t0 }, 0)
+    recordCreditSnapshot(sql, { realm: 'cn', uid: 'zcode:z1', provider: 'zcode', unit: 'token', credits: 108_000_000, expiring: 100_000_000, earliestExpiry: expAt, expiryBuckets: [{ expiry: expAt, amount: 100_000_000 }], at: t1 }, 0)
+    // t2 消耗 5,000 后临时包剩 99,995,000；t3 到期清零 99,995,000 后永久余额回到 8,000,000
+    recordCreditSnapshot(sql, { realm: 'cn', uid: 'zcode:z1', provider: 'zcode', unit: 'token', credits: 107_995_000, expiring: 99_995_000, earliestExpiry: expAt, expiryBuckets: [{ expiry: expAt, amount: 99_995_000 }], at: t2 }, 0)
+    recordCreditSnapshot(sql, { realm: 'cn', uid: 'zcode:z1', provider: 'zcode', unit: 'token', credits: 8_000_000, expiring: 0, earliestExpiry: 0, expiryBuckets: [], at: t3 }, 0)
+
+    const summary = queryCreditsPeriodSummary(sql, 'cn', { untilDay: '2026-12-29', trendGranularity: 'day' })
+    const z = summary.deltas.accounts.find((a) => a.uid === 'zcode:z1')
+    assert.ok(z !== undefined)
+    assert.equal(z.gained, 100_000_000)
+    assert.equal(z.burned, 5_000)
+    assert.equal(z.expired, 99_995_000)
+    assert.equal(z.netDelta, 0)
+    assert.equal(z.startCredits + z.gained - z.burned - z.expired, z.endCredits)
+
+    // 另一场景：纯领 1 亿临时包未消费即过期（start=8M -> 108M -> 8M），netDelta 严格为 0
+    recordCreditSnapshot(sql, { realm: 'cn', uid: 'zcode:z2', provider: 'zcode', unit: 'token', credits: 8_000_000, expiring: 0, earliestExpiry: 0, at: t0 }, 0)
+    recordCreditSnapshot(sql, { realm: 'cn', uid: 'zcode:z2', provider: 'zcode', unit: 'token', credits: 108_000_000, expiring: 100_000_000, earliestExpiry: expAt, expiryBuckets: [{ expiry: expAt, amount: 100_000_000 }], at: t1 }, 0)
+    recordCreditSnapshot(sql, { realm: 'cn', uid: 'zcode:z2', provider: 'zcode', unit: 'token', credits: 8_000_000, expiring: 0, earliestExpiry: 0, expiryBuckets: [], at: t3 }, 0)
+    const summary2 = queryCreditsPeriodSummary(sql, 'cn', { untilDay: '2026-12-29', trendGranularity: 'day' })
+    const z2 = summary2.deltas.accounts.find((a) => a.uid === 'zcode:z2')
+    assert.ok(z2 !== undefined)
+    assert.equal(z2.gained, 100_000_000)
+    assert.equal(z2.burned, 0)
+    assert.equal(z2.expired, 100_000_000)
+    assert.equal(z2.netDelta, 0)
+    assert.equal(z2.startCredits + z2.gained - z2.burned - z2.expired, z2.endCredits)
+
+    // 红队 #1/#2：v2 迁移对健康历史日绝不 DELETE 重算（防 request_logs 10k 裁剪误吞 burned），但必须修正其 net_delta
+    sql.exec(
+      `INSERT INTO credit_account_daily (realm, day, uid, provider, unit, burned, gained, expired, net_delta, start_credits, end_credits, samples, updated_at)
+       VALUES ('global', '2026-12-20', 'z:hist', 'zcode', 'token', 5000, 100000000, 100000000, 99995000, 8000000, 7995000, 2, 1000)`,
+    )
+    sql.exec(
+      `INSERT INTO credit_snapshots (realm, uid, provider, credits, expiring, earliest_expiry, unit, expiry_buckets, at)
+       VALUES ('global', 'z:hist', 'zcode', 108000000, 100000000, ?, 'token', '[]', ?),
+              ('global', 'z:hist', 'zcode', 7995000, 0, 0, 'token', '[]', ?)`,
+      Date.parse('2026-12-20T09:00:00+08:00'),
+      Date.parse('2026-12-20T08:00:00+08:00'),
+      Date.parse('2026-12-20T10:00:00+08:00'),
+    )
+    ensureCreditLedgersBackfilled(sql, 'global')
+    const histRow = sql
+      .exec<{ burned: number; expired: number; net_delta: number; samples: number }>(
+        `SELECT burned, expired, net_delta, samples FROM credit_account_daily WHERE realm = 'global' AND day = '2026-12-20' AND uid = 'z:hist'`,
+      )
+      .one()
+    // 样本数已完整（2 == 2），burned 保持 5000 不被日志缺失覆写，且 net_delta 被就地修复为 -5000
+    assert.equal(histRow.burned, 5000)
+    assert.equal(histRow.expired, 100000000)
+    assert.equal(histRow.net_delta, -5000)
+  } finally {
+    db.close()
   }
 })

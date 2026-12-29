@@ -1295,7 +1295,7 @@ function upsertAccountDailyDelta(
     updatedAt: number
   },
 ): void {
-  const netDelta = roundCredit(input.gained - input.burned)
+  const netDelta = roundCredit(input.gained - input.burned - input.expired)
   sql.exec(
     `INSERT INTO credit_account_daily (
        realm, day, uid, provider, unit, burned, gained, expired, net_delta,
@@ -1462,12 +1462,10 @@ export function recordCreditSnapshot(
 }
 
 /**
- * 汇总 `[sinceMs, untilMs]` 区间内各账号及全池的精确积分消耗与增量。
+ * 汇总 `[sinceMs, untilMs]` 区间内各账号及全池的精确积分消耗与增量（兼容旧接口 `/admin/credits/daily`）。
  *
- * 算法要点：
- * - 对区间内出现的每个账号，若区间前（`at < sinceMs`）存在历史快照，取其最近一条作为基线；
- * - 对相邻观测点逐段调用 {@link computeSnapshotStepDelta}（排除过期清零后计入 `burned`）；
- * - 即使区间内发生了签到/充值（`+100`），也不会把同日真实扣分抵消算少，同时恒满足 `netDelta = gained - burned`。
+ * 注：旧口径 `netDelta = gained - burned` 仅反映非过期净变动（不含 `expired` 字段）；
+ * 新周期账本 `/admin/credits/summary`（`credit_account_daily`）统一使用 `netDelta = gained - burned - expired`。
  */
 export function summarizeCreditDeltas(
   sql: SqlStorage,
@@ -1923,14 +1921,24 @@ export function ensureCreditLedgersBackfilled(sql: SqlStorage, realm: string): v
     realm,
   )
 
-  // 2) 使用持久化标志位判断是否已完成历史 credit_snapshots 回填（避免升级后首条新刷新导致永久漏回填）。
+  // 2) 使用持久化标志位判断是否已完成历史 credit_snapshots 回填与 v2 迁移：
+  //    a) 先无条件对全部存量行修正 net_delta = ROUND(gained - burned - expired, 6)，修复 v2.4.1 会计恒等式（含空快照与 >90 天历史行）；
+  //    b) 仅针对缺失的 (day, uid) 或样本数少于 credit_snapshots 的 (day, uid)（且避开 90 天裁剪边界日）执行精准重建，
+  //       避免受 request_logs 10,000 条上限影响而误毁健康历史日已准确剥离的 burned / expired。
   const backfillFlag = firstRow(
     sql.exec<{ done_at: number }>(
-      `SELECT done_at FROM credit_ledger_meta WHERE realm = ? AND key = 'account_daily_backfilled'`,
+      `SELECT done_at FROM credit_ledger_meta WHERE realm = ? AND key = 'account_daily_backfilled_v2'`,
       realm,
     ),
   )
   if (backfillFlag === undefined) {
+    sql.exec(
+      `UPDATE credit_account_daily
+       SET net_delta = ROUND(gained - burned - expired, 6)
+       WHERE realm = ?`,
+      realm,
+    )
+
     const snaps = sql
       .exec<{
         uid: string
@@ -1951,104 +1959,150 @@ export function ensureCreditLedgersBackfilled(sql: SqlStorage, realm: string): v
       .toArray()
 
     if (snaps.length > 0) {
-      // 一次性拉取该 realm 所有带 credit 的日志，内存双指针统计窗口内消耗，避免 N+1 SQL 查询。
-      const loggedRows = sql
-        .exec<{ uid: string; time: number; credit: number }>(
-          `SELECT uid, time, credit
-           FROM request_logs
-           WHERE realm = ? AND credit > 0
-           ORDER BY uid ASC, time ASC`,
+      // 必须遍历求全局最早时间戳（snaps 按 uid 排序，首行不是全局最早）。
+      let minSnapAt = snaps[0]!.at
+      for (let i = 1; i < snaps.length; i += 1) {
+        if (snaps[i]!.at < minSnapAt) minSnapAt = snaps[i]!.at
+      }
+      const minSnapDay = utc8DayString(minSnapAt)
+      const hasOlderLedger =
+        firstRow(
+          sql.exec<{ x: number }>(
+            'SELECT 1 AS x FROM credit_account_daily WHERE realm = ? AND day < ? LIMIT 1',
+            realm,
+            minSnapDay,
+          ),
+        ) !== undefined
+      // 若永久日账本存在早于快照留存边界（90 天）的历史行，保护裁剪边界日，仅允许修复次日及之后的完整快照区间。
+      const safeRebuildFromDay = hasOlderLedger ? shiftUtc8Day(minSnapDay, 1) : minSnapDay
+
+      // 统计各 (day, uid) 当前快照数与账本样本数，仅重算缺失或不完整的 (day, uid)。
+      const snapCounts = new Map<string, number>()
+      for (const s of snaps) {
+        const key = `${utc8DayString(s.at)}\t${s.uid}`
+        snapCounts.set(key, (snapCounts.get(key) ?? 0) + 1)
+      }
+      const existingRows = sql
+        .exec<{ day: string; uid: string; samples: number }>(
+          'SELECT day, uid, samples FROM credit_account_daily WHERE realm = ?',
           realm,
         )
         .toArray()
-      const logsByUid = new Map<string, Array<{ time: number; credit: number }>>()
-      for (const lr of loggedRows) {
-        let list = logsByUid.get(lr.uid)
-        if (list === undefined) {
-          list = []
-          logsByUid.set(lr.uid, list)
-        }
-        list.push({ time: lr.time, credit: lr.credit })
+      const ledgerSamples = new Map<string, number>()
+      for (const r of existingRows) {
+        ledgerSamples.set(`${r.day}\t${r.uid}`, Number(r.samples) || 0)
       }
 
-      // 若升级后已有实时写入记录，仅回填严格早于表内最早 day 的历史快照区间，防止同日双算。
-      const existingMin = firstRow(
-        sql.exec<{ min_day: string | null }>(
-          'SELECT MIN(day) AS min_day FROM credit_account_daily WHERE realm = ?',
-          realm,
-        ),
-      )?.min_day ?? null
-
-      let prevUid = ''
-      let prevPoint: SnapshotDeltaPoint | undefined
-      let logIdx = 0
-      for (const snap of snaps) {
-        const provider = snap.provider || 'buddy'
-        const unit = normalizeBalanceUnit(snap.unit, provider)
-        const currPoint: SnapshotDeltaPoint = {
-          credits: snap.credits,
-          expiring: Number(snap.expiring) || 0,
-          earliestExpiry: Number(snap.earliest_expiry) || 0,
-          expiryBuckets: snap.expiry_buckets ?? '[]',
-          at: snap.at,
+      const dirtyKeys = new Set<string>()
+      for (const [key, count] of snapCounts.entries()) {
+        const day = key.slice(0, key.indexOf('\t'))
+        if (day < safeRebuildFromDay) continue
+        const curSamples = ledgerSamples.get(key)
+        if (curSamples === undefined || curSamples < count) {
+          dirtyKeys.add(key)
         }
-        const day = utc8DayString(snap.at)
-        const shouldWrite = existingMin === null || day < existingMin
-        if (snap.uid !== prevUid || prevPoint === undefined) {
-          prevUid = snap.uid
-          prevPoint = currPoint
-          logIdx = 0
+      }
+
+      if (dirtyKeys.size > 0) {
+        // 一次性拉取该 realm 所有带 credit 的日志，内存双指针统计窗口内消耗，避免 N+1 SQL 查询。
+        const loggedRows = sql
+          .exec<{ uid: string; time: number; credit: number }>(
+            `SELECT uid, time, credit
+             FROM request_logs
+             WHERE realm = ? AND credit > 0
+             ORDER BY uid ASC, time ASC`,
+            realm,
+          )
+          .toArray()
+        const logsByUid = new Map<string, Array<{ time: number; credit: number }>>()
+        for (const lr of loggedRows) {
+          let list = logsByUid.get(lr.uid)
+          if (list === undefined) {
+            list = []
+            logsByUid.set(lr.uid, list)
+          }
+          list.push({ time: lr.time, credit: lr.credit })
+        }
+
+        // 先按 dirtyKeys 逐键清理待重建行（避免重复累加）。
+        for (const key of dirtyKeys) {
+          const tab = key.indexOf('\t')
+          const day = key.slice(0, tab)
+          const uid = key.slice(tab + 1)
+          sql.exec('DELETE FROM credit_account_daily WHERE realm = ? AND day = ? AND uid = ?', realm, day, uid)
+        }
+
+        let prevUid = ''
+        let prevPoint: SnapshotDeltaPoint | undefined
+        let logIdx = 0
+        for (const snap of snaps) {
+          const provider = snap.provider || 'buddy'
+          const unit = normalizeBalanceUnit(snap.unit, provider)
+          const currPoint: SnapshotDeltaPoint = {
+            credits: snap.credits,
+            expiring: Number(snap.expiring) || 0,
+            earliestExpiry: Number(snap.earliest_expiry) || 0,
+            expiryBuckets: snap.expiry_buckets ?? '[]',
+            at: snap.at,
+          }
+          const day = utc8DayString(snap.at)
+          const shouldWrite = dirtyKeys.has(`${day}\t${snap.uid}`)
+          if (snap.uid !== prevUid || prevPoint === undefined) {
+            prevUid = snap.uid
+            prevPoint = currPoint
+            logIdx = 0
+            if (shouldWrite) {
+              upsertAccountDailyDelta(sql, {
+                realm,
+                day,
+                uid: snap.uid,
+                provider,
+                unit,
+                startCredits: snap.credits,
+                endCredits: snap.credits,
+                burned: 0,
+                gained: 0,
+                expired: 0,
+                updatedAt: snap.at,
+              })
+            }
+            continue
+          }
+          let logged = 0
+          const uidLogs = logsByUid.get(snap.uid)
+          if (uidLogs !== undefined) {
+            while (logIdx < uidLogs.length && uidLogs[logIdx]!.time <= prevPoint.at) {
+              logIdx += 1
+            }
+            let scan = logIdx
+            while (scan < uidLogs.length && uidLogs[scan]!.time <= currPoint.at) {
+              logged += uidLogs[scan]!.credit
+              scan += 1
+            }
+            logIdx = scan
+          }
           if (shouldWrite) {
+            const step = computeSnapshotStepDelta(prevPoint, currPoint, provider, logged)
             upsertAccountDailyDelta(sql, {
               realm,
               day,
               uid: snap.uid,
               provider,
               unit,
-              startCredits: snap.credits,
-              endCredits: snap.credits,
-              burned: 0,
-              gained: 0,
-              expired: 0,
+              startCredits: prevPoint.credits,
+              endCredits: currPoint.credits,
+              burned: step.burned,
+              gained: step.gained,
+              expired: step.expired,
               updatedAt: snap.at,
             })
           }
-          continue
+          prevPoint = currPoint
         }
-        let logged = 0
-        const uidLogs = logsByUid.get(snap.uid)
-        if (uidLogs !== undefined) {
-          while (logIdx < uidLogs.length && uidLogs[logIdx]!.time <= prevPoint.at) {
-            logIdx += 1
-          }
-          let scan = logIdx
-          while (scan < uidLogs.length && uidLogs[scan]!.time <= currPoint.at) {
-            logged += uidLogs[scan]!.credit
-            scan += 1
-          }
-          logIdx = scan
-        }
-        if (shouldWrite) {
-          const step = computeSnapshotStepDelta(prevPoint, currPoint, provider, logged)
-          upsertAccountDailyDelta(sql, {
-            realm,
-            day,
-            uid: snap.uid,
-            provider,
-            unit,
-            startCredits: prevPoint.credits,
-            endCredits: currPoint.credits,
-            burned: step.burned,
-            gained: step.gained,
-            expired: step.expired,
-            updatedAt: snap.at,
-          })
-        }
-        prevPoint = currPoint
       }
     }
     sql.exec(
-      `INSERT OR REPLACE INTO credit_ledger_meta (realm, key, done_at) VALUES (?, 'account_daily_backfilled', ?)`,
+      `INSERT OR REPLACE INTO credit_ledger_meta (realm, key, done_at) VALUES (?, 'account_daily_backfilled_v2', ?)`,
       realm,
       Date.now(),
     )

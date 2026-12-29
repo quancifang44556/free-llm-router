@@ -449,12 +449,12 @@ export async function fetchBalance(
 
   // 快过期窗口：7 天（Go 侧 pool.expiring_soon 默认 168h）
   const EXPIRING_WINDOW_MS = 7 * 24 * 60 * 60 * 1000
-  const expiring = live
-    .filter((p) => p.expiresAt > 0 && p.expiresAt - now <= EXPIRING_WINDOW_MS)
-    .reduce((sum, p) => sum + p.cycleRemain, 0)
-
-  const expiries = live.map((p) => p.expiresAt).filter((t) => t > 0)
-  const earliestExpiry = expiries.length === 0 ? 0 : Math.min(...expiries)
+  const expiringPackages = live.filter(
+    (p) => p.cycleRemain > 0 && p.expiresAt > now && p.expiresAt - now <= EXPIRING_WINDOW_MS,
+  )
+  const expiring = expiringPackages.reduce((sum, p) => sum + p.cycleRemain, 0)
+  const earliestExpiry =
+    expiring > 0 ? Math.min(...expiringPackages.map((p) => p.expiresAt)) : 0
 
   return { packages: live, total, expiring, earliestExpiry }
 }

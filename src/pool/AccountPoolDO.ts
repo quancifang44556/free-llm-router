@@ -56,6 +56,7 @@ import {
   extractExpiryBuckets,
   type ExpiryBucket,
   normalizeBalanceUnit,
+  PERMANENT_PACKAGE_HORIZON_MS,
   resolveEffectiveCredits,
 } from './expiry.js'
 import {
@@ -2029,7 +2030,7 @@ export class AccountPoolDO extends DurableObject<Env> {
       state.tokenUsage.output += usage.output
     }
 
-    if (typeof costCredits === 'number' && costCredits > 0) {
+    if (typeof costCredits === 'number' && Number.isFinite(costCredits) && costCredits > 0) {
       // 实时扣减前先对已过期但未刷新的临时额度做惰性归零，避免错把过期额度当有效余额抵扣。
       const eff = resolveEffectiveCredits(state, now)
       if (eff.expiredUnrefreshed > 0) {
@@ -2040,12 +2041,22 @@ export class AccountPoolDO extends DurableObject<Env> {
         else delete state.expiryBuckets
       }
       // 同步按到期升序扣减 expiryBuckets，杜绝已消耗的临期额度在 resolveEffectiveCredits 中复活或被二次扣除
+      const hadBuckets = Array.isArray(state.expiryBuckets) && state.expiryBuckets.length > 0
       let remainingCost = costCredits
-      if (Array.isArray(state.expiryBuckets) && state.expiryBuckets.length > 0) {
+      let bucketsEmptied = false
+      if (hadBuckets) {
         const nextBuckets: ExpiryBucket[] = []
-        const sorted = [...state.expiryBuckets].sort((a, b) => a.expiry - b.expiry)
+        const sorted = [...state.expiryBuckets!].sort((a, b) => a.expiry - b.expiry)
         for (const bucket of sorted) {
-          if (bucket.expiry <= now || bucket.amount <= 0) continue
+          if (
+            !Number.isFinite(bucket.expiry) ||
+            bucket.expiry <= now ||
+            bucket.expiry - now > PERMANENT_PACKAGE_HORIZON_MS ||
+            !Number.isFinite(bucket.amount) ||
+            bucket.amount <= 0
+          ) {
+            continue
+          }
           if (remainingCost > 0) {
             const take = Math.min(bucket.amount, remainingCost)
             const left = Math.round((bucket.amount - take) * 1e6) / 1e6
@@ -2061,11 +2072,18 @@ export class AccountPoolDO extends DurableObject<Env> {
         } else {
           delete state.expiryBuckets
           state.creditsEarliestExpiry = 0
+          bucketsEmptied = true
         }
       }
-      if (state.creditsExpiring > 0) {
+      if (bucketsEmptied || state.creditsExpiring <= 0) {
+        // 原本存在桶且已滤空/扣空，或无临期额度：同步归零 expiring 与 earliestExpiry，杜绝反向击穿 permanentLocks
+        state.creditsExpiring = 0
+        delete state.expiryBuckets
+        state.creditsEarliestExpiry = 0
+      } else {
         state.creditsExpiring = Math.max(0, Math.round((state.creditsExpiring - costCredits) * 1e6) / 1e6)
-        if (state.creditsExpiring === 0 && (!state.expiryBuckets || state.expiryBuckets.length === 0)) {
+        if (state.creditsExpiring === 0) {
+          delete state.expiryBuckets
           state.creditsEarliestExpiry = 0
         }
       }
@@ -2157,8 +2175,16 @@ export class AccountPoolDO extends DurableObject<Env> {
 
     const credits = safeCredits(balance.credits)
     const expiring = safeCredits(balance.expiring)
-    const earliestExpiry = safe(balance.earliestExpiry)
-    const nextBuckets = extractExpiryBuckets(balance.packages, expiring, earliestExpiry, now)
+    const rawEarliestExpiry = safe(balance.earliestExpiry)
+    const earliestExpiry =
+      expiring > 0 &&
+      rawEarliestExpiry > now &&
+      rawEarliestExpiry - now <= PERMANENT_PACKAGE_HORIZON_MS
+        ? rawEarliestExpiry
+        : 0
+    const nextBuckets = extractExpiryBuckets(balance.packages, expiring, earliestExpiry, now, {
+      capToExpiring: true,
+    })
     const unit = normalizeBalanceUnit(balance.unit ?? state.balanceUnit, state.provider)
 
     state.credits = credits
