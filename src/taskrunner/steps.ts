@@ -67,6 +67,8 @@ export interface RunState {
    * 有了这个标记，回写前就能发现「期间有人取消过」，改为只并入本步结果。
    */
   cancelRequested?: boolean
+  /** 下步最早执行时刻（毫秒）。旧版进度缺省时按原调度唤醒。 */
+  nextRunAt?: number
   startedAt: number
   updatedAt: number
 }

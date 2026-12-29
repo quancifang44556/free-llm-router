@@ -462,11 +462,23 @@ export function startServer(options: ServerOptions = {}) {
 
     try {
       const response = await worker.fetch(webReq, env, ctx as any)
+      // 等待上游期间下游可能已经关闭，此时再监听 close 已经太迟。
+      if (res.destroyed) {
+        void response.body?.cancel().catch(() => undefined)
+        return
+      }
       res.statusCode = response.status
       res.statusMessage = response.statusText
 
       for (const [key, val] of response.headers.entries()) {
         res.setHeader(key, val)
+      }
+
+      if (response.status === 413) {
+        // 上传可能还没结束。丢弃余下字节，等 413 写完由 HTTP 层关连接，避免复用或提前断流。
+        res.shouldKeepAlive = false
+        res.setHeader('connection', 'close')
+        if (!req.destroyed) req.resume()
       }
 
       if (typeof (response.headers as any).getSetCookie === 'function') {
@@ -505,15 +517,31 @@ export function startServer(options: ServerOptions = {}) {
 
       if (response.body) {
         const nodeStream = Readable.fromWeb(response.body as any)
-        nodeStream.pipe(res)
+        // pipe 在下游提前关闭时只解除管道。销毁适配流才能将取消传回仍在等首帧的 Web 流。
+        res.once('close', () => {
+          if (!res.writableFinished) nodeStream.destroy()
+        })
         nodeStream.on('error', (err) => {
+          if (res.destroyed || res.writableEnded) return
           if (!res.headersSent) {
+            // 尚未发出首块，错误正文不能沿用媒体文件的长度、编码或缓存校验信息。
+            for (const name of [
+              'content-length', 'content-encoding', 'content-disposition', 'content-range',
+              'content-location', 'content-md5', 'digest', 'content-digest', 'repr-digest',
+              'accept-ranges', 'etag', 'last-modified', 'transfer-encoding', 'trailer', 'expires',
+            ]) res.removeHeader(name)
+            const body = 'Upstream streaming error'
             res.statusCode = 502
-            res.end('Upstream streaming error')
+            res.statusMessage = 'Bad Gateway'
+            res.setHeader('content-type', 'text/plain; charset=utf-8')
+            res.setHeader('content-length', Buffer.byteLength(body))
+            res.setHeader('cache-control', 'no-store')
+            res.end(body)
           } else {
             res.destroy(err)
           }
         })
+        nodeStream.pipe(res)
       } else {
         res.end()
       }
@@ -774,9 +802,6 @@ export function startServer(options: ServerOptions = {}) {
      * 而 SSE / 长连接（推理进行中）**不会自己结束** —— 于是回调永远不执行，
      * `db.close()` 从未跑过（注释宣称的「安全关闭并落盘 SQLite」不成立，WAL 未 checkpoint），
      * 10 秒后被 Docker 的默认 `stop_grace_period` SIGKILL 掉。
-     *
-     * 而且被腰斩的那个 alarm，它的 `system_alarms` 行已在触发时删掉 ——
-     * 叠加「start() 早退不补排」就是一次完整的「任务静默停摆」事故。
      */
     let closed = false
     let forceCloseTimer: NodeJS.Timeout | undefined

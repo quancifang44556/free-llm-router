@@ -38,6 +38,11 @@ import {
   triggerDeviceTokenRefresh,
 } from './upstream/device-token.js'
 import {
+  KEEPALIVE_MAX_PER_RUN,
+  KEEPALIVE_SITE_TURN_GAP_MS,
+  KEEPALIVE_STAGGER_MAX_MS,
+  KEEPALIVE_STAGGER_MIN_MS,
+  URGENT_REFRESH_GAP_MS,
   normalizeCorsOrigin,
   parseCorsOrigins,
   parseEnabled,
@@ -7381,7 +7386,8 @@ async function startRun(
     ...(input.triggeredBy === undefined ? {} : { triggeredBy: input.triggeredBy }),
   }
   const stub = env.TASK_RUNNER.get(env.TASK_RUNNER.idFromName(input.uid))
-  await stub.start(input.uid, steps, context, input.scheduledAt ?? Date.now(), input.plan)
+  // 预约可晚于当前时间半小时以上，不能据此判定已有运行超时。
+  await stub.start(input.uid, steps, context, Date.now(), input.plan, input.scheduledAt)
   return {
     ok: true,
     queued: steps.length,
@@ -7508,21 +7514,6 @@ function logBackgroundFailure(
     })
     .catch(() => undefined)
 }
-
-/** 单次定时批量续期允许执行非紧急保活刷新（24h keepalive）的最大账号数，防止同 IP 1 分钟内连刷十几个号触发 12153 吊销（plugins#2156 / #2610）。 */
-export const KEEPALIVE_MAX_PER_RUN = 3
-
-/** 定时保活逐号串行错峰间隔下限（15 秒）。 */
-export const KEEPALIVE_STAGGER_MIN_MS = 15_000
-
-/** 定时保活逐号串行错峰间隔上限（25 秒）。 */
-export const KEEPALIVE_STAGGER_MAX_MS = 25_000
-
-/** 临近过期（≤1h）紧急续期逐号串行的温和间隔（3 秒）。 */
-export const URGENT_REFRESH_GAP_MS = 3_000
-
-/** 同一站点（`provider`）在短时间内跨次触发保活刷新的最小门控间隔（5 分钟，对齐 Magpie 0.2.86 `AGED_GAP_MS`）。 */
-export const KEEPALIVE_SITE_TURN_GAP_MS = 5 * 60_000
 
 /** 进程内同站点保活上次执行时刻（Node 长驻进程下防止重复触发打爆同 IP）。 */
 const keepaliveSiteLastRunAt = new Map<string, number>()

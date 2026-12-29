@@ -154,7 +154,8 @@ export function createNodeDurableObjectState(options: NodeDurableObjectStateOpti
    * 等在一步里循环 + `await setTimeout`，可轻易超过 5 分钟的 GC 空窗），
    * 故这个标志是必需的。
    */
-  let running = false
+  // 执行期间的后继调度：undefined 表示未改动，null 表示显式取消。同一毫秒重排也算新调度。
+  let running: { next?: number | null } | undefined
 
   const clearTimer = () => {
     if (activeTimer !== undefined) {
@@ -163,47 +164,39 @@ export function createNodeDurableObjectState(options: NodeDurableObjectStateOpti
     }
   }
 
-  /**
-   * 兜底重试延迟：alarm 处理器抛异常时，隔这么久再排一次。
-   *
-   * ⚠️ 为什么必须有这条兜底（与 Cloudflare 语义对齐）：
-   * CF 的 alarm handler 抛异常时会被平台**自动重试**；而本适配层是一次性
-   * `setTimeout`，若 handler 抛异常且不再重排，该任务会**永久卡死**，
-   * 且因为执行前已删除 `system_alarms` 记录，**服务重启也救不回来**
-   * （`restorePendingAlarms` 扫不到记录）。用户表现为「任务跑一半没声音了」。
-   */
+  // handler 抛异常且没有主动改动调度时，模拟 Cloudflare 的延迟重试。
   const ALARM_RETRY_DELAY_MS = 30_000
+
+  const armTimer = (timeMs: number) => {
+    clearTimer()
+    activeTimer = setTimeout(() => {
+      void triggerAlarm().catch((e) => console.error('[alarm] 执行失败：', e))
+    }, Math.max(0, timeMs - Date.now()))
+    activeTimer.unref?.()
+  }
 
   const triggerAlarm = async () => {
     clearTimer()
     if (!onAlarm) return
 
-    running = true
+    running = {}
     try {
-      // 🔴 **执行前清理记录**必须在 try 内（2026-10-21 审查补，并发专项）：
-      // 原来写在 try **之外**，`SQLITE_FULL`/只读库时这条语句一抛，
-      // 错误连 `console.error` 都进不去，且直接冒成 unhandledRejection ⇒ 杀进程。
-      db.prepare('DELETE FROM system_alarms WHERE id = ?').run(instanceId)
+      // 成功后再确认消费。执行中进程退出时，重启扫描仍能找到这次唤醒。
       await onAlarm()
+      if (running.next === undefined) {
+        db.prepare('DELETE FROM system_alarms WHERE id = ?').run(instanceId)
+      }
     } catch (err) {
       console.error(`[Node Alarm Error for ${instanceId}]`, err)
-      // handler 抛异常：它**不会**执行到内部的 setAlarm 续期逻辑，
-      // 故这里主动排一次延迟 alarm 兜底重试（写回 DB + 挂定时器）。
-      const retryAt = Date.now() + ALARM_RETRY_DELAY_MS
-      db.prepare(
-        `INSERT INTO system_alarms (id, scheduled_time) VALUES (?, ?)
-         ON CONFLICT(id) DO UPDATE SET scheduled_time = excluded.scheduled_time`,
-      ).run(instanceId, retryAt)
-      activeTimer = setTimeout(() => {
-        // ⚠️ 必须 catch：`void` 一个会 reject 的 promise = unhandledRejection
-        // ⇒ Node 默认**直接杀进程**（整个网关，不只是这个任务）。
-        void triggerAlarm().catch((e) => console.error('[alarm] 重试调度失败：', e))
-      }, ALARM_RETRY_DELAY_MS)
-      activeTimer.unref?.()
+      if (running.next === undefined) {
+        // SQLite 暂时不可写时旧行仍在，先保留内存重试。后来的取消或重排仍能覆盖它。
+        running.next = Date.now() + ALARM_RETRY_DELAY_MS
+        await storage.setAlarm(running.next)
+      }
     } finally {
-      // 执行结束（正常或异常）：无论 handler 内部是否已 setAlarm 续期，
-      // 都不能再标记为「执行中」——否则 GC 永远收不了这个实例。
-      running = false
+      const next = running.next
+      running = undefined
+      if (next != null) armTimer(next)
     }
   }
 
@@ -211,13 +204,7 @@ export function createNodeDurableObjectState(options: NodeDurableObjectStateOpti
   const pendingAlarmRow = db
     .prepare('SELECT scheduled_time FROM system_alarms WHERE id = ?')
     .all(instanceId) as Array<{ scheduled_time: number }>
-  if (pendingAlarmRow.length > 0) {
-    const delay = Math.max(0, pendingAlarmRow[0].scheduled_time - Date.now())
-    activeTimer = setTimeout(() => {
-      void triggerAlarm().catch((e) => console.error('[alarm] 恢复调度失败：', e))
-    }, delay)
-    activeTimer.unref?.()
-  }
+  if (pendingAlarmRow.length > 0) armTimer(pendingAlarmRow[0].scheduled_time)
 
   const storage = {
     sql,
@@ -275,16 +262,14 @@ export function createNodeDurableObjectState(options: NodeDurableObjectStateOpti
          ON CONFLICT(id) DO UPDATE SET scheduled_time = excluded.scheduled_time`,
       ).run(instanceId, timeMs)
 
-      clearTimer()
-      const delay = Math.max(0, timeMs - Date.now())
-      activeTimer = setTimeout(() => {
-        void triggerAlarm().catch((e) => console.error('[alarm] 执行失败：', e))
-      }, delay)
-      // 不阻止 Node.js 进程退出（但在常驻服务中由 HTTP 服务器保持运行）
-      activeTimer.unref?.()
+      // 立即落库，但同一实例必须等旧 handler 退出才能启动下一个。
+      if (running) running.next = timeMs
+      else armTimer(timeMs)
     },
 
     async getAlarm(): Promise<number | null> {
+      // 与 DO 一致，处理中只能看到新排的 alarm，不能把恢复记录当成后继调度。
+      if (running) return running.next ?? null
       const rows = db
         .prepare('SELECT scheduled_time FROM system_alarms WHERE id = ?')
         .all(instanceId) as Array<{ scheduled_time: number }>
@@ -292,13 +277,19 @@ export function createNodeDurableObjectState(options: NodeDurableObjectStateOpti
     },
 
     async deleteAlarm(): Promise<void> {
-      clearTimer()
       db.prepare('DELETE FROM system_alarms WHERE id = ?').run(instanceId)
+      if (running) running.next = null
+      clearTimer()
     },
   }
 
   return {
     storage,
+    // 取消后仅补录已执行的结果时，旧记录已删除。数据库不可写也要让该实例等到重试。
+    __retryAlarmInMemory(timeMs: number): void {
+      if (running) running.next = timeMs
+      else armTimer(timeMs)
+    },
     /**
      * 与 Cloudflare 真实语义一致：`ctx.id.name` 是 `idFromName()` 传入的名字。
      *
@@ -328,13 +319,13 @@ export function createNodeDurableObjectState(options: NodeDurableObjectStateOpti
      *
      * 供 `NodeDurableObjectNamespace` 判断该实例是否**忙**（不可回收）：
      * - `activeTimer !== undefined`：已排了未触发的 alarm；
-     * - `running === true`：alarm 处理器**正在执行**（此时定时器已清空，
+     * - `running !== undefined`：alarm 处理器**正在执行**（此时定时器已清空，
      *   但绝不能回收 —— 否则会新建第二个实例操作同一份数据）。
      *
      * 两者皆为假时才说明实例真正 idle，可安全从内存 Map 移除（下次用时重建）。
      */
     __hasPendingAlarm(): boolean {
-      return activeTimer !== undefined || running
+      return activeTimer !== undefined || running !== undefined
     },
   }
 }

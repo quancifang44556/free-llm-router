@@ -375,6 +375,17 @@ export function resolveAutoContinuation(env: Env): boolean {
   return parseEnabled(env.AUTO_CONTINUATION, false)
 }
 
+// workerd 会逐项校验入口导出，数字会导致整个 Worker 无法加载。调度默认值只从本模块导出。
+/** 单轮非紧急保活的账号数上限。 */
+export const KEEPALIVE_MAX_PER_RUN = 3
+/** 定时保活逐号错峰间隔。 */
+export const KEEPALIVE_STAGGER_MIN_MS = 15_000
+export const KEEPALIVE_STAGGER_MAX_MS = 25_000
+/** 临近过期时的逐号续期间隔。 */
+export const URGENT_REFRESH_GAP_MS = 3_000
+/** 同一站点跨轮保活的最小间隔。 */
+export const KEEPALIVE_SITE_TURN_GAP_MS = 5 * 60_000
+
 /** Node 启动后延迟多久触发首次温和余额预热（20 秒，避开启动瞬态高峰）。 */
 export const WARM_START_DELAY_MS = 20_000
 
