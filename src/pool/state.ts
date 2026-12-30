@@ -1477,8 +1477,8 @@ export function stepRestrictionGate(
 // `12153` 短窗连续多号会话吊销止损熔断门（按 provider 隔离，保护剩余健康号）
 // ═══════════════════════════════════════════════════════════════════════════
 
-/** `12153` 止损熔断观测滑动窗口（60 秒）。 */
-export const SESSION_DEAD_CIRCUIT_WINDOW_MS = 60_000
+/** `12153` 止损熔断观测滑动窗口（5 分钟）。 */
+export const SESSION_DEAD_CIRCUIT_WINDOW_MS = 5 * 60_000
 /** 窗口内触发止损熔断所需的不同健康账号数（2 个）。 */
 export const SESSION_DEAD_CIRCUIT_THRESHOLD = 2
 /** 止损熔断暂停派发时长（2 分钟，激活期内不续期）。 */
@@ -1529,7 +1529,7 @@ export function normalizeSessionDeadCircuitMap(raw: unknown, now?: number): Sess
  * 推进一次指定 provider 的 `12153` 吊销止损熔断状态机（纯函数）。
  *
  * - 激活期内（`gate.until > now`）：不续期、不新增 `hits`；
- * - 60s 窗内累计 2 个不同健康账号触发 → 激活 2 分钟止损熔断并清空 `hits`。
+ * - 5 分钟窗内累计 2 个不同健康账号触发 → 激活 2 分钟止损熔断并清空 `hits`。
  */
 export function stepSessionDeadCircuit(
   prev: SessionDeadCircuitEntry | undefined,

@@ -2263,6 +2263,8 @@ export async function handleChatCompletions(
       }
     }
 
+    // 必须在上游发包之前记录本次尝试的发起时间，供 noteSuccess 防范慢 TTFB 在途请求误解 12153 熔断
+    const attemptStartedAt = Date.now()
     let upstream: Response
     try {
       /**
@@ -2766,7 +2768,7 @@ export async function handleChatCompletions(
         clientGone: () => request.signal.aborted,
         onFirstChunk: () => {
           // 首帧到达即算成功（清熔断/降权）
-          const okTask = pool.noteSuccess(candidate.uid, Date.now(), undefined, model, undefined, false).catch(logPoolError('noteSuccess'))
+          const okTask = pool.noteSuccess(candidate.uid, Date.now(), undefined, model, undefined, false, attemptStartedAt).catch(logPoolError('noteSuccess'))
           if (ctx !== undefined) ctx.waitUntil(okTask)
           else void okTask
           // ✅ **结算 blame**：这个号成功了 ⇒ 之前那些失败确实是那几个号的问题，
@@ -2803,7 +2805,7 @@ export async function handleChatCompletions(
           // 它会**就地扣减** `credits` / `creditsExpiring`，让面板的临期额度不必等
           // 整点 cron 才刷新 —— 否则「临期额度已烧完但仍显示有额度」会误导排序。
           const t = pool
-            .noteSuccess(candidate.uid, Date.now(), usage, model, credit)
+            .noteSuccess(candidate.uid, Date.now(), usage, model, credit, true, attemptStartedAt)
             .catch(logPoolError('noteSuccess'))
           if (ctx !== undefined) ctx.waitUntil(t)
           else void t
@@ -4014,7 +4016,7 @@ export async function handleProviderChat(input: {
                 //（否则用户的取消动作会熔断健康账号，见 `nonStreamingResponse` 的说明）。
                 clientGone: () => request.signal.aborted,
                 onFirstChunk: () => {
-                  const t = pool.noteSuccess(picked.uid, Date.now(), undefined, modelForAttempt, undefined, false).catch(logPoolError('noteSuccess'))
+                  const t = pool.noteSuccess(picked.uid, Date.now(), undefined, modelForAttempt, undefined, false, startedAt).catch(logPoolError('noteSuccess'))
                   if (ctx !== undefined) ctx.waitUntil(t)
                   // ✅ **结算 blame**：这个号成功了 ⇒ 之前那些失败确实是那几个号的问题。
                   const settle = settleBlame(pool, blame, Date.now())
@@ -4052,7 +4054,7 @@ export async function handleProviderChat(input: {
                   settleSubkeyUsage(ctx, env, usage?.input ?? 0, usage?.output ?? 0, `${providerId}/${model}`)
                   // ⚠️ `credit` 一并扣减本地额度快照（见 buddy 路径的说明）。
                   const settled = pool
-                    .noteSuccess(picked.uid, Date.now(), usage, modelForAttempt, credit)
+                    .noteSuccess(picked.uid, Date.now(), usage, modelForAttempt, credit, true, startedAt)
                     .catch(logPoolError('noteSuccess'))
                   if (ctx !== undefined) ctx.waitUntil(settled)
                   else void settled
@@ -4425,7 +4427,7 @@ export async function handleProviderChat(input: {
             return {
               response: await streamResponse(retryInbound2.stream, {
                 onFirstChunk: () => {
-                  const t = pool.noteSuccess(picked.uid, Date.now(), undefined, modelForAttempt, undefined, false).catch(logPoolError('noteSuccess'))
+                  const t = pool.noteSuccess(picked.uid, Date.now(), undefined, modelForAttempt, undefined, false, startedAt).catch(logPoolError('noteSuccess'))
                   if (ctx !== undefined) ctx.waitUntil(t)
                   // ✅ **结算 blame**（2026-10-21 审查补，M1 指出）：
                   // 这个号成功了 ⇒ 之前那些失败确实是那几个号的问题，现在才记账。
@@ -4473,7 +4475,7 @@ export async function handleProviderChat(input: {
                   settleSubkeyUsage(ctx, env, usage?.input ?? 0, usage?.output ?? 0, `${providerId}/${model}`)
                   // ⚠️ `credit` 一并扣减本地额度快照（见 buddy 路径的说明）。
                   const settled = pool
-                    .noteSuccess(picked.uid, Date.now(), usage, modelForAttempt, credit)
+                    .noteSuccess(picked.uid, Date.now(), usage, modelForAttempt, credit, true, startedAt)
                     .catch(logPoolError('noteSuccess'))
                   if (ctx !== undefined) ctx.waitUntil(settled)
                   else void settled
@@ -4861,7 +4863,7 @@ export async function handleProviderChat(input: {
         //（否则用户的取消动作会熔断健康账号，见 `nonStreamingResponse` 的说明）。
         clientGone: () => request.signal.aborted,
         onFirstChunk: () => {
-          const t = pool.noteSuccess(picked.uid, Date.now(), undefined, model, undefined, false).catch(logPoolError('noteSuccess'))
+          const t = pool.noteSuccess(picked.uid, Date.now(), undefined, model, undefined, false, startedAt).catch(logPoolError('noteSuccess'))
           if (ctx !== undefined) ctx.waitUntil(t)
           /**
            * ✅ **结算 blame**（2026-10-21 审查补，M1 指出）。
@@ -4915,7 +4917,7 @@ export async function handleProviderChat(input: {
         onFinish: (usage, credit) => {
           // ⚠️ `credit` 一并扣减本地额度快照（见 buddy 路径的说明）。
           const settled = pool
-            .noteSuccess(picked.uid, Date.now(), usage, model, credit)
+            .noteSuccess(picked.uid, Date.now(), usage, model, credit, true, startedAt)
             .catch(logPoolError('noteSuccess'))
           if (ctx !== undefined) ctx.waitUntil(settled)
           else void settled

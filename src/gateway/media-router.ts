@@ -853,12 +853,13 @@ export async function executeMediaWithFailover<T>(
       }
       options.onAttempt?.(activeAccount)
 
+      const attemptStartedAt = Date.now()
       try {
         const value = await fn(activeAccount)
         const creditCost = options.extractCredit?.(value)
         if (typeof pool.noteSuccess === 'function') {
           const t = pool
-            .noteSuccess(candidate.uid, Date.now(), undefined, options.modelForStats, creditCost)
+            .noteSuccess(candidate.uid, Date.now(), undefined, options.modelForStats, creditCost, true, attemptStartedAt)
             .catch(() => {})
           if (options.ctx !== undefined) options.ctx.waitUntil(t)
           else void t
@@ -885,7 +886,7 @@ export async function executeMediaWithFailover<T>(
               const creditCost = options.extractCredit?.(retryValue)
               if (typeof pool.noteSuccess === 'function') {
                 const t = pool
-                  .noteSuccess(candidate.uid, Date.now(), undefined, options.modelForStats, creditCost)
+                  .noteSuccess(candidate.uid, Date.now(), undefined, options.modelForStats, creditCost, true, attemptStartedAt)
                   .catch(() => {})
                 if (options.ctx !== undefined) options.ctx.waitUntil(t)
                 else void t
@@ -1664,7 +1665,7 @@ export async function runMediaVideoQuery(
       if (newlyBilled) {
         if (typeof outcome.account.pool.noteSuccess === 'function') {
           const t = outcome.account.pool
-            .noteSuccess(outcome.account.uid, Date.now(), undefined, modelName, effectiveCredit)
+            .noteSuccess(outcome.account.uid, Date.now(), undefined, modelName, effectiveCredit, true, startedAt)
             .catch(() => {})
           if (hooks.ctx !== undefined) hooks.ctx.waitUntil(t)
           else void t
@@ -1851,7 +1852,7 @@ export async function runMediaThreeDSubmit(
         billedCredit = state.credit
         if (typeof account.pool.noteSuccess === 'function') {
           const t = account.pool
-            .noteSuccess(account.uid, Date.now(), undefined, THREE_D_MODEL_ID, billedCredit)
+            .noteSuccess(account.uid, Date.now(), undefined, THREE_D_MODEL_ID, billedCredit, true, startedAt)
             .catch(() => {})
           if (options.ctx !== undefined) options.ctx.waitUntil(t)
           else void t
@@ -1985,7 +1986,7 @@ export async function runMediaThreeDQuery(
     if (newlyBilled) {
       if (typeof outcome.account.pool.noteSuccess === 'function') {
         const t = outcome.account.pool
-          .noteSuccess(outcome.account.uid, Date.now(), undefined, THREE_D_MODEL_ID, outcome.value.credit)
+          .noteSuccess(outcome.account.uid, Date.now(), undefined, THREE_D_MODEL_ID, outcome.value.credit, true, startedAt)
           .catch(() => {})
         if (options.ctx !== undefined) options.ctx.waitUntil(t)
         else void t

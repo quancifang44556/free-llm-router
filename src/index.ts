@@ -3815,6 +3815,7 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
         let alreadyDone = false
         const boundIntl = providerId === DEFAULT_PROVIDER ? bindBuddy(env) : provider
         if (credential !== undefined && provider.capabilities.checkin && boundIntl.checkin !== undefined) {
+          const checkinStartedAt = Date.now()
           try {
             let r: Awaited<ReturnType<NonNullable<Provider['checkin']>>>
             try {
@@ -3854,7 +3855,7 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
               checkinPart = r.alreadyDone ? '今日已签到' : `签到成功 +${r.gained} 积分`
               const at = Date.now()
               await pool.noteCheckinDone(account.uid, at).catch(() => {})
-              await pool.noteSuccess(account.uid, at).catch(() => {})
+              await pool.noteSuccess(account.uid, at, undefined, undefined, undefined, true, checkinStartedAt).catch(() => {})
               // 国际版新签到成功后即时刷新余额快照，避免面板积分延迟
               if (!r.alreadyDone && boundIntl.capabilities.balance && boundIntl.balance !== undefined) {
                 try {
@@ -3935,6 +3936,7 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
       }
       const bound = providerId === DEFAULT_PROVIDER ? bindBuddy(env) : provider
       const beforeExtras = snapshotCredentialExtras(credential)
+      const checkinStartedAt = Date.now()
       try {
         let r: Awaited<ReturnType<NonNullable<Provider['checkin']>>>
         try {
@@ -3986,7 +3988,7 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
         if (r.alreadyDone || r.gained >= 0) {
           const at = Date.now()
           await pool.noteCheckinDone(account.uid, at).catch(() => {})
-          await pool.noteSuccess(account.uid, at).catch(() => {})
+          await pool.noteSuccess(account.uid, at, undefined, undefined, undefined, true, checkinStartedAt).catch(() => {})
           // 领到新积分或首次签到完成后立刻刷新余额快照，免用户再手动点刷新
           if (!r.alreadyDone && bound.capabilities.balance && bound.balance !== undefined) {
             try {
@@ -8398,6 +8400,7 @@ export async function runScheduledProviderCheckins(
 
           try {
             const beforeCheckinExtras = snapshotCredentialExtras(credential)
+            const checkinStartedAt = Date.now()
             let result: Awaited<ReturnType<NonNullable<Provider['checkin']>>>
             try {
               result = await provider.checkin!(credential, AbortSignal.timeout(30_000))
@@ -8463,7 +8466,7 @@ export async function runScheduledProviderCheckins(
             if (result.alreadyDone || result.gained >= 0) {
               const at = Date.now()
               await pool.noteCheckinDone(account.uid, at).catch(() => {})
-              await pool.noteSuccess(account.uid, at).catch(() => {})
+              await pool.noteSuccess(account.uid, at, undefined, undefined, undefined, true, checkinStartedAt).catch(() => {})
               checked += 1
               console.log(
                 `[cron:checkin:${providerId}] ${account.uid} 签到完成`

@@ -2206,6 +2206,8 @@ export class AccountPoolDO extends DurableObject<Env> {
      * 收尾那次才计数 —— 否则一次成功请求会把 `successCount` 加 2 次。
      */
     countSuccess = true,
+    /** 本次成功请求发起时的时间戳（ms）；用于防止熔断前在途请求回 200 误解除已激活的 12153 熔断。 */
+    requestStartedAt?: number,
   ): Promise<void> {
     const state = this.readState(uid)
     if (state === undefined) return
@@ -2334,9 +2336,11 @@ export class AccountPoolDO extends DurableObject<Env> {
 
     this.writeAccount(state, now)
 
-    // 自愈：同一 provider 任意账号成功（含单号测活成功），立即提前解除该渠道 12153 止损熔断
-    const providerKey = this.normalizeCircuitProvider(state.provider)
-    await this.healSessionDeadCircuitOnSuccess(providerKey, now)
+    // 自愈：已被上游明确吊销或待重登的账号即使在途请求回 200，绝不得清 hit 或解除 12153 熔断
+    if (state.refreshRevoked !== true && state.needsRelogin !== true) {
+      const providerKey = this.normalizeCircuitProvider(state.provider)
+      await this.healSessionDeadCircuitOnSuccess(providerKey, uid, now, requestStartedAt)
+    }
   }
 
   /**
@@ -3909,28 +3913,74 @@ export class AccountPoolDO extends DurableObject<Env> {
     this.sessionDeadCircuitCache = map
   }
 
-  private async healSessionDeadCircuitOnSuccess(providerKey: string, now: number): Promise<void> {
+  private async healSessionDeadCircuitOnSuccess(
+    providerKey: string,
+    uid: string,
+    now: number,
+    requestStartedAt?: number,
+  ): Promise<void> {
     // 热路径快筛：缓存已加载且无对应 provider 记录时零额外 I/O、零入队开销
     if (this.sessionDeadCircuitCache !== undefined && this.sessionDeadCircuitCache[providerKey] === undefined) {
       return
     }
+    // fail-closed：缺失、非有限、非正数或异常未来值的 requestStartedAt 一律不得用来解锁熔断或清除 hit
+    const hasValidStartedAt =
+      typeof requestStartedAt === 'number' &&
+      Number.isFinite(requestStartedAt) &&
+      requestStartedAt > 0 &&
+      requestStartedAt <= now
     await this.runCircuitMutation(async () => {
       const map = await this.loadSessionDeadCircuitMap()
       const existing = map[providerKey]
       if (existing === undefined) return
       const normalized = normalizeSessionDeadCircuitEntry(existing, now)
       const wasActive = normalized.until > now
-      const hadHits = Object.keys(normalized.hits).length > 0
-      const nextMap: SessionDeadCircuitMap = { ...map }
-      delete nextMap[providerKey]
-      if (!wasActive && !hadHits) {
-        this.sessionDeadCircuitCache = nextMap
+
+      if (wasActive) {
+        // 熔断已激活：仅允许「熔断触发之后新发起且时间有效」的请求成功提前自愈，
+        // 严禁熔断前已在途的旧请求（或缺失时间戳的调用）误解除止损保护。
+        if (!hasValidStartedAt || requestStartedAt <= normalized.lastTriggeredAt) {
+          return
+        }
+        const nextMap: SessionDeadCircuitMap = { ...map }
+        delete nextMap[providerKey]
+        await this.saveSessionDeadCircuitMap(nextMap)
+        console.log(`[session-dead-circuit] 渠道「${providerKey}」单号恢复成功，已提前解除 12153 止损熔断`)
         return
       }
-      await this.saveSessionDeadCircuitMap(nextMap)
-      if (wasActive) {
-        console.log(`[session-dead-circuit] 渠道「${providerKey}」单号恢复成功，已提前解除 12153 止损熔断`)
+
+      // 熔断尚未激活（观测窗积累阶段）：
+      // 绝不清空同渠道其他已吊销账号的 hits！否则「首轮 200 → 几秒后异步吊销 12153」会导致
+      // 下一个账号首轮 200 擦掉前一个号的 hit，计数器永远 0→1→0→1 无法触发熔断。
+      // 仅允许移除当前成功账号 uid 自身的旧 hit，且要求本次请求确实发起于该 hit 记录之后
+      //（防范 noteSessionDeadRevoked 与 markNeedsRelogin 两段 await 间隙内同号旧在途请求误清）。
+      const hadOwnHit = Object.prototype.hasOwnProperty.call(normalized.hits, uid)
+      if (!hadOwnHit) {
+        // 若原有条目已经自然过期且无任何有效 hits，顺手清理空壳；否则保持不动
+        if (Object.keys(normalized.hits).length === 0) {
+          const nextMap: SessionDeadCircuitMap = { ...map }
+          delete nextMap[providerKey]
+          await this.saveSessionDeadCircuitMap(nextMap)
+        }
+        return
       }
+      if (!hasValidStartedAt || requestStartedAt <= normalized.hits[uid]!) {
+        return
+      }
+
+      const nextHits: Record<string, number> = { ...normalized.hits }
+      delete nextHits[uid]
+      const nextMap: SessionDeadCircuitMap = { ...map }
+      if (Object.keys(nextHits).length === 0) {
+        delete nextMap[providerKey]
+      } else {
+        nextMap[providerKey] = {
+          until: 0,
+          hits: nextHits,
+          lastTriggeredAt: normalized.lastTriggeredAt,
+        }
+      }
+      await this.saveSessionDeadCircuitMap(nextMap)
     })
   }
 
@@ -3938,7 +3988,7 @@ export class AccountPoolDO extends DurableObject<Env> {
    * 记录一次明确的 `12153` 刷新令牌吊销（必须在 `markNeedsRelogin` 之前调用）。
    *
    * - 防误触：若账号在调用前已 `disabled` 或已 `needsRelogin`，绝不计入滑动窗；
-   * - 按 `provider` 严格隔离：60s 窗内 2 个不同健康号触发 → 激活 2 分钟止损熔断（激活期内不续期）。
+   * - 按 `provider` 严格隔离：5 分钟窗内 2 个不同健康号触发 → 激活 2 分钟止损熔断（激活期内不续期）。
    */
   async noteSessionDeadRevoked(
     provider: string,

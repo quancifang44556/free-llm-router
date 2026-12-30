@@ -3,7 +3,7 @@
  * 1. `12153` 短窗连续多号止损熔断纯状态机（`stepSessionDeadCircuit`）
  * 2. `AccountPoolDO` 集成：防误触（已 disabled / needsRelogin 忽略）、按 provider 隔离、`noteSuccess` 自愈、手动清除
  * 3. 网关级集成（`handleChatCompletions`）：
- *    - 无国际服：60s 内 2 个 CN 健康号连掉 12153 → 立即刹车（第 3 号零上游调用），直返 503 + Retry-After；熔断期内新请求零上游调用直返 503
+ *    - 无国际服：5 分钟内 2 个 CN 健康号连掉 12153 → 立即刹车（第 3 号零上游调用），直返 503 + Retry-After；熔断期内新请求零上游调用直返 503
  *    - 有国际服：CN 熔断期内裸模型请求自动无缝容灾至国际版 `workbuddy` 并返回 200
  * 4. 64 KiB 设备令牌全链路：38 KB 真机长度通过、`createFileReader` 68 KiB 上限、`PUT /admin/device-token` 128 KiB 上限（超限 413）
  * 5. `DEVICE_TOKEN_MAX_AGE_SECONDS` 硬过期：超期返回 `undefined` 且绝不回退旧票、`getDeviceTokenStatus` 标 `expired: true`、`parseV3TokenIssuedAtMs` 容错
@@ -108,7 +108,8 @@ async function seedBuddyAccount(pool: any, uid: string, now: number, opts: { pro
   }
 }
 
-test('v2.4.3 stepSessionDeadCircuit：单号不触发、60s 内 2 号触发 2m 熔断、激活期不续期、过窗清零', () => {
+test('v2.4.3 stepSessionDeadCircuit：单号不触发、5 分钟内 2 号触发 2m 熔断、激活期不续期、过窗清零', () => {
+  assert.equal(SESSION_DEAD_CIRCUIT_WINDOW_MS, 300_000)
   const t0 = 1_798_500_000_000
   const s1 = stepSessionDeadCircuit(undefined, 'u1', t0)
   assert.equal(s1.active, false)
@@ -120,7 +121,7 @@ test('v2.4.3 stepSessionDeadCircuit：单号不触发、60s 内 2 号触发 2m �
   assert.equal(s1dup.active, false)
   assert.equal(s1dup.recentUids, 1)
 
-  // 第 2 个不同账号在 60s 内命中 → 触发 2 分钟熔断
+  // 第 2 个不同账号在 5 分钟内命中 → 触发 2 分钟熔断
   const s2 = stepSessionDeadCircuit(s1dup.next, 'u2', t0 + 20_000)
   assert.equal(s2.active, true)
   assert.equal(s2.justTriggered, true)
@@ -134,7 +135,7 @@ test('v2.4.3 stepSessionDeadCircuit：单号不触发、60s 内 2 号触发 2m �
   assert.equal(s3.next.until, s2.next.until)
   assert.equal(Object.keys(s3.next.hits).length, 0)
 
-  // 超过 60s 滑动窗后旧 hit 失效
+  // 超过 5 分钟滑动窗后旧 hit 失效
   const expiredHit = stepSessionDeadCircuit(s1.next, 'u2', t0 + SESSION_DEAD_CIRCUIT_WINDOW_MS + 1)
   assert.equal(expiredHit.active, false)
   assert.equal(expiredHit.recentUids, 1)
@@ -172,8 +173,12 @@ test('v2.4.3 AccountPoolDO：12153 熔断防误触、按 provider 隔离、noteS
     assert.equal((await pool.sessionDeadCircuitStatus('buddy', now + 6000)).active, true)
     assert.equal((await pool.sessionDeadCircuitStatus('raccoon', now + 6000)).active, false)
 
-    // 自愈：buddy 任意账号 noteSuccess 立即提前解除
+    // fail-closed：未传 requestStartedAt 不得误解锁已激活熔断
     await pool.noteSuccess('u1', now + 7000)
+    assert.equal((await pool.sessionDeadCircuitStatus('buddy', now + 7000)).active, true)
+
+    // 自愈：熔断触发后新发起的请求成功才立即提前解除
+    await pool.noteSuccess('u1', now + 7000, undefined, undefined, undefined, true, now + 6500)
     assert.equal((await pool.sessionDeadCircuitStatus('buddy', now + 7000)).active, false)
 
     // 再次触发后验证手动 clearSessionDeadCircuit
@@ -805,6 +810,184 @@ test('v2.4.3 红队复审补测：HIGH-1 refreshExpiringCredentials 批内 2 号
     assert.equal(refreshCalls.length, 2, `批内熔断后第 3 号应零请求，实际调用: ${refreshCalls.join(',')}`)
     assert.equal((await cnPool.sessionDeadCircuitStatus('buddy', now + 1000)).active, true)
   } finally {
+    globalThis.fetch = origFetch
+    rt.db.close()
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('v2.4.4 线上事故回归：首轮 200 不清空他号 hits、自身吊销态不自愈、熔断前在途请求不误解锁', async () => {
+  const dir = makeTempDir('flr-v244-circuit-')
+  const rt = makeRt(dir, 'v244')
+  const t0 = Date.now()
+  try {
+    const pool = rt.env.ACCOUNT_POOL.get(rt.env.ACCOUNT_POOL.idFromName('cn'))
+    await seedBuddyAccount(pool, 'u1', t0)
+    await seedBuddyAccount(pool, 'u2', t0)
+    await seedBuddyAccount(pool, 'u3', t0)
+
+    // 场景 1：还原今天线上连环全灭事故
+    // u1 触发 12153 并被标记 refreshRevoked
+    const h1 = await pool.noteSessionDeadRevoked('buddy', 'u1', t0)
+    assert.equal(h1.counted, true)
+    assert.equal(h1.active, false)
+    await pool.markNeedsRelogin('u1', 'refresh_revoked: 12153', t0, { nonRenewable: true, refreshRevoked: true })
+
+    // u1 自身处于 refreshRevoked，即使在途请求回 200 也绝不得清除自身 hit
+    await pool.noteSuccess('u1', t0 + 1000, undefined, 'hy4flash-free', 0, true, t0 - 500)
+    assert.equal((await pool.sessionDeadCircuitStatus('buddy', t0 + 1000)).recentUids, 1)
+
+    // 30 秒后 u2 首轮对话 200（noteSuccess），绝不得擦除 u1 的 hit！
+    await pool.noteSuccess('u2', t0 + 30_000, undefined, 'hy4flash-free', 0, true, t0 + 28_000)
+    const afterU2Success = await pool.sessionDeadCircuitStatus('buddy', t0 + 30_000)
+    assert.equal(afterU2Success.active, false)
+    assert.equal(afterU2Success.recentUids, 1, '未触发熔断时 u2 成功绝不得清空 u1 的 hit')
+
+    // 8 秒后 u2 异步返回 12153 → 立刻触发 2 分钟止损熔断保护 u3！
+    const tTrigger = t0 + 38_000
+    const h2 = await pool.noteSessionDeadRevoked('buddy', 'u2', tTrigger)
+    assert.equal(h2.counted, true)
+    assert.equal(h2.active, true)
+    assert.equal(h2.justTriggered, true)
+    await pool.markNeedsRelogin('u2', 'refresh_revoked: 12153', tTrigger, { nonRenewable: true, refreshRevoked: true })
+
+    // 场景 2：熔断激活后，熔断前已在途的 u3 请求回 200（<= lastTriggeredAt）绝不得误解锁
+    await pool.noteSuccess('u3', tTrigger + 2_000, undefined, 'hy4flash-free', 0, true, tTrigger - 1_000)
+    assert.equal((await pool.sessionDeadCircuitStatus('buddy', tTrigger + 2_000)).active, true)
+    await pool.noteSuccess('u3', tTrigger + 2_500, undefined, 'hy4flash-free', 0, true, tTrigger)
+    assert.equal((await pool.sessionDeadCircuitStatus('buddy', tTrigger + 2_500)).active, true)
+
+    // fail-closed：缺失或非法 requestStartedAt（undefined / NaN / Infinity / 负数 / 未来值）均不得误解锁
+    for (const badStartedAt of [undefined, Number.NaN, Number.POSITIVE_INFINITY, -1, 0, tTrigger + 10_000]) {
+      await pool.noteSuccess('u3', tTrigger + 2_800, undefined, 'hy4flash-free', 0, true, badStartedAt)
+      assert.equal(
+        (await pool.sessionDeadCircuitStatus('buddy', tTrigger + 2_800)).active,
+        true,
+        `非法 requestStartedAt=${String(badStartedAt)} 不得解除熔断`,
+      )
+    }
+
+    // 已吊销账号 u1 即使传入熔断触发之后的 requestStartedAt，也不得解除熔断
+    await pool.noteSuccess('u1', tTrigger + 3_000, undefined, 'hy4flash-free', 0, true, tTrigger + 2_500)
+    assert.equal((await pool.sessionDeadCircuitStatus('buddy', tTrigger + 3_000)).active, true)
+
+    // 熔断后新发起的健康账号 u3 测活/对话请求成功 → 正常提前解除熔断
+    await pool.noteSuccess('u3', tTrigger + 5_000, undefined, 'hy4flash-free', 0, true, tTrigger + 3_000)
+    assert.equal((await pool.sessionDeadCircuitStatus('buddy', tTrigger + 5_000)).active, false)
+
+    // 场景 3：未熔断时 u1 在 noteSessionDeadRevoked 与 markNeedsRelogin 两段 await 间隙内，
+    // 同号旧在途请求（requestStartedAt <= hits[u1]）回 200 不得擦除自身 hit；
+    // 唯有 hit 记录之后新发起的请求成功（如重登后）才清除自身 hit。
+    const t3 = t0 + 500_000
+    await pool.putCredential(
+      'u1',
+      {
+        accessToken: 'at-u1-relogin',
+        refreshToken: 'rt-u1-relogin',
+        expiresAt: t3 + 3600_000,
+        domain: 'www.workbuddy.cn',
+        uid: 'u1',
+        enterpriseId: '',
+        nickname: 'u1',
+        realm: 'cn',
+        provider: 'buddy',
+        extras: { domain: 'www.workbuddy.cn', realm: 'cn' },
+      },
+      t3,
+    )
+    await pool.noteSessionDeadRevoked('buddy', 'u1', t3)
+    assert.equal((await pool.sessionDeadCircuitStatus('buddy', t3 + 100)).recentUids, 1)
+    await pool.noteSuccess('u1', t3 + 500, undefined, 'hy4flash-free', 0, true, t3 - 100)
+    assert.equal((await pool.sessionDeadCircuitStatus('buddy', t3 + 500)).recentUids, 1, '吊销前发起的同号在途请求不得擦除自身 hit')
+    await pool.noteSuccess('u1', t3 + 1000, undefined, 'hy4flash-free', 0, true, t3 + 500)
+    assert.equal((await pool.sessionDeadCircuitStatus('buddy', t3 + 1000)).recentUids, 0)
+  } finally {
+    rt.db.close()
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('v2.4.4 端到端回归：handleChatCompletions 慢 TTFB 在途请求跨越熔断返回 200 不得误解锁', async () => {
+  const dir = makeTempDir('flr-v244-ttfb-')
+  const rt = makeRt(dir, 'v244-ttfb')
+  const now = Date.now()
+  const origFetch = globalThis.fetch
+  let releaseSlow: (() => void) | undefined
+
+  try {
+    const cnPool = rt.env.ACCOUNT_POOL.get(rt.env.ACCOUNT_POOL.idFromName('cn'))
+    await seedBuddyAccount(cnPool, 'u1', now)
+    await seedBuddyAccount(cnPool, 'u2', now)
+    await seedBuddyAccount(cnPool, 'u3', now)
+
+    let slowStartedResolve!: () => void
+    const slowStarted = new Promise<void>((r) => { slowStartedResolve = r })
+    const slowGate = new Promise<void>((r) => { releaseSlow = r })
+
+    globalThis.fetch = (async (_input: RequestInfo | URL, init?: RequestInit) => {
+      const headers = new Headers(init?.headers)
+      const uid = headers.get('x-user-id') ?? 'unknown'
+      if (uid === 'u3') {
+        slowStartedResolve()
+        await slowGate
+      }
+      const sse =
+        'data: {"id":"cmpl-1","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"content":"ok"},"finish_reason":null}]}\n\n' +
+        'data: {"id":"cmpl-1","object":"chat.completion.chunk","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}\n\n' +
+        'data: [DONE]\n\n'
+      return new Response(sse, {
+        status: 200,
+        headers: { 'content-type': 'text/event-stream' },
+      })
+    }) as typeof fetch
+
+    const req = new Request('http://127.0.0.1:11451/v1/chat/completions', {
+      method: 'POST',
+      headers: {
+        authorization: 'Bearer test-master-key',
+        'content-type': 'application/json',
+        'x-flr-account': 'u3',
+      },
+      body: JSON.stringify({
+        model: 'buddy/hy4flash-free',
+        stream: true,
+        messages: [{ role: 'user', content: 'hi' }],
+      }),
+    })
+
+    const bgTasks: Promise<unknown>[] = []
+    const trackingCtx = {
+      waitUntil: (p: Promise<unknown>) => { bgTasks.push(p) },
+      passThroughOnException: () => {},
+    } as unknown as ExecutionContext
+
+    // 1. u3 发起请求，上游挂起（慢 TTFB）
+    const pendingChat = handleChatCompletions(req, rt.env, 'cn', trackingCtx)
+    await Promise.race([
+      slowStarted,
+      new Promise<never>((_, rej) => setTimeout(() => rej(new Error('timeout waiting for u3 upstream fetch')), 3000)),
+    ])
+
+    // 2. 等待一小段时间确保熔断触发时间戳严格晚于 u3 的 attemptStartedAt
+    await new Promise((r) => setTimeout(r, 25))
+    const tTrigger = Date.now()
+    await cnPool.noteSessionDeadRevoked('buddy', 'u1', tTrigger - 5)
+    const triggered = await cnPool.noteSessionDeadRevoked('buddy', 'u2', tTrigger)
+    assert.equal(triggered.active, true)
+
+    // 3. 再等一小段后放行 u3 的响应头与流数据，并等齐所有 waitUntil（含 noteSuccess）
+    await new Promise((r) => setTimeout(r, 25))
+    releaseSlow?.()
+    const res = await pendingChat
+    assert.equal(res.response.status, 200)
+    await res.response.text()
+    await Promise.allSettled(bgTasks)
+
+    // 4. 关键断言：u3 虽在熔断后才收到 200 并完成，但其 attemptStartedAt 早于熔断激活时刻，绝不得解锁！
+    const status = await cnPool.sessionDeadCircuitStatus('buddy', Date.now())
+    assert.equal(status.active, true, 'handleChatCompletions 慢 TTFB 在途旧请求回 200 不得误解除 12153 熔断')
+  } finally {
+    releaseSlow?.()
     globalThis.fetch = origFetch
     rt.db.close()
     fs.rmSync(dir, { recursive: true, force: true })

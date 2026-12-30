@@ -1604,7 +1604,7 @@ function SafetyCard() {
             />
           </div>
           <p className="text-muted-foreground rounded-lg border border-black/[0.06] bg-black/[0.02] px-3.5 py-2.5 text-xs leading-relaxed dark:border-white/[0.07] dark:bg-white/[0.02]">
-            止损熔断保护：任意渠道在 60 秒内连续 2 个不同健康账号触发 12153 会话吊销时，网关自动激活 2 分钟止损熔断保护剩余账号（国内版 buddy 将按已配置的跨渠道容灾目标自动切流；若关闭容灾则直接返回 503）。
+            止损熔断保护：任意渠道在 5 分钟内连续 2 个不同健康账号触发 12153 会话吊销时，网关自动激活 2 分钟止损熔断保护剩余账号（国内版 buddy 将按已配置的跨渠道容灾目标自动切流；若关闭容灾则直接返回 503）。
           </p>
         </div>
       )}

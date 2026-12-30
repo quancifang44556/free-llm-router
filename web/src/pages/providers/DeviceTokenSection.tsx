@@ -175,7 +175,7 @@ export function DeviceTokenSection() {
         </p>
 
         <div className="mt-2 rounded-lg border border-[#FF9F0A]/25 bg-[#FF9F0A]/[0.06] px-2.5 py-2 text-[11.5px] leading-relaxed text-[#9A4A00] break-words dark:text-[#FFD60A]">
-          国内版如遇 401/12153，网关在 60 秒内连掉 2 个健康号后会自动触发 2 分钟止损熔断（配置了国际服时自动容灾）；切勿短时间批量反复重登多个账号，否则容易升级为 11140 限制，建议先单号低频验证。
+          国内版如遇 401/12153，网关在 5 分钟内连掉 2 个健康号后会自动触发 2 分钟止损熔断（配置了国际服时自动容灾）；切勿短时间批量反复重登多个账号，否则容易升级为 11140 限制，建议先单号低频验证。
         </div>
 
         <div className="mt-2.5 rounded-lg border border-black/[0.06] bg-white/70 p-2.5 text-[11.5px] leading-relaxed dark:border-white/[0.07] dark:bg-white/[0.02]">
