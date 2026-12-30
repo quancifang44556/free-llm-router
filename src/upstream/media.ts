@@ -29,7 +29,7 @@ import { resolveUpstream, type Env } from '../env.js'
 import { callUpstream, classify, isChallengePage, UpstreamError } from './client.js'
 import { readTextCapped } from '../gateway/body.js'
 import { resolveDeviceToken } from './device-token.js'
-import { clientIdentityHeaders, DESKTOP_VERSION, desktopHeaders, desktopUserAgent } from './headers.js'
+import { clientIdentityHeaders, DESKTOP_VERSION, desktopHeaders, desktopUserAgent, randomHex32 } from './headers.js'
 
 /** 国际版 web 域（**固定**，不跟随 `UPSTREAM_WEB_BASE`）。 */
 export const INTl_WEB_BASE = 'https://www.workbuddy.ai'
@@ -134,7 +134,7 @@ export function videoModelRealm(model: string): MediaRealm | undefined {
 }
 
 export function defaultImageModelForRealm(realm: MediaRealm, edit: boolean): string {
-  if (realm === 'cn') return edit ? CN_IMAGE_EDIT_MODEL : CN_IMAGE_MODEL
+  if (realm === 'cn') return edit ? CN_IMAGE_EDIT_MODEL : CN_IMAGE_V3_MODEL
   return INTl_IMAGE_MODEL
 }
 
@@ -299,14 +299,60 @@ export function buildCnAgentToolHeaders(uid: string, accessToken: string, enterp
   return headers
 }
 
+/** 构造视频接口（`/v2/videos/*`）官方会话头族，保持不附加 `X-Codebuddy-Request` / `X-No-Enterprise-Id`。 */
+function buildVideoHeaders(
+  ctx: {
+    uid: string
+    accessToken: string
+    realm?: string
+    conversationId?: string
+  },
+  endpointBase: string,
+): Record<string, string> {
+  const realm: MediaRealm = ctx.realm === 'cn' ? 'cn' : 'global'
+  const base = desktopHeaders({
+    uid: ctx.uid.replace(/^buddy:|^workbuddy:/, ''),
+    accessToken: ctx.accessToken,
+    realm,
+  })
+  const convId = ctx.conversationId && ctx.conversationId.trim() !== '' ? ctx.conversationId.trim() : crypto.randomUUID()
+  const reqHex = randomHex32()
+  const msgHex = randomHex32()
+  let domain = realm === 'global' ? 'www.workbuddy.ai' : 'www.workbuddy.cn'
+  try {
+    domain = new URL(endpointBase).hostname
+  } catch {
+    /* 保留默认域 */
+  }
+  return {
+    ...base,
+    'X-Domain': domain,
+    'X-Conversation-ID': convId,
+    'X-Conversation-Request-ID': reqHex,
+    'X-Root-Request-ID': reqHex,
+    'X-Conversation-Message-ID': msgHex,
+    'X-Request-ID': msgHex,
+    'X-Agent-Intent': 'craft',
+    'X-Agent-Type': 'main',
+  }
+}
+
 /**
  * 通用「媒体 / 工具」族请求：支持国际版与国内版。
- * - CN `/v2/videos/*` 走 `resolveUpstream(env).web`（默认 `https://www.workbuddy.cn`）+ `desktopHeaders('cn')`
+ * - CN `/v2/videos/*` 走 `resolveUpstream(env).web`（默认 `https://www.workbuddy.cn`）+ `buildVideoHeaders`
  *   （严禁附加 `X-Codebuddy-Request` 等多余头，实测会在 CN APISIX 触发 401）；
+ * - 国际 `/v2/videos/*` 走 `INTl_WEB_BASE` + `buildVideoHeaders`；
  * - CN 图像/搜索/抓取继续走 `CN_AGENT_TOOL_BASE` + `buildCnAgentToolHeaders`。
  */
 async function mediaCall<T = unknown>(
-  ctx: { uid: string; accessToken: string; realm?: string; enterpriseId?: string; signal?: AbortSignal },
+  ctx: {
+    uid: string
+    accessToken: string
+    realm?: string
+    enterpriseId?: string
+    conversationId?: string
+    signal?: AbortSignal
+  },
   env: Env,
   path: string,
   body: unknown,
@@ -314,17 +360,16 @@ async function mediaCall<T = unknown>(
 ): Promise<{ data: T; raw: string; credit: number | undefined }> {
   const isCn = ctx.realm === 'cn'
   const isCnVideo = isCn && path.startsWith('/v2/videos/')
+  const isVideo = path.startsWith('/v2/videos/')
   const endpointBase = isCnVideo
     ? resolveUpstream(env).web
-    : isCn
-      ? CN_AGENT_TOOL_BASE
-      : INTl_WEB_BASE
-  const headers = isCnVideo
-    ? desktopHeaders({
-        uid: ctx.uid.replace(/^buddy:|^workbuddy:/, ''),
-        accessToken: ctx.accessToken,
-        realm: 'cn',
-      })
+    : isVideo
+      ? INTl_WEB_BASE
+      : isCn
+        ? CN_AGENT_TOOL_BASE
+        : INTl_WEB_BASE
+  const headers = isVideo
+    ? buildVideoHeaders(ctx, endpointBase)
     : isCn
       ? buildCnAgentToolHeaders(ctx.uid, ctx.accessToken, ctx.enterpriseId)
       : desktopHeaders({ uid: ctx.uid.replace(/^workbuddy:/, ''), accessToken: ctx.accessToken, realm: 'global' })
@@ -455,35 +500,37 @@ function buildImageBody(
     throw new UpstreamError({ kind: 'bad_request', httpStatus: 400, message: countCheck.message, detail: '' })
   }
 
+  const isHunyuan = model.trim().toLowerCase().startsWith('hunyuan-')
   const body: Record<string, unknown> = {
     ...(input.extra ?? {}),
     model,
     prompt: input.prompt,
     size: sizeCheck.size,
   }
-  // hunyuan-* 只额外带 n，不带 response_format（官方 CLI 口径）；其余模型按需透传。
-  if (model.startsWith('hunyuan-')) {
+  // hunyuan-* 对齐官方 ImageService：只额外带 n（revise 布尔包成 { value }），不发 quality/style/background/response_format 等字段。
+  if (isHunyuan) {
     body.n = 1
+    if (typeof body.revise === 'boolean') {
+      body.revise = { value: body.revise }
+    }
   } else if (input.n !== undefined) {
     body.n = countCheck.n
   }
-  if (
-    input.responseFormat !== undefined
-    && input.responseFormat !== ''
-    && !model.startsWith('hunyuan-')
-  ) {
-    body.response_format = input.responseFormat
+  if (!isHunyuan) {
+    if (input.responseFormat !== undefined && input.responseFormat !== '') {
+      body.response_format = input.responseFormat
+    }
+    if (input.quality !== undefined && input.quality !== '') body.quality = input.quality
+    if (input.style !== undefined && input.style !== '') body.style = input.style
+    if (input.background !== undefined && input.background !== '') body.background = input.background
+    if (input.outputFormat !== undefined && input.outputFormat !== '') body.output_format = input.outputFormat
+    if (input.outputCompression !== undefined && Number.isFinite(input.outputCompression)) {
+      body.output_compression = input.outputCompression
+    }
+    if (input.moderation !== undefined && input.moderation !== '') body.moderation = input.moderation
   }
-  if (input.quality !== undefined && input.quality !== '') body.quality = input.quality
-  if (input.style !== undefined && input.style !== '') body.style = input.style
-  if (input.background !== undefined && input.background !== '') body.background = input.background
   if (input.seed !== undefined && Number.isFinite(input.seed)) body.seed = input.seed
   if (input.negativePrompt !== undefined && input.negativePrompt !== '') body.negative_prompt = input.negativePrompt
-  if (input.outputFormat !== undefined && input.outputFormat !== '') body.output_format = input.outputFormat
-  if (input.outputCompression !== undefined && Number.isFinite(input.outputCompression)) {
-    body.output_compression = input.outputCompression
-  }
-  if (input.moderation !== undefined && input.moderation !== '') body.moderation = input.moderation
 
   if (edit !== undefined) {
     // 上游 edits 的 image 必须是数组（单张字符串会被拒）。
@@ -1551,8 +1598,87 @@ export function normalizeVideoReferences(
   return out.length > 0 ? out : undefined
 }
 
+const MINIMAX_H3_ASPECTS = new Set(['adaptive', '21:9', '16:9', '4:3', '1:1', '3:4', '9:16'])
+const KLING_ASPECTS = new Set(['16:9', '9:16', '1:1'])
+
+/** 按目标视频模型能力归一化时长、比例、分辨率与音轨开关，避免跨模型/自动路由触发参数互斥拒单。 */
+export function normalizeVideoInputForModel(
+  model: string,
+  input: { seconds?: number; aspectRatio?: string; resolution?: string; enableAudio?: boolean },
+): { seconds: number; aspectRatio: string; resolution?: string; enableAudio?: boolean } {
+  const lower = model.trim().toLowerCase()
+  const rawSeconds = typeof input.seconds === 'number' && Number.isFinite(input.seconds) && input.seconds > 0
+    ? Math.round(input.seconds)
+    : 5
+  const rawAspect = (input.aspectRatio ?? '').trim() || '16:9'
+  const rawRes = (input.resolution ?? '').trim().toUpperCase()
+
+  if (lower.startsWith('minimax-video-h3')) {
+    let resolution: string | undefined
+    if (rawRes !== '') {
+      if (rawRes === '720P') resolution = '768P'
+      else if (rawRes === '1080P' || rawRes === '4K') resolution = '2K'
+      else if (rawRes === '768P' || rawRes === '2K') resolution = rawRes
+      else resolution = '768P'
+    }
+    return {
+      seconds: Math.min(Math.max(rawSeconds, 4), 15),
+      aspectRatio: MINIMAX_H3_ASPECTS.has(rawAspect) ? rawAspect : '16:9',
+      resolution,
+      // minimax-video-h3 为 always-on 音轨，不显式传 enable_audio: false
+      enableAudio: undefined,
+    }
+  }
+
+  if (lower.startsWith('kling-video-')) {
+    let resolution: string | undefined
+    if (rawRes !== '') {
+      if (rawRes === '768P') resolution = '720P'
+      else if (rawRes === '2K') resolution = '1080P'
+      else if (rawRes === '720P' || rawRes === '1080P' || rawRes === '4K') resolution = rawRes
+      else resolution = '720P'
+    }
+    return {
+      seconds: Math.min(Math.max(rawSeconds, 3), 15),
+      aspectRatio: KLING_ASPECTS.has(rawAspect) ? rawAspect : '16:9',
+      resolution,
+      enableAudio: input.enableAudio,
+    }
+  }
+
+  if (lower.startsWith('pixverse-video-')) {
+    let resolution: string | undefined
+    if (rawRes !== '') {
+      if (rawRes === '768P') resolution = '720P'
+      else if (rawRes === '2K' || rawRes === '4K') resolution = '1080P'
+      else if (rawRes === '720P' || rawRes === '1080P') resolution = rawRes
+      else resolution = '720P'
+    }
+    return {
+      seconds: Math.min(Math.max(rawSeconds, 4), 10),
+      aspectRatio: KLING_ASPECTS.has(rawAspect) ? rawAspect : '16:9',
+      resolution,
+      enableAudio: input.enableAudio,
+    }
+  }
+
+  return {
+    seconds: Math.min(Math.max(rawSeconds, 1), 15),
+    aspectRatio: rawAspect,
+    resolution: rawRes === '' ? undefined : rawRes,
+    enableAudio: input.enableAudio,
+  }
+}
+
 export async function submitVideo(
-  ctx: { uid: string; accessToken: string; realm?: string; enterpriseId?: string; signal?: AbortSignal },
+  ctx: {
+    uid: string
+    accessToken: string
+    realm?: string
+    enterpriseId?: string
+    conversationId?: string
+    signal?: AbortSignal
+  },
   env: Env,
   input: {
     prompt: string
@@ -1585,26 +1711,18 @@ export async function submitVideo(
   const realm: MediaRealm = ctx.realm === 'cn' ? 'cn' : 'global'
   const parsedModel = parseVideoModelPrefix(input.model ?? '')
   const model = parsedModel.model || defaultVideoModelForRealm(realm)
-  const seconds = typeof input.seconds === 'number' && input.seconds > 0
-    ? Math.min(Math.max(Math.round(input.seconds), 1), 15) // 实测支持 4–15
-    : 5
-  const aspect = (input.aspectRatio ?? '').trim() || '16:9'
+  const norm = normalizeVideoInputForModel(model, input)
+  const seconds = norm.seconds
+  const aspect = norm.aspectRatio
   const hasImage = input.image !== undefined && input.image !== ''
   const refImages = normalizeVideoReferences(input.referenceImages, 'image_url')
   const refVideos = normalizeVideoReferences(input.referenceVideos, 'video_url')
   const refAudios = normalizeVideoReferences(input.referenceAudios, 'audio_url')
 
-  /**
-   * `extra_parameters` 里放什么。
-   *
-   * ⚠️ `aspect_ratio` **仅文生视频有效**（社区协议文档明确）——
-   *    图生视频时比例跟着输入图走，传了也会被忽略。
-   *    这里图生图时不传，避免制造「我设了 9:16 却没生效」的误解。
-   */
   const extra: Record<string, unknown> = {}
   if (!hasImage) extra.aspect_ratio = aspect
-  if (input.resolution !== undefined && input.resolution !== '') extra.resolution = input.resolution
-  if (input.enableAudio !== undefined) extra.enable_audio = input.enableAudio
+  if (norm.resolution !== undefined && norm.resolution !== '') extra.resolution = norm.resolution
+  if (norm.enableAudio !== undefined) extra.enable_audio = norm.enableAudio
 
   let data: { id?: unknown; task_id?: unknown; status?: unknown }
   try {
@@ -1674,7 +1792,14 @@ export async function submitVideo(
  * 看起来像「视频一直卡在排队」。
  */
 export async function getVideoTask(
-  ctx: { uid: string; accessToken: string; realm?: string; enterpriseId?: string; signal?: AbortSignal },
+  ctx: {
+    uid: string
+    accessToken: string
+    realm?: string
+    enterpriseId?: string
+    conversationId?: string
+    signal?: AbortSignal
+  },
   env: Env,
   taskId: string,
 ): Promise<VideoTaskResult> {

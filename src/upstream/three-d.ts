@@ -27,7 +27,7 @@
 import { parseEnabled, resolveUpstream, type Env } from '../env.js'
 import { classify, UpstreamError } from './client.js'
 import { resolveDeviceToken } from './device-token.js'
-import { cliUserAgent, clientIdentityHeaders, INTL_DESKTOP_UA } from './headers.js'
+import { clientIdentityHeaders, desktopUserAgent } from './headers.js'
 import { INTl_WEB_BASE } from './media.js'
 
 export const THREE_D_PROXY_PATH = '/agenttool/v1/tcproxy'
@@ -354,20 +354,26 @@ export async function fetchClientTempKey(
 
   const base = resolveThreeDBase(ctx, env)
   const isGlobal = ctx.realm === 'global'
+  const domain = new URL(base).hostname
   const cleanUid = cleanUidOf(ctx.uid)
+  const deviceToken = resolveDeviceToken({ realm: isGlobal ? 'global' : 'cn', uid: cleanUid })
   const headers: Record<string, string> = {
     'Content-Type': 'application/json',
     Accept: 'application/json, text/plain, */*',
     'X-Product': 'SaaS',
-    'User-Agent': isGlobal ? INTL_DESKTOP_UA : cliUserAgent(),
+    'X-Domain': domain,
+    'User-Agent': desktopUserAgent(isGlobal ? 'global' : 'cn'),
     ...clientIdentityHeaders(isGlobal ? 'global' : 'cn'),
+    ...(deviceToken ? { 'X-Device-Token': deviceToken } : {}),
     Authorization: `Bearer ${ctx.accessToken}`,
   }
   if (cleanUid !== '') {
     headers['X-User-Id'] = cleanUid
   }
   if (ctx.enterpriseId !== undefined && ctx.enterpriseId.trim() !== '') {
-    headers['X-Enterprise-Id'] = ctx.enterpriseId.trim()
+    const eid = ctx.enterpriseId.trim()
+    headers['X-Enterprise-Id'] = eid
+    headers['X-Tenant-Id'] = eid
   }
 
   const doFetch = options.fetchImpl ?? fetch
@@ -1018,11 +1024,13 @@ export async function callThreeDProxy(
     })
 
     const isGlobal = ctx.realm === 'global'
+    const domain = new URL(base).hostname
     const cleanUid = ctx.uid.replace(/^buddy:|^workbuddy:/, '')
     const deviceToken = resolveDeviceToken({ realm: isGlobal ? 'global' : 'cn', uid: cleanUid })
     const headers: Record<string, string> = {
       Accept: 'application/json',
-      'User-Agent': isGlobal ? INTL_DESKTOP_UA : cliUserAgent(),
+      'User-Agent': desktopUserAgent(isGlobal ? 'global' : 'cn'),
+      'X-Domain': domain,
       ...(cleanUid !== '' ? { 'X-User-Id': cleanUid } : {}),
       ...clientIdentityHeaders(isGlobal ? 'global' : 'cn'),
       ...(deviceToken ? { 'X-Device-Token': deviceToken } : {}),

@@ -68,23 +68,30 @@ const THREE_D_MODELS = [
 ] as const
 const THREE_D_FORMATS = ['GLB', 'OBJ', 'FBX', 'STL', 'USDZ'] as const
 
-const IMAGE_MODELS = [
-  { value: '', label: '默认（自动选池）', tag: '' },
-  { value: 'hunyuan-image-v3.0-art', label: 'hunyuan-image-v3.0-art', tag: '国内' },
-  { value: 'hunyuan-image-alpha', label: 'hunyuan-image-alpha', tag: '国内' },
-  { value: 'hy-image-3.5', label: 'hy-image-3.5', tag: '国际' },
-  { value: 'minimax-image-h3', label: 'minimax-image-h3', tag: '国际' },
-  { value: 'kling-image-v4', label: 'kling-image-v4', tag: '国际' },
-] as const
+interface ModelOption {
+  value: string
+  label: string
+  tag: string
+  onlyRealm?: 'cn' | 'global'
+}
 
-const VIDEO_MODELS = [
+const IMAGE_MODELS: readonly ModelOption[] = [
+  { value: '', label: '默认（自动选池）', tag: '' },
+  { value: 'hunyuan-image-v3.0-art', label: 'hunyuan-image-v3.0-art', tag: '国内', onlyRealm: 'cn' },
+  { value: 'hunyuan-image-alpha', label: 'hunyuan-image-alpha', tag: '国内', onlyRealm: 'cn' },
+  { value: 'hy-image-3.5', label: 'hy-image-3.5', tag: '国际', onlyRealm: 'global' },
+  { value: 'minimax-image-h3', label: 'minimax-image-h3', tag: '国际', onlyRealm: 'global' },
+  { value: 'kling-image-v4', label: 'kling-image-v4', tag: '国际', onlyRealm: 'global' },
+]
+
+const VIDEO_MODELS: readonly ModelOption[] = [
   { value: '', label: '默认（自动）', tag: '' },
   { value: 'minimax-video-h3', label: 'minimax-video-h3', tag: '海螺 H3 · 双域' },
   { value: 'kling-video-v3', label: 'kling-video-v3', tag: '可灵 v3 · 双域' },
-  { value: 'kling-video-v4', label: 'kling-video-v4', tag: '可灵 v4 · 国际' },
-  { value: 'kling-video-v4-flash', label: 'kling-video-v4-flash', tag: '国际' },
-  { value: 'pixverse-video-v7', label: 'pixverse-video-v7', tag: '国际' },
-] as const
+  { value: 'kling-video-v4', label: 'kling-video-v4', tag: '可灵 v4 · 国际', onlyRealm: 'global' },
+  { value: 'kling-video-v4-flash', label: 'kling-video-v4-flash', tag: '国际', onlyRealm: 'global' },
+  { value: 'pixverse-video-v7', label: 'pixverse-video-v7', tag: '国际', onlyRealm: 'global' },
+]
 
 interface VideoModelCap {
   aspectRatios: readonly string[]
@@ -133,6 +140,39 @@ const VIDEO_MODEL_CAPS: Record<string, VideoModelCap> = {
     audioMode: 'switchable',
     supportsLastFrame: true,
   },
+  'kling-video-v4': {
+    aspectRatios: ['16:9', '9:16', '1:1'],
+    resolutions: [
+      { value: '720P', label: '720P' },
+      { value: '1080P', label: '1080P' },
+    ],
+    defaultResolution: '720P',
+    seconds: [4, 5, 8, 10, 15],
+    audioMode: 'switchable',
+    supportsLastFrame: true,
+  },
+  'kling-video-v4-flash': {
+    aspectRatios: ['16:9', '9:16', '1:1'],
+    resolutions: [
+      { value: '720P', label: '720P' },
+      { value: '1080P', label: '1080P' },
+    ],
+    defaultResolution: '720P',
+    seconds: [4, 5, 8, 10, 15],
+    audioMode: 'switchable',
+    supportsLastFrame: true,
+  },
+  'pixverse-video-v7': {
+    aspectRatios: ['16:9', '9:16', '1:1'],
+    resolutions: [
+      { value: '720P', label: '720P' },
+      { value: '1080P', label: '1080P' },
+    ],
+    defaultResolution: '720P',
+    seconds: [4, 5, 8, 10],
+    audioMode: 'switchable',
+    supportsLastFrame: true,
+  },
 }
 
 const MAX_POLL_ERRORS = 5
@@ -149,7 +189,7 @@ function WrapOptionGroup<T extends string>({
   label: string
   value: T
   onChange: (v: T) => void
-  options: readonly { value: T; label: string; tag?: string }[]
+  options: readonly { value: T; label: string; tag?: string; disabled?: boolean }[]
   mono?: boolean
   disabled?: boolean
 }) {
@@ -164,19 +204,20 @@ function WrapOptionGroup<T extends string>({
       >
         {options.map((opt) => {
           const active = opt.value === value
+          const optDisabled = disabled || opt.disabled === true
           return (
             <button
               key={opt.value || '__default__'}
               type="button"
               role="radio"
               aria-checked={active}
-              disabled={disabled}
+              disabled={optDisabled}
               onClick={() => {
-                if (!disabled) onChange(opt.value)
+                if (!optDisabled) onChange(opt.value)
               }}
               className={cn(
                 'inline-flex min-h-7 max-w-full min-w-0 items-center gap-1.5 rounded-lg px-2.5 py-1 text-left text-[12.5px] leading-snug font-medium transition-all duration-150 ease-[cubic-bezier(0.22,1,0.36,1)]',
-                disabled ? 'cursor-not-allowed' : 'cursor-pointer active:scale-[0.98]',
+                optDisabled ? 'cursor-not-allowed opacity-45' : 'cursor-pointer active:scale-[0.98]',
                 mono && opt.value !== '' ? 'font-mono text-[12px]' : 'break-words',
                 active
                   ? 'bg-white text-[#1D1D1F] shadow-[0_1px_2px_rgba(0,0,0,0.06)] dark:bg-zinc-800 dark:text-[#EDEDEF] dark:shadow-[inset_0_1px_0_0_rgba(255,255,255,0.08)]'
@@ -539,18 +580,20 @@ function ImagePicker({
   label,
   hint,
   maxBytes = 8 * 1024 * 1024,
+  disabled = false,
 }: {
   value: string
   onChange: (v: string) => void
   label: string
   hint: string
   maxBytes?: number
+  disabled?: boolean
 }) {
   const ref = useRef<HTMLInputElement>(null)
   const [reading, setReading] = useState(false)
 
   const pick = async (file: File | undefined) => {
-    if (file === undefined) return
+    if (disabled || file === undefined) return
     if (file.size > maxBytes) {
       const mb = Math.round(maxBytes / (1024 * 1024))
       toast.error('图片太大', { description: `请选 ${mb}MB 以内的图片` })
@@ -567,10 +610,10 @@ function ImagePicker({
   }
 
   return (
-    <div className="rounded-lg border border-dashed p-2.5">
+    <div className={cn('rounded-lg border border-dashed p-2.5', disabled && 'opacity-60')}>
       <div className="mb-1.5 flex items-center gap-2">
         <span className="text-muted-foreground text-xs font-medium">{label}</span>
-        {value !== '' && (
+        {value !== '' && !disabled && (
           <button type="button" className="text-muted-foreground ml-auto inline-flex size-8 shrink-0 cursor-pointer items-center justify-center hover:text-foreground" onClick={() => onChange('')} aria-label="移除图片">
             <X className="size-3.5" strokeWidth={1.75} />
           </button>
@@ -579,9 +622,14 @@ function ImagePicker({
       {value === '' ? (
         <button
           type="button"
-          className="hover:bg-accent/40 flex w-full cursor-pointer items-center justify-center gap-2 rounded-md py-3 text-xs transition-colors"
-          onClick={() => ref.current?.click()}
-          disabled={reading}
+          className={cn(
+            'flex w-full items-center justify-center gap-2 rounded-md py-3 text-xs transition-colors',
+            disabled || reading ? 'cursor-not-allowed' : 'hover:bg-accent/40 cursor-pointer',
+          )}
+          onClick={() => {
+            if (!disabled) ref.current?.click()
+          }}
+          disabled={disabled || reading}
         >
           {reading ? <Loader2 className="size-3.5 animate-spin" strokeWidth={1.75} /> : <Upload className="size-3.5" strokeWidth={1.75} />}
           {reading ? '读取中…' : '选择图片'}
@@ -594,6 +642,7 @@ function ImagePicker({
         ref={ref}
         type="file"
         accept="image/*"
+        disabled={disabled}
         className="hidden"
         onChange={(e) => {
           void pick(e.target.files?.[0])
@@ -614,6 +663,20 @@ function ImageTab() {
   const [realm, setRealm] = useState<MediaRealmChoice>('auto')
   const [source, setSource] = useState('')
   const [mode, setMode] = useState<'text' | 'img2img'>('text')
+
+  const handleRealmChange = (nextRealm: MediaRealmChoice) => {
+    setRealm(nextRealm)
+    if (nextRealm === 'auto') return
+    const current = IMAGE_MODELS.find((m) => m.value === model)
+    if (current?.onlyRealm && current.onlyRealm !== nextRealm) {
+      setModel('')
+    }
+  }
+
+  const imageModelOptions = IMAGE_MODELS.map((m) => ({
+    ...m,
+    disabled: realm !== 'auto' && m.onlyRealm !== undefined && m.onlyRealm !== realm,
+  }))
 
   const busy = gen.isPending || edit.isPending
   const run = () => {
@@ -658,7 +721,7 @@ function ImageTab() {
           <WrapOptionGroup
             label="线路"
             value={realm}
-            onChange={setRealm}
+            onChange={handleRealmChange}
             options={REALM_OPTIONS}
           />
         </div>
@@ -696,7 +759,7 @@ function ImageTab() {
             value={model}
             onChange={setModel}
             mono
-            options={IMAGE_MODELS}
+            options={imageModelOptions}
           />
           <div className="flex min-w-0 flex-wrap items-end justify-between gap-2.5">
             <div className="flex min-w-0 flex-wrap items-center gap-x-4 gap-y-2.5">
@@ -866,17 +929,42 @@ function VideoTab() {
   const [manualId, setManualId] = useState('')
   const [task, setTask] = useState<VideoTask | null>(null)
   const [pollError, setPollError] = useState<string | null>(null)
+  const submittingRef = useRef(false)
 
-  const cap = VIDEO_MODEL_CAPS[model] ?? DEFAULT_VIDEO_CAP
+  const effectiveCapKey = model !== '' ? model : realm === 'cn' ? 'minimax-video-h3' : ''
+  const cap = VIDEO_MODEL_CAPS[effectiveCapKey] ?? DEFAULT_VIDEO_CAP
 
-  const handleModelChange = (nextModel: string) => {
-    setModel(nextModel)
-    const nextCap = VIDEO_MODEL_CAPS[nextModel] ?? DEFAULT_VIDEO_CAP
+  const syncParamsToCap = (nextCap: VideoModelCap) => {
     if (!nextCap.aspectRatios.includes(aspect)) setAspect(nextCap.aspectRatios[0] ?? '16:9')
     if (!nextCap.resolutions.some((r) => r.value === resolution)) setResolution(nextCap.defaultResolution)
     if (!nextCap.seconds.includes(seconds)) setSeconds(nextCap.seconds[0] ?? 4)
     if (nextCap.audioMode === 'always-on') setEnableAudio(true)
   }
+
+  const handleModelChange = (nextModel: string) => {
+    setModel(nextModel)
+    const nextCapKey = nextModel !== '' ? nextModel : realm === 'cn' ? 'minimax-video-h3' : ''
+    syncParamsToCap(VIDEO_MODEL_CAPS[nextCapKey] ?? DEFAULT_VIDEO_CAP)
+  }
+
+  const handleRealmChange = (nextRealm: MediaRealmChoice) => {
+    setRealm(nextRealm)
+    let nextModel = model
+    if (nextRealm !== 'auto') {
+      const current = VIDEO_MODELS.find((m) => m.value === model)
+      if (current?.onlyRealm && current.onlyRealm !== nextRealm) {
+        nextModel = ''
+        setModel('')
+      }
+    }
+    const nextCapKey = nextModel !== '' ? nextModel : nextRealm === 'cn' ? 'minimax-video-h3' : ''
+    syncParamsToCap(VIDEO_MODEL_CAPS[nextCapKey] ?? DEFAULT_VIDEO_CAP)
+  }
+
+  const videoModelOptions = VIDEO_MODELS.map((m) => ({
+    ...m,
+    disabled: realm !== 'auto' && m.onlyRealm !== undefined && m.onlyRealm !== realm,
+  }))
 
   const { polling, poll, stop } = useMediaPolling(
     checkVideoTask,
@@ -892,34 +980,48 @@ function VideoTab() {
     (msg) => setPollError(msg),
   )
 
-  const run = () => {
-    if (prompt.trim() === '' || submit.isPending || polling) return
-    const submitRealm = realm
+  const submitWith = (targetModel: string, targetRealm: MediaRealmChoice) => {
+    if (prompt.trim() === '' || submit.isPending || polling || submittingRef.current) return
+    submittingRef.current = true
+    const nextCapKey = targetModel !== '' ? targetModel : targetRealm === 'cn' ? 'minimax-video-h3' : ''
+    const nextCap = VIDEO_MODEL_CAPS[nextCapKey] ?? DEFAULT_VIDEO_CAP
+    const nextAspect = nextCap.aspectRatios.includes(aspect) ? aspect : (nextCap.aspectRatios[0] ?? '16:9')
+    const nextRes = nextCap.resolutions.some((r) => r.value === resolution) ? resolution : nextCap.defaultResolution
+    const nextSeconds = nextCap.seconds.includes(seconds) ? seconds : (nextCap.seconds[0] ?? 4)
+    const nextAudio = nextCap.audioMode === 'always-on' ? true : enableAudio
+    setModel(targetModel)
+    setRealm(targetRealm)
+    syncParamsToCap(nextCap)
     setTask(null)
     setPollError(null)
     submit.reset()
     submit.mutate(
       {
         prompt: prompt.trim(),
-        seconds,
-        ...(source === '' ? { aspect_ratio: aspect } : {}),
-        ...(resolution !== '' ? { resolution } : {}),
-        enable_audio: cap.audioMode === 'always-on' ? true : enableAudio,
-        ...(model === '' ? {} : { model }),
+        seconds: nextSeconds,
+        ...(source === '' ? { aspect_ratio: nextAspect } : {}),
+        ...(nextRes !== '' ? { resolution: nextRes } : {}),
+        enable_audio: nextAudio,
+        ...(targetModel === '' ? {} : { model: targetModel }),
         ...(source === '' ? {} : { image: source }),
         ...(source !== '' && lastSource !== '' ? { last_image: lastSource } : {}),
-        realm: submitRealm,
+        realm: targetRealm,
       },
       {
         onSuccess: (submitted) => {
-          const lockedRealm: MediaRealmChoice = submitted.realm ?? submitRealm
+          const lockedRealm: MediaRealmChoice = submitted.realm ?? targetRealm
           setTask({ id: submitted.id, status: submitted.status, realm: submitted.realm })
           toast.success('已提交，正在生成', { description: '通常 60–120 秒' })
           poll(submitted.id, lockedRealm)
         },
+        onSettled: () => {
+          submittingRef.current = false
+        },
       },
     )
   }
+
+  const run = () => submitWith(model, realm)
 
   const lookupManual = () => {
     const id = manualId.trim()
@@ -944,7 +1046,7 @@ function VideoTab() {
           <WrapOptionGroup
             label="线路"
             value={realm}
-            onChange={setRealm}
+            onChange={handleRealmChange}
             options={REALM_OPTIONS}
           />
         </div>
@@ -973,6 +1075,7 @@ function VideoTab() {
               <ImagePicker
                 value={lastSource}
                 onChange={setLastSource}
+                disabled={source === ''}
                 label="尾帧（可选）"
                 hint={source === '' ? '需先选首帧图' : '首尾帧过渡控制'}
               />
@@ -985,7 +1088,7 @@ function VideoTab() {
             value={model}
             onChange={handleModelChange}
             mono
-            options={VIDEO_MODELS}
+            options={videoModelOptions}
           />
           <div className="flex min-w-0 flex-wrap items-end justify-between gap-2.5">
             <div className="flex min-w-0 flex-wrap items-center gap-x-4 gap-y-2.5">
@@ -1086,7 +1189,32 @@ function VideoTab() {
             </div>
 
             {task.status === 'failed' && (
-              <ErrorCallout title="生成失败" message={task.error?.message ?? '上游未给原因'} />
+              <div className="space-y-2.5">
+                <ErrorCallout title="生成失败" message={task.error?.message ?? '上游未给原因'} />
+                {prompt.trim() !== '' && (
+                  <div className="flex min-w-0 flex-wrap items-center gap-2">
+                    <span className="text-muted-foreground text-xs">失败不扣积分，可切换其他引擎重试：</span>
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      disabled={submit.isPending || polling}
+                      onClick={() => submitWith('minimax-video-h3', realm)}
+                    >
+                      换用海螺 H3（minimax-video-h3）重试
+                    </Button>
+                    {realm !== 'cn' && (
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        disabled={submit.isPending || polling}
+                        onClick={() => submitWith('pixverse-video-v7', 'global')}
+                      >
+                        换用 PixVerse V7（pixverse-video-v7）重试
+                      </Button>
+                    )}
+                  </div>
+                )}
+              </div>
             )}
 
             {task.status === 'completed' && (task.data ?? []).map((v, idx) => (

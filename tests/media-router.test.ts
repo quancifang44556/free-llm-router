@@ -19,6 +19,7 @@ import {
   handleImageEdits,
   handleImageGenerations,
   handleSearch,
+  handleSearchFetch,
   handleThreeDGenerations,
   handleThreeDJobGet,
   handleThreeDTasks,
@@ -29,6 +30,7 @@ import {
   mediaTaskLedger,
   runMediaThreeDQuery,
   runMediaThreeDSubmit,
+  runMediaVideoSubmit,
   selectMediaCandidates,
 } from '../src/gateway/media-router.ts'
 
@@ -1146,6 +1148,306 @@ test('v2.4.5 红队回归：TaskOwnership 子密钥隔离、parseAudioMultipart 
       { subkeyId: 'sub-A' },
     )
     assert.equal(sameRes.status, 200)
+  } finally {
+    globalThis.fetch = origFetch
+    mediaTaskLedger.clear()
+  }
+})
+
+test('v2.4.6 回归：3D 临时凭证头补齐 X-Device-Token/X-Domain、视频官方会话头与参数归一化', async () => {
+  const { pushDeviceToken, resetDeviceTokenStateForTests } = await import('../src/upstream/device-token.ts')
+  const { fetchClientTempKey } = await import('../src/upstream/three-d.ts')
+  const { normalizeVideoInputForModel, defaultImageModelForRealm } = await import('../src/upstream/media.ts')
+
+  // 1. 3D 签发临时云凭证必须带 X-Device-Token 与 X-Domain（防止 CN 首步裸 POST 触发 12153）
+  resetDeviceTokenStateForTests()
+  pushDeviceToken('v3:test-cn-device-tok-3d', { realm: 'cn', source: 'push' })
+  try {
+    let keyHeaders: Headers | undefined
+    await fetchClientTempKey(
+      { uid: 'cn-3d-1', accessToken: 'oauth_tok_cn', realm: 'cn', enterpriseId: 'ent-1' },
+      {} as Env,
+      {
+        fetchImpl: async (_url, init) => {
+          keyHeaders = new Headers(init?.headers)
+          return Response.json({ code: 0, data: { key: 'ck_t_mock_key', expires_at: Math.floor(Date.now() / 1000) + 900 } })
+        },
+      },
+    )
+    assert.equal(keyHeaders?.get('x-device-token'), 'v3:test-cn-device-tok-3d')
+    assert.equal(keyHeaders?.get('x-domain'), 'www.workbuddy.cn')
+    assert.equal(keyHeaders?.get('x-enterprise-id'), 'ent-1')
+    assert.equal(keyHeaders?.get('x-tenant-id'), 'ent-1')
+  } finally {
+    resetDeviceTokenStateForTests()
+  }
+
+  // 2. 视频参数按模型归一化（避免跨模型/自动路由触发互斥拒单）
+  const mm = normalizeVideoInputForModel('minimax-video-h3', {
+    seconds: 3,
+    aspectRatio: 'adaptive',
+    resolution: '1080P',
+    enableAudio: false,
+  })
+  assert.equal(mm.seconds, 4)
+  assert.equal(mm.aspectRatio, 'adaptive')
+  assert.equal(mm.resolution, '2K')
+  assert.equal(mm.enableAudio, undefined, 'minimax-video-h3 always-on 不发 enable_audio: false')
+
+  const kl = normalizeVideoInputForModel('kling-video-v3', {
+    seconds: 5,
+    aspectRatio: 'adaptive',
+    resolution: '768P',
+    enableAudio: false,
+  })
+  assert.equal(kl.seconds, 5)
+  assert.equal(kl.aspectRatio, '16:9')
+  assert.equal(kl.resolution, '720P')
+  assert.equal(kl.enableAudio, false)
+
+  const px = normalizeVideoInputForModel('pixverse-video-v7', {
+    seconds: 2,
+    aspectRatio: 'adaptive',
+    resolution: '2K',
+  })
+  assert.equal(px.seconds, 4)
+  assert.equal(px.aspectRatio, '16:9')
+  assert.equal(px.resolution, '1080P')
+
+  // 3. CN 默认文生图模型为 hunyuan-image-v3.0-art
+  assert.equal(defaultImageModelForRealm('cn', false), 'hunyuan-image-v3.0-art')
+  assert.equal(defaultImageModelForRealm('cn', true), 'hunyuan-image-alpha-edit')
+
+  // 4. 显式 realm 与专属模型冲突必须返回 400（不得静默跨域），且 CN 视频携带会话头族
+  const env = createFakeEnv({
+    cn: {
+      accounts: [makeAccount('cn-1', { realm: 'cn', provider: 'buddy', credits: 100 })],
+      credentials: new Map([['cn-1', makeCred('cn-1', 'tok_cn1', 'cn', 'buddy')]]),
+      logs: [], usages: [], failures: [], successes: [], putCalls: [],
+    },
+    global: {
+      accounts: [makeAccount('gl-1', { credits: 100 })],
+      credentials: new Map([['gl-1', makeCred('gl-1', 'tok_gl1')]]),
+      logs: [], usages: [], failures: [], successes: [], putCalls: [],
+    },
+  })
+
+  const conflictVid = await handleVideoGenerations(
+    new Request('https://gw/v1/videos/generations?realm=cn', {
+      method: 'POST',
+      body: JSON.stringify({ prompt: '测试', model: 'pixverse-video-v7' }),
+    }),
+    env,
+  )
+  assert.equal(conflictVid.status, 400)
+
+  const conflictImg = await handleImageGenerations(
+    new Request('https://gw/v1/images/generations?realm=cn', {
+      method: 'POST',
+      body: JSON.stringify({ prompt: '测试', model: 'hy-image-3.5' }),
+    }),
+    env,
+  )
+  assert.equal(conflictImg.status, 400)
+
+  // 5. CN hunyuan-image-v3.0-art 改图自动映射为 hunyuan-image-alpha-edit + 过滤 quality/style + revise 包装
+  let imgBody: Record<string, unknown> | undefined
+  let vidHeaders: Headers | undefined
+  let queryHeaders: Headers | undefined
+  const origFetch = globalThis.fetch
+  globalThis.fetch = async (input, init) => {
+    const u = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+    if (u.endsWith('/v2/images/edits')) {
+      imgBody = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>
+      return Response.json({ code: 0, data: { created: 1, data: [{ url: 'https://a.myqcloud.com/i.png' }], usage: { credit: 1 } } })
+    }
+    if (u.endsWith('/v2/videos/generations')) {
+      vidHeaders = new Headers(init?.headers)
+      return Response.json({ code: 0, data: { id: 'cn-sess-vid', status: 'queued' } })
+    }
+    if (u.endsWith('/v2/videos/tasks')) {
+      queryHeaders = new Headers(init?.headers)
+      return Response.json({ code: 0, data: { id: 'cn-sess-vid', status: 'completed', data: [{ url: 'https://a.myqcloud.com/v.mp4' }] } })
+    }
+    return new Response('nope', { status: 404 })
+  }
+  try {
+    mediaTaskLedger.clear()
+    const editRes = await handleImageEdits(
+      new Request('https://gw/v1/images/edits?realm=cn', {
+        method: 'POST',
+        body: JSON.stringify({
+          prompt: '改色',
+          image: ['data:image/png;base64,iVBORw0KGgo='],
+          model: 'hunyuan-image-v3.0-art',
+          quality: 'high',
+          style: 'vivid',
+          revise: true,
+        }),
+      }),
+      env,
+    )
+    assert.equal(editRes.status, 200)
+    assert.equal(imgBody?.model, 'hunyuan-image-alpha-edit')
+    assert.equal('quality' in (imgBody ?? {}), false)
+    assert.equal('style' in (imgBody ?? {}), false)
+    assert.deepEqual(imgBody?.revise, { value: true })
+
+    const vRes = await handleVideoGenerations(
+      new Request('https://gw/v1/videos/generations?realm=cn', {
+        method: 'POST',
+        body: JSON.stringify({ prompt: '海浪', model: 'minimax-video-h3' }),
+      }),
+      env,
+    )
+    assert.equal(vRes.status, 200)
+    assert.ok(vidHeaders?.get('x-conversation-id'))
+    assert.equal(vidHeaders?.get('x-request-id'), vidHeaders?.get('x-conversation-message-id'))
+    assert.equal(vidHeaders?.get('x-agent-intent'), 'craft')
+    assert.equal(vidHeaders?.get('x-codebuddy-request'), null)
+    assert.equal(vidHeaders?.get('x-no-enterprise-id'), null)
+
+    const qRes = await handleVideoTasks(
+      new Request('https://gw/v1/videos/tasks?realm=cn', {
+        method: 'POST',
+        body: JSON.stringify({ task_id: 'cn-sess-vid' }),
+      }),
+      env,
+    )
+    assert.equal(qRes.status, 200)
+    assert.equal(queryHeaders?.get('x-conversation-id'), vidHeaders?.get('x-conversation-id'))
+  } finally {
+    globalThis.fetch = origFetch
+    mediaTaskLedger.clear()
+  }
+})
+
+test('v2.4.6 回归：wait=true 自动风控跨引擎回退 + 子密钥 allowedRealms 分片隔离 + search_fetch 返回 realm', async () => {
+  mediaTaskLedger.clear()
+  const env = createFakeEnv({
+    global: {
+      accounts: [makeAccount('gl-1', { credits: 100 }), makeAccount('gl-2', { credits: 95 })],
+      credentials: new Map([
+        ['gl-1', makeCred('gl-1', 'tok_gl1')],
+        ['gl-2', makeCred('gl-2', 'tok_gl2')],
+      ]),
+      logs: [], usages: [], failures: [], successes: [], putCalls: [],
+    },
+    cn: {
+      accounts: [makeAccount('cn-1', { realm: 'cn', provider: 'buddy', credits: 100 })],
+      credentials: new Map([['cn-1', makeCred('cn-1', 'tok_cn1', 'cn', 'buddy')]]),
+      logs: [], usages: [], failures: [], successes: [], putCalls: [],
+    },
+  })
+
+  const submittedModels: string[] = []
+  const origFetch = globalThis.fetch
+  globalThis.fetch = async (input, init) => {
+    const u = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+    if (u.endsWith('/v2/videos/generations')) {
+      const b = JSON.parse(String(init?.body ?? '{}')) as { model?: string }
+      submittedModels.push(b.model ?? '')
+      const id = submittedModels.length === 1 ? 'kling-risk-1' : 'minimax-ok-2'
+      return Response.json({ code: 0, data: { id, status: 'queued' } })
+    }
+    if (u.endsWith('/v2/videos/tasks')) {
+      const b = JSON.parse(String(init?.body ?? '{}')) as { task_id?: string }
+      if (b.task_id === 'kling-risk-1') {
+        return Response.json({ code: 0, data: { id: 'kling-risk-1', status: 'failed', error: { message: 'Failure to pass the risk control system' } } })
+      }
+      return Response.json({ code: 0, data: { id: 'minimax-ok-2', status: 'completed', data: [{ url: 'https://a.myqcloud.com/ok.mp4' }], usage: { credit: 18 } } })
+    }
+    if (u.endsWith('/agenttool/v1/search')) {
+      return Response.json({ query: 'hi', results: [{ title: 'T', url: 'https://example.com', snippet: 'S' }] })
+    }
+    if (u.endsWith('/agenttool/v1/webfetch')) {
+      return Response.json({ url: 'https://example.com', title: 'T', content: 'C' })
+    }
+    return new Response('nope', { status: 404 })
+  }
+  try {
+    const out = await runMediaVideoSubmit(
+      env,
+      { prompt: '测试风控自动换引擎', wait: true, timeoutSeconds: 60 },
+      { ledger: mediaTaskLedger, pollIntervalMs: 10 },
+    )
+    assert.deepEqual(submittedModels, ['kling-video-v3', 'minimax-video-h3'])
+    assert.equal(out.completedTask?.status, 'completed')
+    assert.equal(out.model, 'minimax-video-h3')
+
+    // allowedRealms 仅放行 cn 时打 global 必须 403
+    const deniedSearch = await handleSearch(
+      new Request('https://gw/v1/search?realm=global', {
+        method: 'POST',
+        body: JSON.stringify({ query: 'hi' }),
+      }),
+      env,
+      undefined,
+      { allowedRealms: new Set(['cn']) },
+    )
+    assert.equal(deniedSearch.status, 403)
+
+    const denied3d = await handleThreeDGenerations(
+      new Request('https://gw/v1/3d/generations?realm=global', {
+        method: 'POST',
+        body: JSON.stringify({ prompt: 'a sword' }),
+      }),
+      env,
+      undefined,
+      { allowedRealms: new Set(['cn']) },
+    )
+    assert.equal(denied3d.status, 403)
+
+    // handleSearchFetch 响应必须带 realm
+    const sfRes = await handleSearchFetch(
+      new Request('https://gw/v1/tools/search_fetch?realm=global', {
+        method: 'POST',
+        body: JSON.stringify({ query: 'hi' }),
+      }),
+      env,
+    )
+    assert.equal(sfRes.status, 200)
+    const sfBody = (await sfRes.json()) as { realm?: string }
+    assert.equal(sfBody.realm, 'global')
+  } finally {
+    globalThis.fetch = origFetch
+    mediaTaskLedger.clear()
+  }
+})
+
+test('v2.4.6 红队 P1 回归：备选引擎提交成功后轮询抛错不得再提交第 3 引擎或吞掉错位状态', async () => {
+  mediaTaskLedger.clear()
+  const env = createFakeEnv({
+    global: {
+      accounts: [makeAccount('gl-1', { credits: 100 })],
+      credentials: new Map([['gl-1', makeCred('gl-1', 'tok_gl1')]]),
+      logs: [], usages: [], failures: [], successes: [], putCalls: [],
+    },
+  })
+  const submittedModels: string[] = []
+  const origFetch = globalThis.fetch
+  globalThis.fetch = async (input, init) => {
+    const u = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+    if (u.endsWith('/v2/videos/generations')) {
+      const b = JSON.parse(String(init?.body ?? '{}')) as { model?: string }
+      submittedModels.push(b.model ?? '')
+      return Response.json({ code: 0, data: { id: `task-${submittedModels.length}`, status: 'queued' } })
+    }
+    if (u.endsWith('/v2/videos/tasks')) {
+      const b = JSON.parse(String(init?.body ?? '{}')) as { task_id?: string }
+      if (b.task_id === 'task-1') {
+        return Response.json({ code: 0, data: { id: 'task-1', status: 'failed', error: { message: 'Failure to pass the risk control system' } } })
+      }
+      return new Response('upstream boom', { status: 500 })
+    }
+    return new Response('nope', { status: 404 })
+  }
+  try {
+    await assert.rejects(
+      () => runMediaVideoSubmit(env, { prompt: '测试轮询抛错止损', wait: true, timeoutSeconds: 60 }, { ledger: mediaTaskLedger, pollIntervalMs: 10 }),
+      /500|upstream boom/,
+    )
+    assert.deepEqual(submittedModels, ['kling-video-v3', 'minimax-video-h3'], '轮询抛错绝不能再提交第 3 个备选引擎 pixverse-video-v7')
   } finally {
     globalThis.fetch = origFetch
     mediaTaskLedger.clear()

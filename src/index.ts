@@ -6674,66 +6674,80 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
   }
 
   if (path === '/v1/search' && request.method === 'POST') {
-    const denied = checkMediaSubkeyModel(subkeyRecord, ['wb-search', 'workbuddy/wb-search', 'buddy/wb-search'])
+    const denied = checkMediaSubkeyModel(subkeyRecord, ['wb-search', 'workbuddy/wb-search', 'buddy/wb-search', 'global:wb-search', 'cn:wb-search'])
     if (denied !== undefined) return denied
-    return await handleSearch(request, env, ctx)
+    const allowedRealms = allowedMediaRealmsForSubkey(subkeyRecord, ['wb-search'])
+    return await handleSearch(request, env, ctx, allowedRealms === undefined ? undefined : { allowedRealms })
   }
 
   if (path === '/v1/fetch' && request.method === 'POST') {
-    const denied = checkMediaSubkeyModel(subkeyRecord, ['wb-fetch', 'workbuddy/wb-fetch', 'buddy/wb-fetch'])
+    const denied = checkMediaSubkeyModel(subkeyRecord, ['wb-fetch', 'workbuddy/wb-fetch', 'buddy/wb-fetch', 'global:wb-fetch', 'cn:wb-fetch'])
     if (denied !== undefined) return denied
-    return await handleFetch(request, env, ctx)
+    const allowedRealms = allowedMediaRealmsForSubkey(subkeyRecord, ['wb-fetch'])
+    return await handleFetch(request, env, ctx, allowedRealms === undefined ? undefined : { allowedRealms })
   }
 
   // ── 网页工具网关（与 /v1/search、/v1/fetch 同后端，只是换成 tools 命名） ──
   if (path === '/v1/tools/search' && request.method === 'POST') {
-    const denied = checkMediaSubkeyModel(subkeyRecord, ['wb-search', 'workbuddy/wb-search', 'buddy/wb-search'])
+    const denied = checkMediaSubkeyModel(subkeyRecord, ['wb-search', 'workbuddy/wb-search', 'buddy/wb-search', 'global:wb-search', 'cn:wb-search'])
     if (denied !== undefined) return denied
-    return await handleSearch(request, env, ctx)
+    const allowedRealms = allowedMediaRealmsForSubkey(subkeyRecord, ['wb-search'])
+    return await handleSearch(request, env, ctx, allowedRealms === undefined ? undefined : { allowedRealms })
   }
   if (path === '/v1/tools/fetch' && request.method === 'POST') {
-    const denied = checkMediaSubkeyModel(subkeyRecord, ['wb-fetch', 'workbuddy/wb-fetch', 'buddy/wb-fetch'])
+    const denied = checkMediaSubkeyModel(subkeyRecord, ['wb-fetch', 'workbuddy/wb-fetch', 'buddy/wb-fetch', 'global:wb-fetch', 'cn:wb-fetch'])
     if (denied !== undefined) return denied
-    return await handleFetch(request, env, ctx)
+    const allowedRealms = allowedMediaRealmsForSubkey(subkeyRecord, ['wb-fetch'])
+    return await handleFetch(request, env, ctx, allowedRealms === undefined ? undefined : { allowedRealms })
   }
   if ((path === '/v1/tools/search_fetch' || path === '/v1/tools/search-fetch') && request.method === 'POST') {
     const combinedDenied = checkMediaSubkeyModel(subkeyRecord, [
       'wb-search-fetch',
       'workbuddy/wb-search-fetch',
       'buddy/wb-search-fetch',
+      'global:wb-search-fetch',
+      'cn:wb-search-fetch',
     ])
+    let allowedRealms: Set<'cn' | 'global'> | undefined
     if (combinedDenied !== undefined) {
       // 未放行组合模型时，同时具备 wb-search 与 wb-fetch 两个独立权限也允许调用
-      const searchDenied = checkMediaSubkeyModel(subkeyRecord, ['wb-search', 'workbuddy/wb-search', 'buddy/wb-search'])
-      const fetchDenied = checkMediaSubkeyModel(subkeyRecord, ['wb-fetch', 'workbuddy/wb-fetch', 'buddy/wb-fetch'])
+      const searchDenied = checkMediaSubkeyModel(subkeyRecord, ['wb-search', 'workbuddy/wb-search', 'buddy/wb-search', 'global:wb-search', 'cn:wb-search'])
+      const fetchDenied = checkMediaSubkeyModel(subkeyRecord, ['wb-fetch', 'workbuddy/wb-fetch', 'buddy/wb-fetch', 'global:wb-fetch', 'cn:wb-fetch'])
       if (searchDenied !== undefined) return searchDenied
       if (fetchDenied !== undefined) return fetchDenied
+      const sRealms = allowedMediaRealmsForSubkey(subkeyRecord, ['wb-search'])
+      const fRealms = allowedMediaRealmsForSubkey(subkeyRecord, ['wb-fetch'])
+      if (sRealms !== undefined && fRealms !== undefined) {
+        allowedRealms = new Set([...sRealms].filter((r) => fRealms.has(r)))
+      } else {
+        allowedRealms = sRealms ?? fRealms
+      }
+    } else {
+      allowedRealms = allowedMediaRealmsForSubkey(subkeyRecord, ['wb-search-fetch'])
     }
-    return await handleSearchFetch(request, env, ctx)
+    return await handleSearchFetch(request, env, ctx, allowedRealms === undefined ? undefined : { allowedRealms })
   }
 
   // ── OpenAI 兼容语音（TTS / ASR） ──
   if (path === '/v1/audio/speech' && request.method === 'POST') {
+    const ttsIds = ['tts', 'hunyuan-tts-2.5', 'tts-1']
     const denied = checkMediaSubkeyModel(subkeyRecord, [
-      'tts',
-      'hunyuan-tts-2.5',
-      'workbuddy/hunyuan-tts-2.5',
-      'buddy/hunyuan-tts-2.5',
-      'tts-1',
+      ...ttsIds,
+      ...ttsIds.flatMap((id) => [`workbuddy/${id}`, `buddy/${id}`, `global:${id}`, `cn:${id}`]),
     ])
     if (denied !== undefined) return denied
-    return await handleAudioSpeech(request, env, ctx)
+    const allowedRealms = allowedMediaRealmsForSubkey(subkeyRecord, ttsIds)
+    return await handleAudioSpeech(request, env, ctx, allowedRealms === undefined ? undefined : { allowedRealms })
   }
   if (path === '/v1/audio/transcriptions' && request.method === 'POST') {
+    const asrIds = ['asr', 'hunyuan-asr', 'whisper-1']
     const denied = checkMediaSubkeyModel(subkeyRecord, [
-      'asr',
-      'hunyuan-asr',
-      'workbuddy/hunyuan-asr',
-      'buddy/hunyuan-asr',
-      'whisper-1',
+      ...asrIds,
+      ...asrIds.flatMap((id) => [`workbuddy/${id}`, `buddy/${id}`, `global:${id}`, `cn:${id}`]),
     ])
     if (denied !== undefined) return denied
-    return await handleAudioTranscriptions(request, env, ctx)
+    const allowedRealms = allowedMediaRealmsForSubkey(subkeyRecord, asrIds)
+    return await handleAudioTranscriptions(request, env, ctx, allowedRealms === undefined ? undefined : { allowedRealms })
   }
 
   if ((path === '/v1/videos/generations' || path === '/v1/videos') && request.method === 'POST') {
@@ -6764,15 +6778,15 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
 
   if (path === '/v1/3d/generations' && request.method === 'POST') {
     const reqModel = subkeyRecord !== undefined && subkeyRecord.limits.models.length > 0 ? await peekOptionalModel(request) : ''
-    const candidates = [
-      'hy-3d',
-      'workbuddy/hy-3d',
-      'buddy/hy-3d',
-      ...(reqModel === '3.0' || reqModel === '3.1' ? [`hy-3d-${reqModel}`] : []),
-    ]
+    const baseIds = ['hy-3d', ...(reqModel === '3.0' || reqModel === '3.1' ? [`hy-3d-${reqModel}`] : [])]
+    const candidates = baseIds.flatMap((id) => [id, `workbuddy/${id}`, `buddy/${id}`, `global:${id}`, `cn:${id}`])
     const denied = checkMediaSubkeyModel(subkeyRecord, candidates)
     if (denied !== undefined) return denied
-    return await handleThreeDGenerations(request, env, ctx, subkeyRecord?.id ? { subkeyId: subkeyRecord.id } : undefined)
+    const allowedRealms = allowedMediaRealmsForSubkey(subkeyRecord, baseIds)
+    return await handleThreeDGenerations(request, env, ctx, {
+      ...(subkeyRecord?.id ? { subkeyId: subkeyRecord.id } : {}),
+      ...(allowedRealms !== undefined ? { allowedRealms } : {}),
+    })
   }
 
   if (path === '/v1/3d/tasks' && request.method === 'POST') {
@@ -7173,6 +7187,35 @@ function scopedMediaCandidates(realm: 'cn' | 'global', rawModel: string): string
   return realm === 'cn'
     ? [`buddy/${bare}`, `cn:${bare}`]
     : [`workbuddy/${bare}`, `global:${bare}`]
+}
+
+/**
+ * 解析受限子密钥在某类媒体/工具能力上被允许访问的 realm 集合：
+ * - 无子密钥或 `models` 为空：返回 `undefined`（表示不限制）；
+ * - 命中无前缀裸能力名（如 `hy-3d` / `wb-search`）：双域均允许；
+ * - 仅命中带前缀规则（如 `buddy/hy-3d` 或 `cn:wb-search`）：仅返回对应分片，阻断跨分片调用。
+ */
+function allowedMediaRealmsForSubkey(
+  record: ApiKeyRecord | undefined,
+  baseIds: readonly string[],
+): Set<'cn' | 'global'> | undefined {
+  if (record === undefined || record.limits.models.length === 0) return undefined
+  const rules = record.limits.models
+  const allowed = new Set<'cn' | 'global'>()
+  for (const id of baseIds) {
+    if (modelAllowed(id, rules)) {
+      allowed.add('cn')
+      allowed.add('global')
+      return allowed
+    }
+    if (modelAllowed(`buddy/${id}`, rules) || modelAllowed(`cn:${id}`, rules)) {
+      allowed.add('cn')
+    }
+    if (modelAllowed(`workbuddy/${id}`, rules) || modelAllowed(`global:${id}`, rules)) {
+      allowed.add('global')
+    }
+  }
+  return allowed
 }
 
 const ALL_KNOWN_VIDEO_MODELS: readonly string[] = [

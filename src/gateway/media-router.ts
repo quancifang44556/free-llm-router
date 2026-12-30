@@ -156,6 +156,8 @@ export interface TaskOwnership {
   model: string
   /** 提交该任务的子密钥 ID（主密钥为空，用于防止跨子密钥越权查询任务产物）。 */
   subkeyId?: string
+  /** 视频任务所属会话 ID（供轮询沿用同一 X-Conversation-ID 保持官方客户端链路一致）。 */
+  conversationId?: string
   createdAt: number
   lastAccessedAt: number
   /** 任务终态积分是否已结算记账（幂等锁，确保同一任务最多记账一次）。 */
@@ -255,6 +257,7 @@ export class MediaTaskLedger {
     providerId: string
     model: string
     subkeyId?: string
+    conversationId?: string
     now?: number
     billed?: boolean
     credit?: number
@@ -263,6 +266,7 @@ export class MediaTaskLedger {
     const key = this.keyOf(input.kind, input.taskId)
     const existing = this.entries.get(key)
     const subkeyId = input.subkeyId ?? existing?.subkeyId
+    const conversationId = input.conversationId ?? existing?.conversationId
     const record: TaskOwnership = {
       kind: input.kind,
       taskId: input.taskId,
@@ -271,6 +275,7 @@ export class MediaTaskLedger {
       providerId: input.providerId,
       model: input.model || existing?.model || '',
       ...(subkeyId !== undefined && subkeyId !== '' ? { subkeyId } : {}),
+      ...(conversationId !== undefined && conversationId !== '' ? { conversationId } : {}),
       createdAt: existing?.createdAt ?? now,
       lastAccessedAt: now,
       billed: existing?.billed === true || input.billed === true,
@@ -710,6 +715,7 @@ export type RefreshFn = (
 /** 单次媒体调用预估成本（只用于选号时把明显不够的号排后，不用于报价）。 */
 export const MEDIA_IMAGE_MIN_CREDITS_CN = 6
 export const MEDIA_IMAGE_MIN_CREDITS_GLOBAL = 0.3
+export const MEDIA_VIDEO_MIN_CREDITS = 15
 
 /** 最近被媒体请求选中的账号（按 isolate 内存记录，用于并发时摊开，避免全打同一个号）。 */
 const recentMediaPicks = new Map<string, number>()
@@ -1096,8 +1102,17 @@ export async function resolveImageTarget(
   edit: boolean,
 ): Promise<ResolvedImageTarget> {
   const parsed = parseImageModelPrefix(requestedModel ?? '')
-  const explicit = requestedRealm === 'cn' || requestedRealm === 'global' ? requestedRealm : undefined
+  const explicit = normalizeExplicitRealm(requestedRealm)
   const known = imageModelRealm(parsed.model)
+  // 当调用方显式指定 realm 时，严禁被专属模型静默改写到另一分片
+  if (explicit !== undefined) {
+    const lockedRealm = parsed.realm ?? known
+    if (lockedRealm !== undefined && lockedRealm !== explicit) {
+      throw new ImageRequestError(
+        `模型「${parsed.model}」仅支持${lockedRealm === 'cn' ? '国内版' : '国际版'}线路，与当前指定的 realm=${explicit} 冲突`,
+      )
+    }
+  }
   let realm: ImageRealm
   if (parsed.realm !== undefined) realm = parsed.realm
   else if (known !== undefined) realm = known
@@ -1107,8 +1122,8 @@ export async function resolveImageTarget(
   let model = parsed.model
   if (model === '') {
     model = defaultImageModelForRealm(realm, edit)
-  } else if (edit && realm === 'cn' && model === CN_IMAGE_MODEL) {
-    // 国内版改图模型与文生图模型不同；客户端只选 hunyuan-image-alpha 时自动映射。
+  } else if (edit && realm === 'cn' && (model === CN_IMAGE_MODEL || model === CN_IMAGE_V3_MODEL)) {
+    // 国内版改图模型与文生图模型不同；客户端选 hunyuan-image-alpha 或 hunyuan-image-v3.0-art 时自动映射。
     model = CN_IMAGE_EDIT_MODEL
   }
   return {
@@ -1424,6 +1439,14 @@ export async function resolveVideoTargets(
   const parsed = parseVideoModelPrefix(requestedModel ?? '')
   const explicit = normalizeExplicitRealm(explicitRealm)
   const known = videoModelRealm(parsed.model)
+  if (explicit !== undefined) {
+    const lockedRealm = parsed.realm ?? known
+    if (lockedRealm !== undefined && lockedRealm !== explicit) {
+      throw new ImageRequestError(
+        `视频模型「${parsed.model}」仅支持${lockedRealm === 'cn' ? '国内版' : '国际版'}线路，与当前指定的 realm=${explicit} 冲突`,
+      )
+    }
+  }
   let realm: MediaRealm
   let targets: RealmTarget[]
   if (parsed.realm !== undefined) {
@@ -1593,6 +1616,10 @@ export async function runMediaImageEdit(
   }
 }
 
+function isVideoRiskControlFailure(task: VideoTaskResult | undefined): boolean {
+  return task?.status === 'failed' && /risk control|moderation|content policy|safety system/i.test(task.error ?? '')
+}
+
 export async function runMediaVideoSubmit(
   env: Env,
   input: {
@@ -1640,6 +1667,7 @@ export async function runMediaVideoSubmit(
   const modelName = resolved.bareModel || defaultVideoModelForRealm(effectiveDefaultRealm)
   const ledger = hooks.ledger ?? mediaTaskLedger
   const primaryPool = env.ACCOUNT_POOL.get(env.ACCOUNT_POOL.idFromName(effectiveDefaultRealm))
+  const conversationId = crypto.randomUUID()
   let lastAccount: SelectedMediaAccount | undefined
 
   let submitted: VideoSubmitResult
@@ -1656,6 +1684,7 @@ export async function runMediaVideoSubmit(
             uid: acc.uid,
             accessToken: acc.credential.accessToken,
             realm: acc.realm,
+            conversationId,
             ...(enterpriseId ? { enterpriseId } : {}),
             ...(hooks.signal ? { signal: hooks.signal } : {}),
           },
@@ -1665,6 +1694,8 @@ export async function runMediaVideoSubmit(
       },
       {
         requireCredits: true,
+        minCredits: MEDIA_VIDEO_MIN_CREDITS,
+        spread: true,
         modelForStats: modelName,
         treat4xxAsBadRequest: true,
         onAttempt: (acc) => {
@@ -1693,7 +1724,7 @@ export async function runMediaVideoSubmit(
     throw error
   }
 
-  const effectiveModel = resolved.bareModel || defaultVideoModelForRealm(account.realm)
+  let effectiveModel = resolved.bareModel || defaultVideoModelForRealm(account.realm)
   ledger.register({
     kind: 'video',
     taskId: submitted.taskId,
@@ -1701,6 +1732,7 @@ export async function runMediaVideoSubmit(
     realm: account.realm,
     providerId: account.providerId,
     model: effectiveModel,
+    conversationId,
     ...(hooks.subkeyId ? { subkeyId: hooks.subkeyId } : {}),
   })
 
@@ -1726,29 +1758,111 @@ export async function runMediaVideoSubmit(
   const deadline = Date.now() + timeoutSec * 1000
   const pollInterval = hooks.pollIntervalMs ?? DEFAULT_TASK_POLL_INTERVAL_MS
 
-  // 首轮轮询前短延迟，避免刚建任务 0ms 立即打上游查状态
-  const firstDelay = hooks.pollIntervalMs !== undefined ? Math.min(1500, pollInterval) : 1500
-  if (firstDelay > 0 && Date.now() + firstDelay <= deadline) {
-    await sleepWithAbort(firstDelay, hooks.signal)
+  const pollUntilDone = async (taskId: string): Promise<VideoTaskResult | undefined> => {
+    const firstDelay = hooks.pollIntervalMs !== undefined ? Math.min(1500, pollInterval) : 1500
+    if (firstDelay > 0 && Date.now() + firstDelay <= deadline) {
+      await sleepWithAbort(firstDelay, hooks.signal)
+    }
+    let current: VideoTaskResult | undefined
+    while (Date.now() < deadline) {
+      if (hooks.signal?.aborted) {
+        throw hooks.signal.reason ?? new DOMException('The operation was aborted.', 'AbortError')
+      }
+      const queried = await runMediaVideoQuery(env, taskId, {
+        ...hooks,
+        ledger,
+        // 轮询子步由外层合并或按完成结算，不在每次中间轮询刷屏重复 usage
+        skipAuditLog: true,
+      })
+      current = queried.task
+      if (current.status === 'completed' || current.status === 'failed') {
+        break
+      }
+      if (Date.now() + pollInterval > deadline) break
+      await sleepWithAbort(pollInterval, hooks.signal)
+    }
+    return current
   }
 
-  let latestTask: VideoTaskResult | undefined
-  while (Date.now() < deadline) {
-    if (hooks.signal?.aborted) {
-      throw hooks.signal.reason ?? new DOMException('The operation was aborted.', 'AbortError')
+  let latestTask = await pollUntilDone(submitted.taskId)
+
+  // wait=true 且调用方未锁定模型时，若首引擎（如可灵 v3）因内容风控拒绝（失败不扣积分），自动回退其他候选视频引擎重试
+  if (resolved.bareModel === '' && isVideoRiskControlFailure(latestTask)) {
+    const hasGlobal = targets.some((t) => t.realm === 'global')
+    const fallbackChain: Array<{ model: string; targetRealms: RealmTarget[] }> = []
+    if (effectiveModel !== CN_VIDEO_MODEL) {
+      fallbackChain.push({ model: CN_VIDEO_MODEL, targetRealms: targets })
     }
-    const queried = await runMediaVideoQuery(env, submitted.taskId, {
-      ...hooks,
-      ledger,
-      // 轮询子步由外层合并或按完成结算，不在每次中间轮询刷屏重复 usage
-      skipAuditLog: true,
-    })
-    latestTask = queried.task
-    if (latestTask.status === 'completed' || latestTask.status === 'failed') {
-      break
+    if (hasGlobal && effectiveModel !== 'pixverse-video-v7') {
+      fallbackChain.push({
+        model: 'pixverse-video-v7',
+        targetRealms: targets.filter((t) => t.realm === 'global'),
+      })
     }
-    if (Date.now() + pollInterval > deadline) break
-    await sleepWithAbort(pollInterval, hooks.signal)
+    for (const fb of fallbackChain) {
+      if (hooks.signal?.aborted) {
+        throw hooks.signal.reason ?? new DOMException('The operation was aborted.', 'AbortError')
+      }
+      if (Date.now() + 15_000 >= deadline) break
+      const allowedTargets = hooks.modelGuard === undefined
+        ? fb.targetRealms
+        : fb.targetRealms.filter((t) => hooks.modelGuard!(t.realm, fb.model) === undefined)
+      if (allowedTargets.length === 0) continue
+
+      const fbConvId = crypto.randomUUID()
+      let fbRes: FailoverSuccess<VideoSubmitResult>
+      try {
+        fbRes = await executeMediaWithFailover(
+          env,
+          allowedTargets,
+          (acc) => {
+            const enterpriseId = acc.credential.extras?.enterpriseId || acc.credential.extras?.enterprise_id
+            return submitVideo(
+              {
+                uid: acc.uid,
+                accessToken: acc.credential.accessToken,
+                realm: acc.realm,
+                conversationId: fbConvId,
+                ...(enterpriseId ? { enterpriseId } : {}),
+                ...(hooks.signal ? { signal: hooks.signal } : {}),
+              },
+              env,
+              { ...input, model: fb.model },
+            )
+          },
+          {
+            requireCredits: true,
+            minCredits: MEDIA_VIDEO_MIN_CREDITS,
+            spread: true,
+            modelForStats: fb.model,
+            treat4xxAsBadRequest: true,
+            refreshImpl: hooks.refreshImpl,
+            ctx: hooks.ctx,
+          },
+        )
+      } catch (submitErr) {
+        if (hooks.signal?.aborted) throw submitErr
+        // 仅在备选引擎建任务失败（未建任务、未扣分）时继续尝试下一个备选引擎
+        continue
+      }
+
+      // 备选引擎一旦建任务成功，立即锁定归属与审计目标；后续轮询异常直接抛出，绝不吞错重复提交下一引擎
+      submitted = fbRes.value
+      account = fbRes.account
+      effectiveModel = fb.model
+      ledger.register({
+        kind: 'video',
+        taskId: submitted.taskId,
+        uid: account.uid,
+        realm: account.realm,
+        providerId: account.providerId,
+        model: effectiveModel,
+        conversationId: fbConvId,
+        ...(hooks.subkeyId ? { subkeyId: hooks.subkeyId } : {}),
+      })
+      latestTask = await pollUntilDone(submitted.taskId)
+      if (!isVideoRiskControlFailure(latestTask)) break
+    }
   }
 
   const billedInQuery = latestTask?.status === 'completed' && (latestTask.credit ?? 0) > 0
@@ -1801,6 +1915,7 @@ export async function runMediaVideoQuery(
         uid: acc.uid,
         accessToken: acc.credential.accessToken,
         realm: acc.realm,
+        ...(owner?.conversationId ? { conversationId: owner.conversationId } : {}),
         ...(enterpriseId ? { enterpriseId } : {}),
         ...(hooks.signal ? { signal: hooks.signal } : {}),
       },
@@ -2526,18 +2641,37 @@ function audioErrorResponse(error: unknown): Response {
   return mapMediaErrorToResponse(error)
 }
 
+export function filterTargetsByAllowedRealms(
+  targets: readonly RealmTarget[],
+  allowedRealms: ReadonlySet<MediaRealm> | undefined,
+): RealmTarget[] {
+  if (allowedRealms === undefined) return [...targets]
+  const filtered = targets.filter((t) => allowedRealms.has(t.realm))
+  if (filtered.length === 0) {
+    throw new MediaModelForbiddenError(
+      jsonError(403, '该 API Key 无权使用当前请求的线路', 'permission_error'),
+    )
+  }
+  return filtered
+}
+
 async function resolveRealmTargets(
   env: Env,
   url: URL,
   bodyRealm?: unknown,
   defaultPreferred?: MediaRealm,
+  allowedRealms?: ReadonlySet<MediaRealm>,
 ): Promise<RealmTarget[]> {
   const raw = url.searchParams.get('realm') ?? (typeof bodyRealm === 'string' ? bodyRealm : undefined)
   const explicit = normalizeExplicitRealm(raw)
-  if (explicit === 'cn') return [{ realm: 'cn', providerId: DEFAULT_PROVIDER }]
-  if (explicit === 'global') return [{ realm: 'global', providerId: WORKBUDDY_INTL.id }]
-  const preferred = defaultPreferred ?? ((await resolveDefaultMediaRealm(env)) === 'cn' ? 'cn' : 'global')
-  return buildDualRealmTargets(preferred)
+  let targets: RealmTarget[]
+  if (explicit === 'cn') targets = [{ realm: 'cn', providerId: DEFAULT_PROVIDER }]
+  else if (explicit === 'global') targets = [{ realm: 'global', providerId: WORKBUDDY_INTL.id }]
+  else {
+    const preferred = defaultPreferred ?? ((await resolveDefaultMediaRealm(env)) === 'cn' ? 'cn' : 'global')
+    targets = buildDualRealmTargets(preferred)
+  }
+  return filterTargetsByAllowedRealms(targets, allowedRealms)
 }
 
 /** `POST /v1/audio/speech`（OpenAI 兼容 TTS） */
@@ -2545,6 +2679,7 @@ export async function handleAudioSpeech(
   request: Request,
   env: Env,
   ctx?: ExecutionContext,
+  options?: { allowedRealms?: ReadonlySet<MediaRealm> },
 ): Promise<Response> {
   const parsed = await parseJsonObjectBody(request)
   if (!parsed.ok) return parsed.response
@@ -2566,7 +2701,12 @@ export async function handleAudioSpeech(
   }
 
   const url = new URL(request.url)
-  const targets = await resolveRealmTargets(env, url, body.realm, 'cn')
+  let targets: RealmTarget[]
+  try {
+    targets = await resolveRealmTargets(env, url, body.realm, 'cn', options?.allowedRealms)
+  } catch (error) {
+    return audioErrorResponse(error)
+  }
   try {
     const { pcm, realm } = await runMediaSpeech(
       env,
@@ -2593,6 +2733,7 @@ export async function handleAudioTranscriptions(
   request: Request,
   env: Env,
   ctx?: ExecutionContext,
+  options?: { allowedRealms?: ReadonlySet<MediaRealm> },
 ): Promise<Response> {
   const contentType = request.headers.get('content-type') ?? ''
   if (!contentType.toLowerCase().includes('multipart/form-data')) {
@@ -2617,7 +2758,12 @@ export async function handleAudioTranscriptions(
   }
 
   const url = new URL(request.url)
-  const targets = await resolveRealmTargets(env, url, part.realm, 'cn')
+  let targets: RealmTarget[]
+  try {
+    targets = await resolveRealmTargets(env, url, part.realm, 'cn', options?.allowedRealms)
+  } catch (error) {
+    return audioErrorResponse(error)
+  }
   try {
     const { text, realm } = await runMediaTranscribe(
       env,
@@ -2876,12 +3022,17 @@ export async function handleImageGenerations(
 
   const url = new URL(request.url)
   const requestedRealm = url.searchParams.get('realm') ?? (typeof body.realm === 'string' ? body.realm.trim() : undefined)
-  const target = await resolveImageTarget(
-    env,
-    normalizeExplicitRealm(requestedRealm),
-    typeof body.model === 'string' && body.model.trim() !== '' ? body.model.trim() : undefined,
-    false,
-  )
+  let target: ResolvedImageTarget
+  try {
+    target = await resolveImageTarget(
+      env,
+      normalizeExplicitRealm(requestedRealm),
+      typeof body.model === 'string' && body.model.trim() !== '' ? body.model.trim() : undefined,
+      false,
+    )
+  } catch (error) {
+    return mapMediaErrorToResponse(error)
+  }
   const guarded = options?.modelGuard?.(target.realm, target.model)
   if (guarded !== undefined) return guarded
 
@@ -2988,12 +3139,17 @@ export async function handleImageEdits(
 
   const url = new URL(request.url)
   const requestedRealm = url.searchParams.get('realm') ?? (typeof body.realm === 'string' ? body.realm.trim() : undefined)
-  const target = await resolveImageTarget(
-    env,
-    normalizeExplicitRealm(requestedRealm),
-    typeof body.model === 'string' && body.model.trim() !== '' ? body.model.trim() : undefined,
-    true,
-  )
+  let target: ResolvedImageTarget
+  try {
+    target = await resolveImageTarget(
+      env,
+      normalizeExplicitRealm(requestedRealm),
+      typeof body.model === 'string' && body.model.trim() !== '' ? body.model.trim() : undefined,
+      true,
+    )
+  } catch (error) {
+    return mapMediaErrorToResponse(error)
+  }
   const guarded = options?.modelGuard?.(target.realm, target.model)
   if (guarded !== undefined) return guarded
 
@@ -3220,7 +3376,7 @@ export async function handleThreeDGenerations(
   request: Request,
   env: Env,
   ctx?: ExecutionContext,
-  options?: { subkeyId?: string },
+  options?: { subkeyId?: string; allowedRealms?: ReadonlySet<MediaRealm> },
 ): Promise<Response> {
   const parsed = await parseJsonObjectBody(request, THREE_D_MAX_BODY_BYTES)
   if (!parsed.ok) return parsed.response
@@ -3241,11 +3397,26 @@ export async function handleThreeDGenerations(
     url.searchParams.get('realm') ?? (typeof body.realm === 'string' ? body.realm : undefined),
   )
   const preferredRealm = explicitRealm ?? await resolveDefaultMediaRealm(env)
+  let effectiveExplicitRealm: MediaRealm | undefined = explicitRealm
+  if (options?.allowedRealms !== undefined) {
+    if (explicitRealm !== undefined && !options.allowedRealms.has(explicitRealm)) {
+      return jsonError(403, '该 API Key 无权使用当前请求的 3D 线路', 'permission_error')
+    }
+    if (explicitRealm === undefined) {
+      const hasCn = options.allowedRealms.has('cn')
+      const hasGlobal = options.allowedRealms.has('global')
+      if (!hasCn && !hasGlobal) {
+        return jsonError(403, '该 API Key 无权使用任何 3D 线路', 'permission_error')
+      }
+      if (hasCn && !hasGlobal) effectiveExplicitRealm = 'cn'
+      else if (hasGlobal && !hasCn) effectiveExplicitRealm = 'global'
+    }
+  }
 
   try {
     const { state, realm, model, timedOutWaiting } = await runMediaThreeDSubmit(env, body, {
       preferredRealm,
-      explicitRealm,
+      explicitRealm: effectiveExplicitRealm,
       ctx,
       signal: request.signal,
       ...(options?.subkeyId ? { subkeyId: options.subkeyId } : {}),
@@ -3340,6 +3511,7 @@ export async function handleSearch(
   request: Request,
   env: Env,
   ctx?: ExecutionContext,
+  options?: { allowedRealms?: ReadonlySet<MediaRealm> },
 ): Promise<Response> {
   const parsed = await parseJsonObjectBody(request)
   if (!parsed.ok) return parsed.response
@@ -3353,9 +3525,8 @@ export async function handleSearch(
   const rerank = typeof body.rerank === 'boolean' ? body.rerank : true
 
   const url = new URL(request.url)
-  const targets = await resolveRealmTargets(env, url, body.realm)
-
   try {
+    const targets = await resolveRealmTargets(env, url, body.realm, undefined, options?.allowedRealms)
     const { result: r, realm } = await runMediaSearch(
       env,
       { query, count: maxResults, rerank },
@@ -3377,6 +3548,7 @@ export async function handleFetch(
   request: Request,
   env: Env,
   ctx?: ExecutionContext,
+  options?: { allowedRealms?: ReadonlySet<MediaRealm> },
 ): Promise<Response> {
   const parsed = await parseJsonObjectBody(request)
   if (!parsed.ok) return parsed.response
@@ -3389,9 +3561,8 @@ export async function handleFetch(
   const prompt = typeof body.prompt === 'string' && body.prompt.trim() !== '' ? body.prompt.trim() : undefined
 
   const url = new URL(request.url)
-  const targets = await resolveRealmTargets(env, url, body.realm)
-
   try {
+    const targets = await resolveRealmTargets(env, url, body.realm, undefined, options?.allowedRealms)
     const { result: r, realm } = await runMediaFetch(
       env,
       { url: target, ...(prompt === undefined ? {} : { prompt }) },
@@ -3408,6 +3579,7 @@ export async function handleSearchFetch(
   request: Request,
   env: Env,
   ctx?: ExecutionContext,
+  options?: { allowedRealms?: ReadonlySet<MediaRealm> },
 ): Promise<Response> {
   const parsed = await parseJsonObjectBody(request)
   if (!parsed.ok) return parsed.response
@@ -3422,9 +3594,8 @@ export async function handleSearchFetch(
   const prompt = typeof body.prompt === 'string' && body.prompt.trim() !== '' ? body.prompt.trim() : undefined
 
   const url = new URL(request.url)
-  const targets = await resolveRealmTargets(env, url, body.realm)
-
   try {
+    const targets = await resolveRealmTargets(env, url, body.realm, undefined, options?.allowedRealms)
     const { result: search, realm } = await runMediaSearch(
       env,
       { query, count: maxResults, rerank: true },
@@ -3450,6 +3621,7 @@ export async function handleSearchFetch(
     }
     return json({
       query: search.query,
+      realm,
       results: search.results,
       pages,
       ...(search.total === undefined ? {} : { total_results: search.total }),
