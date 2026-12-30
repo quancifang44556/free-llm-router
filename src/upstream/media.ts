@@ -389,7 +389,7 @@ async function mediaCall<T = unknown>(
       httpStatus: res.httpStatus,
       code: c.code,
       message: `${path} 失败（${c.kind}）：${c.msg || res.raw.slice(0, 200)}`,
-      detail: res.raw.slice(0, 600),
+      detail: res.raw.slice(0, 600), raw: res.raw,
     })
   }
 
@@ -405,7 +405,7 @@ async function mediaCall<T = unknown>(
       httpStatus: res.httpStatus,
       code: c.code ?? (typeof code === 'number' ? code : undefined),
       message: `${path} 业务码 ${String(code)}：${msg}`,
-      detail: res.raw.slice(0, 600),
+      detail: res.raw.slice(0, 600), raw: res.raw,
     })
   }
 

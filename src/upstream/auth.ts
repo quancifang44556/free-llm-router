@@ -23,7 +23,7 @@
  * 表现为「轮询永远说 state 未知」（Go 侧进程内 map 在多实例下就是这个问题）。
  */
 
-import { callUpstream, classify, isGatewayAuthRejection, parseEnvelope, UpstreamError } from './client.js'
+import { callUpstream, classify, isGatewayAuthRejection, buddyRevocationMessage, UpstreamError } from './client.js'
 import { resolveDeviceToken } from './device-token.js'
 import {
   CLIENT_VERSION,
@@ -70,8 +70,8 @@ function sentinelNoHeaders(includeAuth: boolean): HeaderMap {
 }
 
 /** POST /v2/plugin/auth/state 请求头（真机仅 POST 带 Content-Type，有令牌时注入 X-Device-Token）。 */
-function stateHeaders(realm: UpstreamRealm): HeaderMap {
-  const tok = resolveDeviceToken({ realm })
+function stateHeaders(realm: UpstreamRealm, uid?: string): HeaderMap {
+  const tok = resolveDeviceToken({ realm, uid })
   return {
     ...rpcBaseHeaders(realm),
     'Content-Type': 'application/json',
@@ -83,8 +83,8 @@ function stateHeaders(realm: UpstreamRealm): HeaderMap {
 }
 
 /** GET /v2/plugin/auth/token 请求头（真机不含 Content-Type 与 X-Domain，换票阶段必须带 X-Device-Token）。 */
-function tokenHeaders(realm: UpstreamRealm): HeaderMap {
-  const tok = resolveDeviceToken({ realm })
+function tokenHeaders(realm: UpstreamRealm, uid?: string): HeaderMap {
+  const tok = resolveDeviceToken({ realm, uid })
   return {
     ...rpcBaseHeaders(realm),
     ...(tok ? { 'X-Device-Token': tok } : {}),
@@ -180,10 +180,10 @@ export function loginEndpoints(base: string, realm: string): { state: string; to
  *
  * 幂等、无副作用、**不消耗任何配额**（本项目出口验证探针用的就是这个端点）。
  */
-export async function startLogin(input: { chatBase: string; realm: string }): Promise<{ state: string; authUrl: string }> {
+export async function startLogin(input: { chatBase: string; realm: string; uid?: string }): Promise<{ state: string; authUrl: string }> {
   const normalized = normalizeAuthRealm(input.realm)
   const ep = loginEndpoints(input.chatBase, normalized)
-  const headers = stateHeaders(normalized)
+  const headers = stateHeaders(normalized, input.uid)
 
   const res = await callUpstream<{ state?: unknown; authUrl?: unknown }>({
     method: 'POST',
@@ -219,10 +219,11 @@ export async function pollLogin(input: {
   chatBase: string
   realm: string
   state: string
+  uid?: string
 }): Promise<LoginCredential | undefined> {
   const normalized = normalizeAuthRealm(input.realm)
   const ep = loginEndpoints(input.chatBase, normalized)
-  const headers = tokenHeaders(normalized)
+  const headers = tokenHeaders(normalized, input.uid)
 
   const res = await callUpstream<{
     accessToken?: unknown
@@ -429,7 +430,7 @@ export async function refreshCredential(input: {
   // 才属于不可逆吊销终态；其余非吊销 12153/10000 或未说明吊销的 401/403 一律标为 `refresh_unsure`，
   // 交由上层走 1/2/4/8/16 分钟指数退避，连续多次仍失败才标待重登，避免瞬时抖动一棍子把好号打死。
   // 单号终态和池级计数分开判定。12153 只信业务消息，不能把诊断字段当成吊销证据。
-  const reason = code === 12153 ? msg : msg || res.raw
+  const reason = code === 12153 ? buddyRevocationMessage(res.raw) : msg || res.raw
   const isRevoked = hasRevocationSignal(reason, code === 12153 || res.httpStatus === 401 || res.httpStatus === 403)
 
   if (isRevoked) {
@@ -438,7 +439,7 @@ export async function refreshCredential(input: {
       httpStatus: res.httpStatus,
       code: typeof code === 'number' ? code : undefined,
       message: `refresh_revoked: refreshToken 已被吊销（常见原因：多端并发刷新或异地重新登录），账号已标记为不可续期，请重新登录：${msg || res.raw.slice(0, 120)}`,
-      detail: res.raw.slice(0, 400),
+      detail: res.raw.slice(0, 400), raw: res.raw,
     })
   }
 
@@ -531,20 +532,26 @@ export function isRefreshRevokedError(error: unknown): boolean {
 
 /** 媒体等接口可能用通用文案包装错误，信封完整时只取该业务码对应的消息。 */
 function businessMessage(error: UpstreamError): string {
-  if (/refresh_unsure:/i.test(error.message)) return ''
-  const envelope = parseEnvelope(error.detail)
-  if (envelope) return envelope.code === error.code ? envelope.msg : ''
-  return error.message
+  if (error.businessMessage !== undefined) return error.businessMessage
+  if (/^\s*refresh_unsure:/i.test(error.message)) return ''
+  // 兼容直接构造的类型化错误。含 JSON 的展示文本或不完整信封不能回退到文本搜索。
+  if (/[{<]/.test(error.detail)) return buddyRevocationMessage(error.detail)
+  return /[{<]/.test(error.message) ? '' : error.message
 }
 
 function hasRevocationSignal(text: string, allowRevoked = true): boolean {
-  if (/refresh_unsure:|\b(?:not|never)\s+(?:been\s+|an?\s+)?(?:revoked|invalid_grant)/i.test(text)) return false
-  if (/(?:revoked|invalid_grant|refresh_token_expired)["']?\s*[:=]\s*["']?(?:false|0)\b/i.test(text)) return false
+  if (/refresh_unsure:|\b(?:no|not|never|without)\s+(?:(?:been|an?|any)\s+)?(?:evidence\s+of\s+)?["']?(?:invalid_grant|(?:(?:refresh[_ ]?)?token[_ ]+|refresh_)?(?:revoked|expired))\b/i.test(text)) return false
+  // 同时识别布尔字段和后置否定，不能凭 invalid_grant 等片段直接认定吊销。
+  if (/(?:revoked|invalid_grant|refresh_token_expired)["']?\s*(?:[:=]\s*|(?:is|was|has(?: been)?)\s+)?(?:["']?(?:false|0)|(?:not|never)\s+(?:been\s+)?(?:detected|found|present|triggered))\b/i.test(text)) return false
   if (/\binvalid_grant\b|\brefresh_token_expired\b|refreshToken 已被吊销|refresh_token\s*已失效/i.test(text)) return true
   return allowRevoked && (
     /\brefresh_revoked\b|\b(?:session|(?:refresh[_ ]?)?token)[_ ]+(?:(?:has been|was|is)\s+)?revoked\b/i.test(text) ||
     /(?:^|[:：]\s*)revoked[.!]?$/i.test(text.trim())
   )
+}
+
+export function isRevokedBuddyResponse(raw: string): boolean {
+  return hasRevocationSignal(buddyRevocationMessage(raw))
 }
 
 /** 池级门禁比单号判据更窄。不能从日志或显示文案中猜业务码。 */
@@ -734,7 +741,7 @@ function awaitWithAbort<T>(promise: Promise<T>, signal: AbortSignal): Promise<T>
   })
 }
 
-function cloneCredForCaller<T extends { refreshToken?: string; accessToken?: string }>(cred: T): T {
+export function cloneCredForCaller<T extends { refreshToken?: string; accessToken?: string }>(cred: T): T {
   const anyCred = cred as T & { extras?: Record<string, string> }
   if (anyCred.extras !== undefined && typeof anyCred.extras === 'object' && anyCred.extras !== null) {
     return { ...cred, extras: { ...anyCred.extras } }
@@ -742,19 +749,31 @@ function cloneCredForCaller<T extends { refreshToken?: string; accessToken?: str
   return { ...cred }
 }
 
+/** 两层续期共用同一快照键。实际存储分片优先于凭据里的历史字段，键仅用于进程内比较。 */
+export function refreshSnapshotKey(
+  id: string, uid: string,
+  cred: { refreshToken?: string; accessToken?: string; extras?: Record<string, string> },
+  storageRealm?: string,
+): string {
+  if (id !== 'buddy' && id !== 'workbuddy') return `${id}:${uid}:${cred.refreshToken || cred.accessToken || ''}`
+  const realm = storageRealm || cred.extras?.realm || (id === 'buddy' ? 'cn' : 'global')
+  return JSON.stringify([id, realm, uid, cred.accessToken, cred.refreshToken, cred.extras?.enterpriseId ?? ''])
+}
+
 /**
  * 带 singleflight 合并与短期成功缓存的凭据刷新封装。
  *
- * - 按 `provider.id:uid:refreshToken|accessToken` 合并并发刷新；
+ * - 仅同一快照合并并发刷新；
  * - 底层使用独立 `AbortSignal.timeout(30_000)`，调用方断连仅取消自身等待；
  * - 成功后短期缓存 15s（上限 512 条），避免携带同一枚刚轮换旧 `refreshToken`
  *   的晚到请求重复刷新触发 `invalid_grant` / `refreshRevoked` 误杀好号。
  */
 export async function refreshWithSingleflight<TCred extends { refreshToken?: string; accessToken?: string }>(
-  provider: { readonly id: string; refresh?: (cred: TCred, signal: AbortSignal) => Promise<TCred> },
+  provider: { readonly id: string; refresh?: (cred: TCred, signal: AbortSignal, storageUid?: string, storageRealm?: string) => Promise<TCred> },
   uid: string,
   credential: TCred,
   signal: AbortSignal,
+  storageRealm?: string,
 ): Promise<TCred> {
   if (typeof provider.refresh !== 'function') {
     throw new Error(`供应商 ${provider.id} 未实现 refresh`)
@@ -762,11 +781,7 @@ export async function refreshWithSingleflight<TCred extends { refreshToken?: str
   const now = Date.now()
   pruneRefreshResultCache(now)
 
-  // 国内版重登时 refreshToken 可能沿用，不能把新 accessToken 合并进旧续期。
-  const tokenPart = provider.id === 'buddy'
-    ? JSON.stringify([credential.refreshToken, credential.accessToken])
-    : credential.refreshToken || credential.accessToken || ''
-  const key = `${provider.id}:${uid}:${tokenPart}`
+  const key = refreshSnapshotKey(provider.id, uid, credential, storageRealm)
 
   const cached = refreshResultCache.get(key)
   if (cached !== undefined && cached.expiresAt > now) {
@@ -781,7 +796,7 @@ export async function refreshWithSingleflight<TCred extends { refreshToken?: str
     const refreshFn = provider.refresh.bind(provider)
     task = (async (): Promise<TCred> => {
       try {
-        const fresh = await refreshFn(credential, AbortSignal.timeout(REFRESH_SINGLEFLIGHT_TIMEOUT_MS))
+        const fresh = await refreshFn(credential, AbortSignal.timeout(REFRESH_SINGLEFLIGHT_TIMEOUT_MS), uid, storageRealm)
         const finishedAt = Date.now()
         pruneRefreshResultCache(finishedAt)
         refreshResultCache.set(key, {

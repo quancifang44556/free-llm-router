@@ -21,7 +21,7 @@
  */
 
 import { resolveUpstream, type Env } from '../env.js'
-import { billingHeaders, desktopHeaders, mpHeaders, webHeaders, deriveDeviceId, MP_MACHINE_ID } from '../upstream/headers.js'
+import { billingHeaders, desktopHeaders, mpHeaders, webHeaders, deriveDeviceId, MP_MACHINE_ID, type UpstreamRealm } from '../upstream/headers.js'
 import { callUpstream, UpstreamError } from '../upstream/client.js'
 import { dailyCheckin, fetchBalance, isCheckinSecurityBlockedError } from '../upstream/checkin.js'
 import { runWebDailyChat } from '../upstream/webagent.js'
@@ -91,6 +91,11 @@ export interface ActionContext {
   now: number
 }
 
+// 历史国内存储键也可能带有 workbuddy: 前缀，账单请求始终采用任务所属分片。
+function billingContext({ uid, accessToken, realm }: ActionContext) {
+  return { uid, accessToken, realm: isCnRealm(realm) ? 'cn' : 'global' } as const
+}
+
 /** 单步执行结果。 */
 export interface ActionResult {
   ok: boolean
@@ -148,7 +153,7 @@ const ACTIONS: Record<string, ActionHandler> = {
   /** 每日签到（billing 域，幂等）。 */
   async checkin(ctx, _step, env): Promise<ActionResult> {
     try {
-      const result = await dailyCheckin({ uid: ctx.uid, accessToken: ctx.accessToken }, env)
+      const result = await dailyCheckin(billingContext(ctx), env)
       // ⚠️ 记录签到日（面板「签到 YYYY-MM-DD」标签的数据源）。
       // 任务引擎这条路与 `/admin/checkin/all` 是**两条独立入口**，
       // 只在一处记录会让另一条路径下面板标签永远为空。
@@ -186,7 +191,7 @@ const ACTIONS: Record<string, ActionHandler> = {
    */
   async balance(ctx, _step, env): Promise<ActionResult> {
     try {
-      const result = await fetchBalance({ uid: ctx.uid, accessToken: ctx.accessToken }, env, ctx.now)
+      const result = await fetchBalance(billingContext(ctx), env, ctx.now)
       try {
         const pool = env.ACCOUNT_POOL.get(env.ACCOUNT_POOL.idFromName(ctx.realm))
         await pool.updateBalance(ctx.uid, ctx.now, {
@@ -328,7 +333,7 @@ const ACTIONS: Record<string, ActionHandler> = {
           requestId: ids.requestId,
           now: Date.now(),
         })
-        const result = await reportCli({ uid: ctx.uid, accessToken: ctx.accessToken }, env, sanitizeEvents([event]))
+        const result = await reportCli(billingContext(ctx), env, sanitizeEvents([event]))
         if (!result.ok) {
           return { ok: false, detail: `上报第 ${i + 1}/${need} 条失败：${result.detail}（已成功 ${sent} 条）` }
         }
@@ -363,7 +368,7 @@ const ACTIONS: Record<string, ActionHandler> = {
         requestId: ids.requestId,
         now: Date.now(),
       })
-      const preResult = await reportCli({ uid: ctx.uid, accessToken: ctx.accessToken }, env, sanitizeEvents([pre]))
+      const preResult = await reportCli(billingContext(ctx), env, sanitizeEvents([pre]))
       if (!preResult.ok) return { ok: false, detail: `前置上报失败：${preResult.detail}` }
 
       // 给上游事件处理留时间
@@ -990,11 +995,7 @@ const ACTIONS: Record<string, ActionHandler> = {
           modelId: 'glm-5.2',
           modelName: 'GLM-5.2',
         })
-        const r = await reportCli(
-          { uid: ctx.uid, accessToken: ctx.accessToken },
-          env,
-          sanitizeEvents([event]),
-        )
+        const r = await reportCli(billingContext(ctx), env, sanitizeEvents([event]))
         if (!r.ok) return { ok: false, detail: `第 ${i + 1}/${need} 次上报失败：${r.detail}（已完成 ${done}）` }
         done += 1
         if (i < need - 1) await new Promise<void>((res) => setTimeout(res, NIGHT_CHAT_GAP_MS))
@@ -1333,7 +1334,7 @@ export function registeredActions(): string[] {
 
 /** 供外部构造步骤时复用的头构造器。 */
 export const headerBuilders = {
-  billing: (uid: string, token: string) => billingHeaders({ uid, accessToken: token }),
+  billing: (uid: string, token: string, realm?: UpstreamRealm) => billingHeaders({ uid, accessToken: token, realm }),
   desktop: (uid: string, token: string) => desktopHeaders({ uid, accessToken: token }),
   web: (uid: string, token: string) => webHeaders({ uid, accessToken: token }),
   mp: (uid: string, token: string) => mpHeaders({ uid, accessToken: token }),

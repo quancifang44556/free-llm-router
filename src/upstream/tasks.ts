@@ -362,7 +362,7 @@ export async function claimRewardMp(
   }
   const bases = resolveUpstream(env)
   const headers = {
-    ...billingHeaders({ uid: ctx.uid, accessToken: ctx.accessToken }),
+    ...billingHeaders({ uid: ctx.uid, accessToken: ctx.accessToken, realm: 'cn' }),
     'X-Client-Platform': MP_PLATFORM,
   }
 

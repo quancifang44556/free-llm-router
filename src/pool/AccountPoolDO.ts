@@ -48,6 +48,7 @@ import {
 } from '../gateway/middleware.js'
 import { sanitizeModelFallbackMap } from '../gateway/model-fallback.js'
 import { findProvider } from '../providers/index.js'
+import { migrateBuddyProviderId } from '../providers/buddy.js'
 import type { ProviderCredential } from '../providers/types.js'
 import {
   sanitizeAggregateCustomGroups,
@@ -414,6 +415,7 @@ export interface PickRequest {
    * 优先级高于面板里给该供应商设的指定账号。
    */
   pinned?: string
+  probeUntil?: number
   /** 已尝试过的 uid，必须排除（跨重试保留，否则会在账号间无限来回）。 */
   exclude: string[]
   now: number
@@ -696,6 +698,8 @@ export interface PersistedCorsConfig {
  * ## ⚠️ `0` 的语义各不相同，每个字段都在注释里写清
  */
 export interface SafetyConfig {
+  /** 国内版池级保守模式。只对国内版生效，不允许单账号覆盖。 */
+  limitChat: boolean
   /**
    * 会话链：补 `x-b3-*` 三件套与 `x-conversation-*` 链。
    *
@@ -1014,27 +1018,11 @@ export class AccountPoolDO extends DurableObject<Env> {
     this.versions = versions
     // 建表必须完成后再放行任何请求，否则首次调用会撞上不存在的表。
     ctx.blockConcurrencyWhile(async () => {
-      migrate(ctx.storage.sql)
+      migrate(ctx.storage.sql, ctx.storage)
     })
   }
 
-  /**
-   * 本 DO 实例服务的 realm（`cn` / `global`），来自 `ctx.id.name`。
-   *
-   * ## 🔴 为什么需要它（2026-10-22，探针实测的真缺陷）
-   *
-   * **所有 realm 共用同一个 `router.db`**，`accounts` 是全库一张表。
-   * 而 `readAccount/deleteAccount` 原来只按 `uid` 操作 ⇒
-   * 同一个 uid 出现在两个 realm 时互相覆盖：探针里 cn 那条**直接消失**。
-   *
-   * 线上目前靠「uid 带供应商前缀」侥幸没撞上（`workbuddy:…` / `qodercn:…`），
-   * 但那是运气。修法：表主键改为 `(uid, realm)`，且所有单条读写都带 realm。
-   *
-   * ⚠️ 用 `ctx.id.name` 而不是自己维护映射：那是平台原生语义，
-   * 生产环境（真 Cloudflare）本来就有；Node 适配层已补齐。
-   * ⚠️ 取不到时回落 `'cn'`（安全方向）：`cn` 是历史默认 realm，
-   * 老数据都在那里 —— 回落错成 `global` 会让账号看起来消失。
-   */
+  /** 账号与凭据共用 DO 分片名。Node 共库时也必须按 (uid, realm) 操作，旧实例缺省 cn。 */
   private get realm(): string {
     const name = (this.ctx as { id?: { name?: string } }).id?.name
     return typeof name === 'string' && name !== '' ? name : 'cn'
@@ -1149,7 +1137,24 @@ export class AccountPoolDO extends DurableObject<Env> {
   }
 
   async getAccount(uid: string): Promise<AccountState | undefined> {
-    const state = this.readState(uid)
+    let state = this.readState(uid)
+    // 旧库可能在空池时就写过 buddyIdMigrated。按现存记录判定，保留旧键和明确的国际凭据。
+    if (this.realm === 'cn' && state?.provider === 'workbuddy') {
+      const stored = readCredential(this.ctx.storage.sql, uid, this.realm)
+      let cred: ProviderCredential | undefined
+      try {
+        cred = await this.getCredential(uid) as ProviderCredential | undefined
+      } catch {
+        console.warn('[pool] 旧账号凭据不可读，保留原供应商')
+        return state
+      }
+      if (stored !== readCredential(this.ctx.storage.sql, uid, this.realm)) return this.getAccount(uid)
+      state = this.readState(uid)
+      if (state && cred?.extras?.realm !== 'global' && migrateBuddyProviderId(state, cred?.extras?.domain)) {
+        state.provider = 'buddy'
+        this.writeWithoutAdvancingTime(state)
+      }
+    }
     if (state) this.restorePeakOnRead(state)
     return state
   }
@@ -1171,61 +1176,12 @@ export class AccountPoolDO extends DurableObject<Env> {
     return raw === undefined ? undefined : normalizeAccountState(JSON.parse(raw), realm)
   }
 
-  /**
-   * 一次性数据迁移：把 `provider: 'workbuddy'`（当时指**国内版**）改成 `'buddy'`。
-   *
-   * ## ⚠️ 为什么必须做（否则是静默的数据错误）
-   *
-   * 本项目早期只有国内版，它当时的 id 就是 `workbuddy`。
-   * 接入国际版后 `workbuddy` 的含义**变成了国际版** ——
-   * 若不迁移，既有的国内账号会被当成国际账号，
-   * 于是拿国内凭据去打 `www.workbuddy.ai`，**必然 401**，
-   * 且用户看到的是「凭据失效」，真实原因（id 语义变了）完全看不出来。
-   *
-   * 判据：`provider === 'workbuddy'` **且**凭据里的 domain 不含 `workbuddy.ai`。
-   * 幂等：跑第二次时已经是 `buddy`，不再命中。
-   */
-  private async migrateBuddyIds(realm: string, now: number): Promise<number> {
-    const bucket = this.accounts(realm).byProvider.get('workbuddy')
-    if (!bucket) return 0
-    let migrated = 0
-    for (const uid of bucket.keys()) {
-      // 读凭据看 domain —— 国际版凭据的 domain 含 workbuddy.ai
-      const stored = readCredential(this.ctx.storage.sql, uid)
-      let domain = ''
-      if (stored !== undefined) {
-        try {
-          const key = requireCredentialKey(this.env.CREDENTIAL_KEY)
-          const cred = (await decryptCredential(key, stored)) as { extras?: { domain?: string } } | undefined
-          domain = cred?.extras?.domain ?? ''
-        } catch {
-          // 凭据解不开（如换了 CREDENTIAL_KEY）→ 不猜，保持原样
-          continue
-        }
-      }
-
-      // 是国际账号就保留 workbuddy；否则迁到 buddy
-      if (domain.includes('workbuddy.ai')) continue
-      // 解密期间可能已更新或删除，不能用迁移前的旧快照覆盖。
-      const state = this.readState(uid, realm)
-      if (state?.provider !== 'workbuddy') continue
-      state.provider = 'buddy'
-      this.writeAccount(state, now)
-      migrated += 1
-    }
-    return migrated
-  }
-
   /** 列出某 realm 的全部账号（惰性剪枝过期条目）。 */
   async listAccounts(realm: string, now: number): Promise<AccountState[]> {
-    // ⚠️ 惰性跑一次 id 迁移（幂等 + 用 storage 标志保证只跑一次）。
-    // 放在这里而不是启动钩子：DO 没有可靠的「启动」时机，而 listAccounts
-    // 是所有读路径的必经之处，天然覆盖「老数据第一次被访问」。
-    const migrated = await this.ctx.storage.get<boolean>('buddyIdMigrated')
-    // 共享库允许跨分片查看，迁移和完成标记只能由所属分片写入。
-    if (realm === this.realm && migrated !== true) {
-      await this.migrateBuddyIds(realm, now)
-      await this.ctx.storage.put('buddyIdMigrated', true)
+    // 只检查当前分片旧供应商桶，已迁移账号会自动移出。
+    if (realm === 'cn' && this.realm === realm) {
+      const legacy = this.accounts(realm).byProvider.get('workbuddy')
+      if (legacy) for (const uid of legacy.keys()) await this.getAccount(uid)
     }
 
     const out: AccountState[] = []
@@ -1272,9 +1228,10 @@ export class AccountPoolDO extends DurableObject<Env> {
     if (await this.wafGateActive(now)) return undefined
 
     const provider = request.provider ?? ''
-    const buddyPaused = (provider === 'buddy' || provider === '') && (await this.buddyPausedUntil(now)) > 0
-    if (buddyPaused && provider === 'buddy') return undefined
     const requestPin = request.pinned?.trim()
+    const until = provider === 'buddy' || provider === '' ? await this.buddyPausedUntil(now) : 0
+    const buddyPaused = until > 0 && !(requestPin && provider === 'buddy' && until === request.probeUntil)
+    if (buddyPaused && provider === 'buddy') return undefined
     const pin: AccountPin | undefined = requestPin
       ? { uid: requestPin, mode: 'only' }
       : provider === '' ? undefined : (await this.getPins())[provider]
@@ -1397,7 +1354,7 @@ export class AccountPoolDO extends DurableObject<Env> {
   /**
    * 解密凭据的内存缓存（避免每次对话高频执行 SQLite 读取与 AES-GCM 解密，节约 CPU 预算）。
    */
-  private credentialCache = new Map<string, unknown>()
+  private credentialCache = new Map<string, { ciphertext: string; value: unknown }>()
 
   /**
    * 最近一次选中该账号的时刻（**进程内**，不落存储）。
@@ -1753,6 +1710,8 @@ export class AccountPoolDO extends DurableObject<Env> {
     const num = (v: unknown, min: number, max: number): number | undefined =>
       typeof v === 'number' && Number.isFinite(v) && v >= min && v <= max ? v : undefined
     const config: SafetyConfig = {
+      // 兼容早期独立存储的开关，显式保存后以统一配置为准（包括 false）。
+      limitChat: (raw?.limitChat ?? this.ctx.storage.kv.get('buddy:limitChat')) === true,
       // ⚠️ 只认显式 `false` 才算关；`undefined` / 非法值都保持开启。
       sessionTrace: raw?.sessionTrace !== false,
       // 同上：只认显式 `false`。默认开启以保持既有行为不变
@@ -1824,7 +1783,7 @@ export class AccountPoolDO extends DurableObject<Env> {
     // 新字段**会被静默丢弃**：`POST /admin/config/safety` 回 `ok:true`、
     // GET 回显还是旧值，而用户以为「已经关了」。
     // ⇒ 这正是本项目最反复的一类缺陷（同一语义两处判据）。故此表是**唯一**入口。
-    for (const key of ['sessionTrace', 'modelCooldownEnabled'] as const) {
+    for (const key of ['sessionTrace', 'modelCooldownEnabled', 'limitChat'] as const) {
       if (input[key] === undefined) continue
       if (typeof input[key] === 'boolean') next[key] = input[key]
       else rejected.push(key)
@@ -2178,27 +2137,7 @@ export class AccountPoolDO extends DurableObject<Env> {
     return { disabled: state.disabled }
   }
 
-  /**
-   * 记录一次成功：清熔断与降权；**仅清除「过期或弱证据」的模型冷却**。
-   *
-   * ## 为什么不再一刀切「完全不碰 modelCooldowns」
-   *
-   * 原来的理由是「一次成功不能证明某个模型已解除限流」（Go 侧 `state.go:141-144`），
-   * 这对**限频类**（busy）是成立的 —— 换个模型能跑通，不代表原模型不忙。
-   *
-   * 但那条规则被套用到了 `absent` / `denied` 上就产生了死锁：
-   * 一次**误判**写入的「模型不存在」会钉死 6 小时，而期间哪怕该模型**一直在成功**，
-   * 也永远清不掉 —— 用户看到的就是「账号明明是好的，但就是用不了」（2026-10-20 事故）。
-   *
-   * ⇒ 现在按**证据强度**分治：
-   *   - `busy`：**不动**。限频是随时间的，成功一次不构成解除证据；
-   *   - `absent` / `denied`：**真实成功即清除**。成功本身就是最强反证 ——
-   *     一个刚被 200 走通的模型，绝不可能「不存在」。
-   *
-   * ⚠️ 读账号走 {@link readState}，冷读和索引命中都返回归一化的独立副本。
-   * 原来是裸的 `JSON.parse(raw) as AccountState` —— 升级前落盘的记录缺新字段时，
-   * 这里会把**整体对象原样写回**，缺的字段永远是 `undefined`（详见 `readState` 的说明）。
-   */
+  /** 成功清除同模型 absent/denied 弱证据，保留 busy 限频。首帧判定一次自愈，结算只计用量与成功次数。 */
   async noteSuccess(
     uid: string,
     now: number,
@@ -2215,12 +2154,14 @@ export class AccountPoolDO extends DurableObject<Env> {
     countSuccess = true,
     /** 本次成功请求发起时的时间戳（ms）；用于防止熔断前在途请求回 200 误解除已激活的 12153 熔断。 */
     requestStartedAt?: number,
+    // 结算回调不能因首帧清除了临时待重登而重新获得自愈资格。
+    skipCircuitHeal = false,
   ): Promise<void> {
     const state = this.readState(uid)
     if (state === undefined) return
 
     // 本次成功可能清除临时待重登标记，熔断自愈资格以入场状态为准。
-    const canHealCircuit = !state.refreshRevoked && !state.needsRelogin
+    const canHealCircuit = !skipCircuitHeal && !state.refreshRevoked && !state.needsRelogin
     if (countSuccess) state.successCount += 1
     state.lastSuccess = now
     state.fails = 0
@@ -3127,7 +3068,8 @@ export class AccountPoolDO extends DurableObject<Env> {
     input: { uid: string; nickname: string; realm: string; provider?: string; isPaid?: boolean },
     now: number,
   ): Promise<AccountState> {
-    const existing = this.readState(input.uid)
+    let existing = this.readState(input.uid)
+    if (this.realm === 'cn' && existing?.provider === 'workbuddy') existing = await this.getAccount(input.uid)
     if (existing !== undefined) {
       if (typeof input.isPaid === 'boolean' && existing.isPaid !== input.isPaid) {
         existing.isPaid = input.isPaid
@@ -3136,16 +3078,17 @@ export class AccountPoolDO extends DurableObject<Env> {
       return existing
     }
     // 强制对齐本分片 realm，防止跨分片写入误标。
-    const state = createAccountState({ ...input, realm: this.realm })
+    const provider = this.realm === 'cn' && input.provider === 'workbuddy' ? 'buddy' : input.provider
+    const state = createAccountState({ ...input, realm: this.realm, provider })
     this.writeAccount(state, now)
     return state
   }
 
   // ─────────────────────── 凭据（加密存储） ───────────────────────
 
-  /** 每次加密都更换随机 IV，用作内部写入版本。重登即使在同一毫秒也能区分。 */
   private credentialVersion(uid: string): string | undefined {
-    const raw = readCredential(this.ctx.storage.sql, uid)
+    // 每次加密的随机 IV 用作内部版本，同一毫秒的重登也能区分。
+    const raw = readCredential(this.ctx.storage.sql, uid, this.realm)
     if (!raw) return
     const { iv } = JSON.parse(raw)
     return typeof iv === 'string' && iv ? iv : undefined
@@ -3155,25 +3098,28 @@ export class AccountPoolDO extends DurableObject<Env> {
     return version === undefined || (version !== null && this.credentialVersion(uid) === version)
   }
 
-  /** 先核对发起操作的快照，防止排队期间已换号或重登。版本仅在内部 RPC 使用。 */
-  async buddyCredentialVersion(uid: string, accessToken: string, refreshToken: string): Promise<string | null> {
+  // 切换企业时双令牌可能不变。取版本和识别重复提交必须核对同一组字段。
+  private matchesBuddySnapshot(
+    current: ProviderCredential | undefined, accessToken: string, refreshToken: string, enterpriseId?: string,
+  ): boolean {
+    return current?.accessToken === accessToken && current.refreshToken === refreshToken &&
+      (current.extras?.enterpriseId ?? '') === (enterpriseId ?? '')
+  }
+
+  async buddyCredentialVersion(uid: string, accessToken: string, refreshToken: string, enterpriseId?: string): Promise<string | null> {
     if (this.realm !== 'cn' || this.readState(uid)?.provider !== 'buddy') return null
+    // 解密前后都核对版本，避免排队期间重登。版本仅供内部 RPC 使用。
     const version = this.credentialVersion(uid)
     if (!version) return null
     const current = await this.getCredential(uid) as ProviderCredential | undefined
-    return current?.accessToken === accessToken && current.refreshToken === refreshToken &&
+    if (current?.extras?.realm === 'global' || current?.extras?.domain?.includes('workbuddy.ai')) return null
+    return this.matchesBuddySnapshot(current, accessToken, refreshToken, enterpriseId) &&
       this.matchesCredential(uid, version) && this.readState(uid)?.provider === 'buddy' ? version : null
   }
 
-  /**
-   * 写入凭据（**自动加密**）。
-   *
-   * ⚠️ 未配置 `CREDENTIAL_KEY` 时**抛错**，不静默明文落盘（AGENTS.md §7.1）。
-   * 静默降级是最糟的选择 —— 用户会以为已经加密了。
-   * 若凭据自身携带明确的付费状态（`isPaid` / `extras.isPaid` 等），同步记录到已有账号状态。
-   */
+  /** 凭据加密后按分片与版本写入并同步付费状态。未配置 CREDENTIAL_KEY 时拒绝落库。 */
   async putCredential(uid: string, credential: unknown, now: number): Promise<void> {
-    // migrateBuddyIds 只改账号状态。旧凭据的 provider 可能仍是 workbuddy 或缺失，
+    // 旧名迁移只改账号状态。旧凭据的 provider 可能仍是 workbuddy 或缺失，
     // 不能用它决定是否执行版本检查。仅国内版续期携带前置版本。
     let version: string | undefined
     if (credential && typeof credential === 'object' && 'refreshOfVersion' in credential) {
@@ -3193,13 +3139,13 @@ export class AccountPoolDO extends DurableObject<Env> {
       // 单飞的另一等待方可能已经保存同一结果，不能重复落库或清除后来设置的状态。
       const saved = await this.getCredential(uid) as ProviderCredential | undefined
       const fresh = credential as ProviderCredential
-      if (saved && saved.accessToken === fresh.accessToken && saved.refreshToken === fresh.refreshToken) return
+      if (this.matchesBuddySnapshot(saved, fresh.accessToken, fresh.refreshToken, fresh.extras?.enterpriseId)) return
       throw new Error('账号凭据已更新，已丢弃旧版本的续期结果。')
     }
-    writeCredential(this.ctx.storage.sql, uid, ciphertext, now)
+    writeCredential(this.ctx.storage.sql, uid, this.realm, ciphertext, now)
     // ⚠️ 必须先加密并成功落盘，再写内存缓存 —— 若先写缓存，缺密钥/写库失败会留下
     // 一条「幽灵凭据」：getCredential 命中缓存返回未落盘的新值，重启后又变回旧值。
-    this.credentialCache.set(uid, credential)
+    this.credentialCache.set(uid, { ciphertext, value: credential })
 
     const inferredPaid = extractPaidStatusFromSummary(credential)
     if (state !== undefined) {
@@ -3244,15 +3190,15 @@ export class AccountPoolDO extends DurableObject<Env> {
     }
   }
 
-  /**
-   * 仅合并写入凭据的 `extras` 字段（从库内最新凭据读取 `accessToken`/`refreshToken`/`expiresAt`），
-   * 避免慢请求结束回写 extras 时把并发刷新刚落盘的新令牌覆写回旧令牌。
-   */
+  /** 只合并同一版本的扩展字段。加密期间若发生重登或续期，放弃本次写入。 */
   async patchCredentialExtras(
     uid: string,
     extrasPatch: Record<string, string>,
     now: number,
+    expectedVersion?: string | null,
   ): Promise<boolean> {
+    const version = expectedVersion === undefined ? this.credentialVersion(uid) : expectedVersion
+    if (!version || !this.matchesCredential(uid, version)) return false
     const entries = Object.entries(extrasPatch)
     if (entries.length === 0) return false
     const current = (await this.getCredential(uid)) as Record<string, unknown> | undefined
@@ -3272,24 +3218,15 @@ export class AccountPoolDO extends DurableObject<Env> {
     const merged = { ...current, extras: curExtras }
     const key = requireCredentialKey(this.env.CREDENTIAL_KEY)
     const ciphertext = await encryptCredential(key, merged)
-    writeCredential(this.ctx.storage.sql, uid, ciphertext, now)
-    this.credentialCache.set(uid, merged)
+    if (!this.matchesCredential(uid, version)) return false
+    writeCredential(this.ctx.storage.sql, uid, this.realm, ciphertext, now)
+    this.credentialCache.set(uid, { ciphertext, value: merged })
     return true
   }
 
-  /**
-   * 读凭据的**最后写入时刻**（epoch ms）。
-   *
-   * ⚠️ 只用于「保活节流」：判断这枚凭据多久没刷新过了。
-   * **不是**有效性判据 —— 写入时刻新 ≠ 上游还认它。
-   *
-   * 存在的理由：国内版凭据的 `expiresAt` 经常是 **0（未知）**，
-   * 而 `refreshExpiringCredentials` 遇到 0 会直接 `continue` ⇒
-   * 「到期才续期」这条策略对它们**永远不触发**，只能等 401 兜底。
-   * 有了这个时间戳，就能实现「不管到期时间，N 天没刷过就刷一次」的保活。
-   */
+  /** 本分片的写入时间仅供保活节流，expiresAt 未知时也能安排续期。 */
   async credentialUpdatedAt(uid: string): Promise<number | undefined> {
-    return readCredentialUpdatedAt(this.ctx.storage.sql, uid)
+    return readCredentialUpdatedAt(this.ctx.storage.sql, uid, this.realm)
   }
 
   /**
@@ -3365,23 +3302,19 @@ export class AccountPoolDO extends DurableObject<Env> {
     return { streak: state.authFailStreak, disabled }
   }
 
-  /**
-   * 读取并解密凭据。优先读内存缓存，不存在读 SQLite 并解密。
-   * 返回浅拷贝（含 `extras` 浅拷贝），避免适配器原地突变污染内存缓存。
-   *
-   * ⚠️ 返回 `unknown` 而不是泛型：**DO RPC 的类型映射不支持把泛型参数透传**。
-   */
+  /** 仅复用与当前分片密文一致的解密缓存，返回含 extras 的独立副本。 */
   async getCredential(uid: string): Promise<unknown | undefined> {
-    let cred = this.credentialCache.get(uid)
+    const ciphertext = readCredential(this.ctx.storage.sql, uid, this.realm)
+    if (ciphertext === undefined) return undefined
+    const cached = this.credentialCache.get(uid)
+    let cred = cached?.ciphertext === ciphertext ? cached.value : undefined
     if (cred === undefined) {
-      const ciphertext = readCredential(this.ctx.storage.sql, uid)
-      if (ciphertext === undefined) return undefined
       const key = requireCredentialKey(this.env.CREDENTIAL_KEY)
       cred = await decryptCredential(key, ciphertext)
-      if (readCredential(this.ctx.storage.sql, uid) !== ciphertext) return this.getCredential(uid)
+      if (readCredential(this.ctx.storage.sql, uid, this.realm) !== ciphertext) return this.getCredential(uid)
       // 旧版可能已误存续期前置条件，读回时剔除，避免后续合并 extras 再次写入。
       if (cred && typeof cred === 'object' && 'refreshOfVersion' in cred) delete cred.refreshOfVersion
-      this.credentialCache.set(uid, cred)
+      this.credentialCache.set(uid, { ciphertext, value: cred })
     }
     if (cred !== null && typeof cred === 'object' && !Array.isArray(cred)) {
       const obj = cred as Record<string, unknown>
@@ -3395,21 +3328,7 @@ export class AccountPoolDO extends DurableObject<Env> {
     return cred
   }
 
-  /**
-   * 批量取「各账号凭据的过期时刻」（一次 RPC，不是 N 次）。
-   *
-   * ## 为什么需要它
-   *
-   * 用户报「动不动就掉登录」时，面板要能回答「是凭据过期了，还是账号被限流」——
-   * 这两者的处置**完全不同**（前者等自动续期，后者要重新登录）。
-   * 而 `expiresAt` 是加密存在凭据里的，逐账号 `getCredential` 会产生 N 次
-   * DO RPC（账号多时开销明显）。
-   *
-   * ⚠️ **解密失败/DTO 异常一律记 `null`**，绝不让一个坏凭据把整个列表打成 500
-   *（与 `listAccounts` 里「解析失败就跳过该条」同一取舍）。
-   *
-   * @returns `uid → 过期时刻(ms)`；未知/读不到为 `null`。
-   */
+  /** 一次 RPC 批量读取本分片有效期（毫秒）。单条解密失败或到期时间未知时返回 null。 */
   async listCredentialExpiry(now: number): Promise<Record<string, number | null>> {
     void now
     const out: Record<string, number | null> = {}
@@ -3425,7 +3344,7 @@ export class AccountPoolDO extends DurableObject<Env> {
     }
     // ⚠️ `listCredentialUids()` 是 **async**（DO 方法），必须 await。
     for (const uid of await this.listCredentialUids()) {
-      const ciphertext = readCredential(this.ctx.storage.sql, uid)
+      const ciphertext = readCredential(this.ctx.storage.sql, uid, this.realm)
       if (ciphertext === undefined) {
         out[uid] = null
         continue
@@ -3453,12 +3372,12 @@ export class AccountPoolDO extends DurableObject<Env> {
      * 两条删除路径必须同一口径。
      */
     this.credentialCache.delete(uid)
-    deleteCredential(this.ctx.storage.sql, uid)
+    deleteCredential(this.ctx.storage.sql, uid, this.realm)
   }
 
   /** 列出持有凭据的 uid（**不返回密文**）。 */
   async listCredentialUids(): Promise<string[]> {
-    return listCredentialUids(this.ctx.storage.sql)
+    return listCredentialUids(this.ctx.storage.sql, this.realm)
   }
 
   // ─────────────────────── 登录会话（设备码） ───────────────────────
@@ -3787,51 +3706,35 @@ export class AccountPoolDO extends DurableObject<Env> {
 
   // ─────────────────────── 国内版会话保护 ───────────────────────
 
-  // 沿用 v2.4.3 的熔断状态与写入队列，所有入口都读取同一份记录。
   async buddyPausedUntil(now = Date.now()): Promise<number> {
     if (this.realm !== 'cn') return 0
+    // 所有入口共用主干的熔断状态和写入队列。
     const gate = await this.sessionDeadCircuitStatus('buddy', now)
     return gate.active ? gate.until : 0
   }
 
-  /** 后台成功只能移除本账号更早的命中，不能当作熔断后的主动测活。 */
   async noteBuddyRefreshSuccess(uid: string, now = Date.now(), version?: string, startedAt?: number): Promise<void> {
     const account = this.readState(uid)
     if (this.realm !== 'cn' || account?.provider !== 'buddy' || account.needsRelogin || account.disabled) return
+    // 后台成功只能移除本账号更早的命中，不能提前解除熔断。
     await this.healSessionDeadCircuitOnSuccess(this.normalizeCircuitProvider('buddy'), uid, now, startedAt, { version })
   }
 
-  /** 仅由已校验业务码和吊销信号的调用方写入。禁用账号的手动复测不参与统计。 */
   async noteBuddyRevocation(uid: string, now = Date.now(), reason?: string, version?: string): Promise<number> {
     if (this.realm !== 'cn') return 0
+    // 调用方已核验业务码和吊销消息，禁用及待重登账号由统一入口排除。
     const gate = await this.noteSessionDeadRevoked('buddy', uid, now, reason, version)
     return gate.active ? gate.until : 0
   }
 
-  async clearBuddyGate(): Promise<void> {
-    await this.clearSessionDeadCircuit('buddy')
-  }
-
-  async buddyGuardStatus(now = Date.now()) {
-    const gate = await this.sessionDeadCircuitStatus('buddy', now)
-    return {
-      ...gate, until: gate.active ? gate.until : 0, pauseMs: SESSION_DEAD_CIRCUIT_HOLD_MS,
-      limitChat: await this.buddyConservativeMode(), rpm: CHAT_RPM,
-    }
-  }
-
   async buddyConservativeMode(): Promise<boolean> {
-    return this.realm === 'cn' && (await this.ctx.storage.get<boolean>('buddy:limitChat')) === true
+    return this.realm === 'cn' && (await this.getSafetyConfig()).limitChat
   }
 
-  async setBuddyChatLimit(enabled: boolean): Promise<void> {
-    await this.ctx.storage.put('buddy:limitChat', enabled)
-  }
-
-  /** 每分钟最多启动一个定时计划。占不到名额的计划仍留在各自的 TaskRunner 队列。 */
   async reserveBuddyTaskStart(now: number): Promise<number> {
     if (!await this.buddyConservativeMode()) return 0
     return this.runCircuitMutation(async () => {
+      // 每分钟最多启动一个计划，其余仍保留在各自的 TaskRunner 队列。
       const key = 'buddy:nextTaskStart'
       const next = await this.ctx.storage.get<number>(key) ?? 0
       if (next > now) return next
@@ -3840,12 +3743,17 @@ export class AccountPoolDO extends DurableObject<Env> {
     })
   }
 
-  /** 在实际派发前复核熔断并占用名额。重试与自动续写也经过此处。 */
-  async reserveBuddyChat(uid: string, now = Date.now()): Promise<{ until: number; rateLimited: boolean } | undefined> {
+  async reserveBuddyChat(uid: string, now = Date.now(), probeUntil?: number): Promise<{ until: number; rateLimited: boolean } | undefined> {
     if (this.realm !== 'cn') return
     return this.runCircuitMutation(async () => {
+      // 每次实际派发前复核，重试与自动续写也计入限额。
       const until = await this.buddyPausedUntil(now)
-      if (until) return { until, rateLimited: false }
+      if (until) {
+        const target = probeUntil === until && this.readState(uid)
+        if (!target || target.provider !== 'buddy' || target.disabled || target.needsRelogin || target.refreshRevoked) {
+          return { until, rateLimited: false }
+        }
+      }
       if (!await this.buddyConservativeMode()) return
       const key = `buddy:chat:${uid}`
       const recent = (await this.ctx.storage.get<number[]>(key) ?? []).filter((t) => t > now - 60_000)
@@ -3867,18 +3775,17 @@ export class AccountPoolDO extends DurableObject<Env> {
     return recentLogins(this.ctx.storage.kv.get<LoginAttempt[]>('buddy:loginAttempts'), now)
   }
 
-  /** 全池门禁限制发起次数。OAuth 的 state 和凭据不进入频控记录。 */
   async beginBuddyLogin(uid: string | undefined, force: boolean, now = Date.now()): Promise<{ id: string } | LoginWarning> {
     const attempts = this.buddyLogins(now)
     const warning = loginWarning(attempts, now, uid, force)
     if (warning) return warning
     const id = crypto.randomUUID()
+    // 频控记录不保存 OAuth state 或凭据。
     attempts.push({ id, startedAt: now, uid, force })
     this.ctx.storage.kv.put('buddy:loginAttempts', attempts)
     return { id }
   }
 
-  /** 两个上游请求各至多 15 秒，额外留出落库时间。调用方消失时租约会自行过期。 */
   async claimBuddyPoll(state: string, id: string, now = Date.now()): Promise<{ lease: string } | 'busy' | 'expired'> {
     // 查会话和抢租约之间，另一轮询可能已落盘并终结授权。只凭旧 id 不能再次发请求。
     const session = this.buddySession(state, now)
@@ -3887,6 +3794,7 @@ export class AccountPoolDO extends DurableObject<Env> {
     const a = attempts.find((item) => item.id === id)
     if (!a || a.completedAt !== undefined) return 'expired'
     if (a.poll && a.poll.until > now) return 'busy'
+    // 两个上游请求各至多 15 秒，额外留出落库时间。
     a.poll = { id: crypto.randomUUID(), until: now + 60_000 }
     this.ctx.storage.kv.put('buddy:loginAttempts', attempts)
     return { lease: a.poll.id }
@@ -3900,10 +3808,6 @@ export class AccountPoolDO extends DurableObject<Env> {
     this.ctx.storage.kv.put('buddy:loginAttempts', attempts)
   }
 
-  /**
-   * 加密可能让出执行权，完成后在同一个同步事务中复核租约、写凭据和终结授权。
-   * 终态只保留两分钟的脱敏回执，不含轮询租约、授权材料或余额。
-   */
   async commitBuddyLogin(
     state: string, id: string, lease: string, credential: ProviderCredential, at?: number,
   ): Promise<LoginWarning | { committed: boolean; uid: string }> {
@@ -3917,6 +3821,7 @@ export class AccountPoolDO extends DurableObject<Env> {
     const { storage } = this.ctx
     const now = at ?? Date.now()
     try {
+      // 加密可能让出执行权。事务内复核租约、提交凭据并终结授权。
       const result = storage.transactionSync(() => {
         const session = this.buddySession(state, now)
         if (session?.completedUid) return { committed: false, uid: session.completedUid }
@@ -3938,18 +3843,19 @@ export class AccountPoolDO extends DurableObject<Env> {
         this.resetForRevive(next, now)
         const paid = extractPaidStatusFromSummary(credential)
         if (paid !== undefined) next.isPaid = paid
-        writeCredential(storage.sql, uid, ciphertext, now)
+        writeCredential(storage.sql, uid, this.realm, ciphertext, now)
         this.writeAccount(next, now)
         a.uid = uid
         a.completedAt = now
         delete a.poll
         storage.kv.put('buddy:loginAttempts', attempts)
+        // 仅保留两分钟脱敏回执，不含授权材料、租约和余额。
         writeLoginSession(storage.sql, state, JSON.stringify({
           kind: 'buddy', provider: 'buddy', realm: 'cn', completedUid: uid,
         }), now + 120_000)
         return { committed: true, uid }
       })
-      if ('committed' in result && result.committed) this.credentialCache.set(uid, credential)
+      if ('committed' in result && result.committed) this.credentialCache.set(uid, { ciphertext, value: credential })
       return result
     } catch (error) {
       // SQL 已回滚，下一次读取须从库里重建索引。
@@ -4237,12 +4143,7 @@ export class AccountPoolDO extends DurableObject<Env> {
     })
   }
 
-  /**
-   * 记录一次明确的 `12153` 刷新令牌吊销（必须在 `markNeedsRelogin` 之前调用）。
-   *
-   * - 防误触：若账号在调用前已 `disabled` 或已 `needsRelogin`，绝不计入滑动窗；
-   * - 按 `provider` 严格隔离：5 分钟窗内 2 个不同健康号触发 → 激活 2 分钟止损熔断（激活期内不续期）。
-   */
+  /** 按实际凭据版本记录明确吊销。5 分钟内两个不同健康账号命中，暂停该渠道 2 分钟。 */
   async noteSessionDeadRevoked(
     provider: string,
     uid: string,

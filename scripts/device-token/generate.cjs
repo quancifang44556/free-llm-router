@@ -131,9 +131,8 @@ async function pushToken({ base, apiKey, uid, token, ttl, timeoutMs }) {
     body: JSON.stringify(body),
     signal: AbortSignal.timeout(timeoutMs),
   });
-  const text = await res.text();
-  if (!res.ok) throw new Error(`管理接口 ${res.status}: ${text.slice(0, 200)}`);
-  return text;
+  await res.body?.cancel();
+  if (!res.ok) throw new Error(`管理接口 HTTP ${res.status}`);
 }
 
 function safeWrite(stream, msg) {
@@ -179,7 +178,7 @@ async function main() {
   const targets = [];
   if (args.out) {
     writeAtomic(args.out, token);
-    targets.push('文件 ' + args.out);
+    targets.push('文件');
   }
   if (args.push) {
     await pushToken({
@@ -190,7 +189,7 @@ async function main() {
       ttl: Number(args.ttl || 0),
       timeoutMs,
     });
-    targets.push(args.uid ? '推送账号 ' + args.uid : '推送全局');
+    targets.push(args.uid ? '按号推送' : '推送全局');
   }
   // 仅输出长度与目标，绝不输出令牌正文
   const okMsg = `device token ok: len=${token.length} -> ${targets.join(' + ')}`;
@@ -200,7 +199,14 @@ async function main() {
 
 main().catch((err) => {
   const args = parseArgs(process.argv.slice(2));
-  const errMsg = 'device token failed: ' + (err && err.message ? err.message : String(err));
+  // SDK、文件系统及远端响应可能带敏感路径或凭据，只输出固定分类。
+  const reason = String(err?.message ?? '');
+  const category = reason.match(/^管理接口 HTTP [45]\d\d$/)?.[0]
+    || (/变体错配/.test(reason) ? 'SDK 变体错配'
+      : /缺少|需要|ENOENT/.test(reason) ? '缺少配置或文件'
+      : /EACCES|EPERM/.test(reason) ? '文件权限不足'
+      : /timeout|timed out/i.test(reason) ? '请求超时' : 'SDK、写入或推送失败');
+  const errMsg = 'device token failed: ' + category;
   appendLog(args.log, errMsg);
   safeWrite(process.stderr, errMsg + '\n');
   process.exit(1);

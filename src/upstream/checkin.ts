@@ -469,6 +469,7 @@ export async function dailyCheckin(
         kind,
         httpStatus: res.httpStatus,
         code: effectiveCode,
+        raw: res.raw,
         message: `签到失败（${kind}）：${c.msg || res.raw.slice(0, 120)}`,
         detail: res.raw.slice(0, 400),
       })
@@ -524,6 +525,7 @@ export async function fetchBalance(
       kind: c.kind,
       httpStatus: res.httpStatus,
       code: c.code,
+      raw: res.raw,
       // 12153 的诊断字段可能包含历史错误，不能在业务消息缺失时拼进终态判据。
       message: `余额查询失败（${c.kind}）：${c.msg || (c.code === 12153 ? '未说明吊销原因' : res.raw.slice(0, 120))}`,
       detail: res.raw.slice(0, 400),

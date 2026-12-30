@@ -287,3 +287,14 @@ test('⚠️ isValidUid 仍必须拒绝会破坏 key 的字符', () => {
 })
 
 import { isValidUid } from '../src/upstream/auth.ts'
+
+test('B6 旧导出附带的设备令牌只校验不落库，错误不包含字段正文', () => {
+  const base = { accessToken: 'fake-access', uid: 'fake-user' }
+  for (const name of ['deviceToken', 'device_token']) {
+    for (const bad of ['fake-inner space', 'fake-a\nfake-b', 'f'.repeat(65537), 123]) {
+      assert.throws(() => parseAuthDocument({ ...base, [name]: bad }), /^ImportError: 设备令牌格式非法$/)
+      assert.throws(() => parseAuthDocument({ auth: { ...base, [name]: bad }, account: base }), /设备令牌格式非法/)
+    }
+    assert.deepEqual(parseAuthDocument({ ...base, [name]: 'fake-valid' }), parseAuthDocument(base))
+  }
+})

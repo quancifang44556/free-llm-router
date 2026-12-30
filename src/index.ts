@@ -35,6 +35,7 @@ import {
   clearDeviceToken,
   configureDeviceTokenEnv,
   getDeviceTokenStatus,
+  normalizeBuddyUid,
   pushDeviceToken,
   triggerDeviceTokenRefresh,
 } from './upstream/device-token.js'
@@ -106,25 +107,18 @@ import {
 import { normalizeBalanceUnit, resolveEffectiveCredits } from './pool/expiry.js'
 import { shouldRefreshRaccoonCredential } from './providers/raccoon.js'
 
-/** 安全回写凭据 extras：优先走 patchCredentialExtras 合并到库内最新令牌，防慢请求覆写刚刷新的 refreshToken。 */
-async function syncCredentialExtras(
-  pool: DurableObjectStub<AccountPoolDO>,
-  uid: string,
-  cred: ProviderCredential,
-  now: number,
-): Promise<void> {
-  const maybePatch = (pool as { patchCredentialExtras?: (u: string, p: Record<string, string>, n: number) => Promise<boolean> }).patchCredentialExtras
-  if (typeof maybePatch === 'function') {
-    await maybePatch.call(pool, uid, cred.extras ?? {}, now).catch(() => undefined)
-    return
-  }
-  await pool.putCredential(uid, cred, now).catch(() => undefined)
-}
-
 /** 判定刷新失败是否属于终态需重登（覆盖 Buddy/WorkBuddy/Raccoon 的 refresh_revoked 与 CodeArts）。 */
 function shouldMarkNeedsReloginForRefresh(providerId: string, error: unknown): boolean {
   if (isRefreshRevokedError(error)) return true
   return providerId === 'codearts' && isCodeArtsNeedsReloginError(error)
+}
+
+async function checkinCredentialVersion(
+  pool: DurableObjectStub<AccountPoolDO>, providerId: string, uid: string, credential: ProviderCredential,
+) {
+  const version = await buddyRequestVersion(pool, providerId, uid, credential)
+  if (version === null) throw new Error('凭据已更换，停止本次签到。')
+  return version
 }
 
 /** 判断签到调用失败是否属于可自动续期重签的鉴权错误（同时兼容 UpstreamError 与 ProviderError 及 200003/200009；排除安全风控拒签）。 */
@@ -145,6 +139,7 @@ import { anthropicErrorJson, handleMessages, handleMessagesCountTokens } from '.
 import { handleResponses } from './gateway/responses.js'
 import {
   handleChatCompletions,
+  type GatewayResult,
   isAutoContinuationEnabled,
   loadAggregateOverview,
   readUnifiedModelsConfig,
@@ -302,8 +297,8 @@ async function fetchProviderModelsWithFallback(input: {
       try {
         const credential = (await cand.pool.getCredential(cand.uid)) as ProviderCredential | undefined
         if (credential === undefined) continue
-        const got = await withRefreshRetry(env, cand.pool, providerId, credential, (c) =>
-          bound.listModels(c, AbortSignal.timeout(20_000)),
+        const got = await withRefreshRetry(env, cand.pool, providerId, cand.uid, cand.realm, credential, (c) =>
+          bound.listModels(c, AbortSignal.timeout(20_000), cand.uid),
         )
         const models = got.value
         // 防止较早发起的普通请求晚于 forceRefresh 完成、把更新的结果覆盖回旧值
@@ -366,7 +361,7 @@ import {
   saveSelfUpdateConfig,
 } from './gateway/self-update.js'
 import {
-  bindBuddy, BuddyCatalogError, buddyRefreshVersion, buddyRequestVersion, confirmedBuddyFailure, recordRevokedCredential, WORKBUDDY_INTL,
+  bindBuddy, BuddyCatalogError, buddyRefreshVersion, buddyRequestVersion, syncCredentialExtras, confirmedBuddyFailure, recordRevokedCredential, WORKBUDDY_INTL,
 } from './providers/buddy.js'
 import {
   DEFAULT_PROVIDER,
@@ -554,13 +549,11 @@ async function withRefreshRetry<T>(
   env: Env,
   pool: DurableObjectStub<AccountPoolDO>,
   providerId: string,
+  writeUid: string,
+  storageRealm: string | undefined,
   credential: ProviderCredential,
   call: (credential: ProviderCredential) => Promise<T>,
 ): Promise<{ credential: ProviderCredential; value: T }> {
-  const writeUid =
-    providerId === DEFAULT_PROVIDER || credential.uid.startsWith(`${providerId}:`)
-      ? credential.uid
-      : `${providerId}:${credential.uid}`
   const beforeExtras = snapshotCredentialExtras(credential)
   try {
     try {
@@ -611,7 +604,7 @@ async function withRefreshRetry<T>(
 
     let fresh: ProviderCredential
     try {
-      fresh = await refreshWithSingleflight(provider, writeUid, credential, AbortSignal.timeout(30_000))
+      fresh = await refreshWithSingleflight(provider, writeUid, credential, AbortSignal.timeout(30_000), storageRealm)
     } catch (refreshErr) {
       const reason = refreshErr instanceof Error ? refreshErr.message : String(refreshErr)
       if (shouldMarkNeedsReloginForRefresh(providerId, refreshErr)) {
@@ -668,7 +661,7 @@ async function withRefreshRetry<T>(
  * - `enterpriseId`：续期请求的必填头 `X-Enterprise-Id`，漏了企业账号**永远续期失败**
  *   （`src/providers/buddy.ts:194-196` 明确记了这条）。
  *
- * `domain` 也必须落实：`AccountPoolDO.migrateBuddyIds` 用
+ * `domain` 也必须落实：`migrateBuddyProviderId` 用
  * 「`provider === 'workbuddy'` **且** domain 不含 `workbuddy.ai`」判定为
  * 「本项目早期把国内版叫 workbuddy 时存下的账号」并迁到 `buddy`
  * （`src/pool/AccountPoolDO.ts:178-181`）。国际版登录若 domain 为空串，
@@ -906,38 +899,6 @@ function deviceTtlSeconds(body: Record<string, unknown> | null): number {
   return typeof value === 'string' && /^\d+$/.test(value) ? Number(value) : NaN
 }
 
-/** 社区管理路径只提供已鉴权的状态查询和清除，不参与静态资源分发。 */
-function deviceStatusAlias(path: string) {
-  if (path === '/panel/api/device_token') return { panel: true, uid: undefined }
-  if (path === '/settings/device-token') return { panel: false, uid: undefined }
-  const panel = /^\/panel\/api\/accounts\/([^/]+)\/device_token$/.exec(path)
-  if (panel) return { panel: true, uid: panel[1] }
-  const settings = /^\/settings\/device-token\/accounts\/([^/]+)$/.exec(path)
-  return settings ? { panel: false, uid: settings[1] } : undefined
-}
-
-function deviceStatusResponse(uid?: string, alias?: ReturnType<typeof deviceStatusAlias>): Response {
-  const status = getDeviceTokenStatus(Date.now(), uid)
-  if (!alias) return json({ ok: true, status })
-  const { mode, source, ready, stale, expired, downgraded, platform, issuedAt, updatedAt, expiresAt } = status
-  const fields = { ready, stale, expired, downgraded, platform, token_prefix: status.tokenPrefix }
-  if (alias.panel) {
-    const iso = (ms?: number) => ms ? new Date(ms).toISOString() : undefined
-    return json({
-      ...fields, mode: mode === 'account_push' ? 'push_per_account' : mode === 'push' ? 'push_global' : mode,
-      source: source === 'account_push' ? 'push' : source, token_len: status.tokenLen,
-      issued_at: iso(issuedAt), updated_at: iso(updatedAt), expires_at: iso(expiresAt),
-      active_accounts: status.pushedAccountCount,
-    })
-  }
-  return json({
-    ...fields, mode: mode === 'account_push' ? 'push' : mode, source, length: status.tokenLen,
-    issued_at: issuedAt ? issuedAt / 1000 : undefined, updated_at: updatedAt / 1000, expires_at: expiresAt / 1000,
-    ...(uid ? { effective_source: source, has_account_push: source === 'account_push' }
-      : { loaded: ready, pushed_accounts: status.pushedAccountCount, intl_enabled: status.intlEnabled }),
-  })
-}
-
 function loginWarningResponse(warning: LoginWarning): Response {
   const res = json({ error: warning }, warning.retryAt ? 429 : 409)
   if (warning.retryAt) {
@@ -956,19 +917,20 @@ async function startBuddyLogin(env: Env, body: BuddyLoginInput): Promise<Respons
   const chatBase = realm === 'global' ? WORKBUDDY_INTL.chatBase : resolveUpstream(env).chat
   const pool = env.ACCOUNT_POOL.get(env.ACCOUNT_POOL.idFromName(realm))
   let attemptId: string | undefined
+  let uid: string | undefined
   if (realm === 'cn') {
-    const uid = body.uid
-    if (uid !== undefined && !validBuddyUid(uid)) {
+    if (body.uid !== undefined && !validBuddyUid(body.uid)) {
       return json({ error: { type: 'invalid_uid', message: '国内版账号 UID 格式不正确。' } }, 400)
     }
+    uid = body.uid
     const attempt = await pool.beginBuddyLogin(uid, body.force === true)
     if ('type' in attempt) return loginWarningResponse(attempt)
     attemptId = attempt.id
   }
   try {
-    const { state, authUrl } = await startLogin({ chatBase, realm })
+    const { state, authUrl } = await startLogin({ chatBase, realm, uid })
     const createdAt = Date.now()
-    await pool.saveLoginSession(state, { kind: 'buddy', realm, provider, createdAt, attemptId }, createdAt + LOGIN_STATE_TTL_MS)
+    await pool.saveLoginSession(state, { kind: 'buddy', realm, provider, createdAt, attemptId, uid }, createdAt + LOGIN_STATE_TTL_MS)
     return json({ ok: true, state, authUrl, realm, provider, expiresInMs: LOGIN_STATE_TTL_MS })
   } catch (error) {
     return json({ error: { message: error instanceof Error ? error.message : String(error), type: 'login_start_failed' } }, 502)
@@ -984,8 +946,10 @@ async function pollBuddyLogin(
   const chatBase = realm === 'global' ? WORKBUDDY_INTL.chatBase : resolveUpstream(env).chat
   const receipt = (uid: string) => json({ done: true, encrypted: true, uid, provider, realm })
   if (realm === 'cn' && validBuddyUid(payload.completedUid)) return receipt(payload.completedUid)
-  // 升级前已签发的短期会话没有 attemptId，仍可在原有效期内完成。
   const id = typeof payload.attemptId === 'string' ? payload.attemptId : undefined
+  if (realm === 'cn' && !id) {
+    return json({ error: { type: 'expired_login', message: '旧授权会话已失效，请重新发起登录。' } }, 409)
+  }
   const claim = id ? await pool.claimBuddyPoll(state, id) : undefined
   if (claim === 'busy') return json({ done: false, message: '正在确认授权，请稍候。' })
   if (claim === 'expired') {
@@ -998,7 +962,8 @@ async function pollBuddyLogin(
   try {
     let cred: LoginCredential | undefined
     try {
-      cred = await pollLogin({ chatBase, realm, state })
+      const uid = realm === 'cn' && validBuddyUid(payload.uid) ? payload.uid : undefined
+      cred = await pollLogin({ chatBase, realm, state, uid })
     } catch (error) {
       return json({ error: { message: error instanceof Error ? error.message : String(error), type: 'login_poll_failed' } }, 502)
     }
@@ -1007,7 +972,8 @@ async function pollBuddyLogin(
       return json({ error: { type: 'invalid_uid', message: '上游返回的 UID 含非法字符，已拒绝入库。' } }, 502)
     }
     const credential = toProviderCredential(provider, { ...cred, realm })
-    if (id && lease) {
+    if (realm === 'cn') {
+      if (!id || !lease) return json({ done: false }, 409)
       const result = await pool.commitBuddyLogin(state, id, lease, credential)
       if ('type' in result) return loginWarningResponse(result)
       if (!result.committed) return receipt(result.uid)
@@ -1943,14 +1909,11 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
   // `/panel/*` 下不存在的文件直接 404（面板用 hash 路由，不需要服务端回落到 index.html）。
   // ⚠️ 不能落进下面的鉴权分支：那会对一个静态路径返回 401 JSON，让人误以为是密钥问题。
   // 只拦带尾斜杠的子路径；`/panel` 本身在下面 302 到 `/panel/`。
-  const deviceAlias = deviceStatusAlias(path)
   if (path.startsWith('/panel/')) {
-    if (!deviceAlias) {
-      return new Response('Not Found', {
-        status: 404,
-        headers: { ...securityHeaders(), 'x-robots-tag': 'noindex, nofollow', 'content-type': 'text/plain; charset=utf-8' },
-      })
-    }
+    return new Response('Not Found', {
+      status: 404,
+      headers: { ...securityHeaders(), 'x-robots-tag': 'noindex, nofollow', 'content-type': 'text/plain; charset=utf-8' },
+    })
   }
 
   // ── /favicon.ico：返回站点图标（回落 204） ──
@@ -2273,6 +2236,8 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
             env,
             pool,
             providerId,
+            account.uid,
+            account.realm,
             credential,
             (c) => provider.balance!(c, AbortSignal.timeout(20_000)),
           )
@@ -2335,9 +2300,10 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
     }
     const realm = body.realm ?? 'cn'
     const pool = env.ACCOUNT_POOL.get(env.ACCOUNT_POOL.idFromName(realm))
+    const local = realm === 'cn' && (await pool.getAccount(body.uid))?.provider === 'buddy'
     await pool.removeCredential(body.uid)
     await pool.removeAccount(body.uid)
-    clearDeviceToken({ uid: body.uid })
+    if (local) clearDeviceToken({ uid: body.uid })
     return json({ ok: true, removed: body.uid, realm })
   }
 
@@ -3712,7 +3678,9 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
         continue
       }
       try {
-        const status = await fetchCompensationStatus({ uid: account.uid, accessToken }, env)
+        const status = await fetchCompensationStatus({
+          uid: account.uid, accessToken, realm: account.realm === 'global' ? 'global' : 'cn',
+        }, env)
         results.push({
           uid: account.uid,
           nickname: account.nickname,
@@ -3771,7 +3739,8 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
       try {
         // ⚠️ 领之前先查一次：已经领过的**不要**白打上游（一次性写操作尤其要克制），
         // 也避免把「已领取」误报成「领取失败」。
-        const status = await fetchCompensationStatus({ uid: account.uid, accessToken }, env)
+        const billing = { uid: account.uid, accessToken, realm: account.realm === 'global' ? 'global' : 'cn' } as const
+        const status = await fetchCompensationStatus(billing, env)
         if (status === undefined) {
           results.push({ uid: account.uid, ok: false, detail: '查不到补偿状态（上游无此活动或形态已变）' })
           continue
@@ -3784,7 +3753,7 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
           results.push({ uid: account.uid, ok: false, detail: '补偿活动已结束' })
           continue
         }
-        const r = await claimCompensation({ uid: account.uid, accessToken }, env)
+        const r = await claimCompensation(billing, env)
         results.push({
           uid: account.uid,
           nickname: account.nickname,
@@ -3857,7 +3826,7 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
             } catch (err) {
               if (isCheckinAuthFailure(err) && boundIntl.refresh !== undefined && credential.refreshToken !== '') {
                 try {
-                  credential = await refreshWithSingleflight(boundIntl, account.uid, credential, AbortSignal.timeout(20_000))
+                  credential = await refreshWithSingleflight(boundIntl, account.uid, credential, AbortSignal.timeout(20_000), account.realm)
                   await pool.putCredential(account.uid, credential, Date.now()).catch(() => {})
                 } catch (refreshErr) {
                   const msg = refreshErr instanceof Error ? refreshErr.message : String(refreshErr)
@@ -3971,9 +3940,11 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
         continue
       }
       const bound = providerId === DEFAULT_PROVIDER ? bindBuddy(env) : provider
-      const beforeExtras = snapshotCredentialExtras(credential)
+      let beforeExtras = snapshotCredentialExtras(credential)
+      let checkinVersion: string | null | undefined = null
       const checkinStartedAt = Date.now()
       try {
+        checkinVersion = await checkinCredentialVersion(pool, providerId, account.uid, credential)
         let r: Awaited<ReturnType<NonNullable<Provider['checkin']>>>
         try {
           r = await bound.checkin!(credential, AbortSignal.timeout(30_000))
@@ -3981,8 +3952,12 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
           // 与 cron 同口径：凭据刚好过期时 401/403（含 UpstreamError 与 Raccoon 业务码）自动续期后重签一次
           if (isCheckinAuthFailure(err) && bound.refresh !== undefined && credential.refreshToken !== '') {
             try {
-              credential = await refreshWithSingleflight(bound, account.uid, credential, AbortSignal.timeout(20_000))
-              await pool.putCredential(account.uid, credential, Date.now()).catch(() => {})
+              checkinVersion = null
+              const fresh = await refreshWithSingleflight(bound, account.uid, credential, AbortSignal.timeout(20_000), account.realm)
+              await pool.putCredential(account.uid, fresh, Date.now())
+              credential = fresh
+              beforeExtras = snapshotCredentialExtras(fresh)
+              checkinVersion = await checkinCredentialVersion(pool, providerId, account.uid, fresh)
             } catch (refreshErr) {
               if (providerId === DEFAULT_PROVIDER && isRefreshRevokedError(refreshErr)) {
                 await recordRevokedCredential(pool, providerId, account.uid, refreshErr, credential)
@@ -4054,8 +4029,8 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
           ok: false, detail: errMsg,
         })
       } finally {
-        if (snapshotCredentialExtras(credential) !== beforeExtras) {
-          await syncCredentialExtras(pool, account.uid, credential, Date.now())
+        if (checkinVersion !== null && snapshotCredentialExtras(credential) !== beforeExtras) {
+          await syncCredentialExtras(pool, account.uid, credential, Date.now(), checkinVersion)
         }
       }
     }
@@ -4352,8 +4327,8 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
     return json({ ok: true, refreshed: res.refreshed, status: res.status })
   }
   const acctDtMatch = /^\/admin\/accounts\/([^/]+)\/device-token$/.exec(path)
-  if (path === '/admin/device-token' || acctDtMatch || deviceAlias) {
-    const encodedUid = acctDtMatch?.[1] ?? deviceAlias?.uid
+  if (path === '/admin/device-token' || acctDtMatch) {
+    const encodedUid = acctDtMatch?.[1]
     let uid: string | undefined
     if (encodedUid !== undefined) {
       try {
@@ -4361,31 +4336,35 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
       } catch {
         return json({ error: { message: 'uid 编码非法' } }, 400)
       }
-      if (acctDtMatch && uid.startsWith('workbuddy:')) {
+      if ((url.searchParams.get('realm') ?? 'cn') !== 'cn') return json({ error: { message: '仅支持国内版' } }, 400)
+      if (/^(?:work)?buddy:/.test(uid)) {
         // 历史国内版别名与现行国际版存储键同形，仅在能确认国内版归属时折叠。
-        const bare = uid.slice('workbuddy:'.length)
-        if (!validBuddyUid(bare) || (url.searchParams.get('realm') ?? 'cn') !== 'cn') {
+        const bare = normalizeBuddyUid(uid)
+        if (!validBuddyUid(bare) || uid !== uid.trim()) {
           return json({ error: { message: '国内版账号标识或分片非法' } }, 400)
         }
         const cn = env.ACCOUNT_POOL.get(env.ACCOUNT_POOL.idFromName('cn'))
         const intl = env.ACCOUNT_POOL.get(env.ACCOUNT_POOL.idFromName('global'))
-        const [current, legacy, foreign] = await Promise.all([cn.getAccount(bare), cn.getAccount(uid), intl.getAccount(uid)])
-        const account = current ?? legacy
-        if (foreign || (current && legacy) || account?.provider !== 'buddy' || account.realm !== 'cn') {
+        const keys = [bare, 'buddy:' + bare, 'workbuddy:' + bare]
+        const lookup = (pool: typeof cn) => Promise.all(keys.map(key => pool.getAccount(key)))
+        const [local, foreign] = await Promise.all([lookup(cn), lookup(intl)])
+        const owners = local.filter(Boolean)
+        if (foreign.some(Boolean) || owners.length !== 1 || owners[0]?.provider !== 'buddy' || owners[0].realm !== 'cn') {
           return json({ error: { message: '无法确认历史标识对应的国内版账号，请使用国内版原始 UID。' } }, 400)
         }
         uid = bare
       }
       if (!validBuddyUid(uid)) return json({ error: { message: 'uid 非法' } }, 400)
     }
-    if (request.method === 'GET') return deviceStatusResponse(uid, deviceAlias)
+    const statusResponse = () => json({ ok: true, status: getDeviceTokenStatus(Date.now(), uid) })
+    if (request.method === 'GET') return statusResponse()
     if (request.method === 'DELETE') {
-      const all = !deviceAlias && !uid && ['1', 'true'].includes(url.searchParams.get('all') ?? '')
+      const all = !uid && ['1', 'true'].includes(url.searchParams.get('all') ?? '')
       clearDeviceToken({ uid, all })
-      return deviceStatusResponse(uid, deviceAlias)
+      return statusResponse()
     }
-    if (request.method !== 'PUT' || deviceAlias) {
-      return json({ error: { message: '该路径不支持此操作。' } }, 405, { allow: deviceAlias ? 'GET, DELETE' : 'GET, PUT, DELETE' })
+    if (request.method !== 'PUT') {
+      return json({ error: { message: '该路径不支持此操作。' } }, 405, { allow: 'GET, PUT, DELETE' })
     }
     let body: Record<string, unknown>
     try {
@@ -4401,7 +4380,7 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
       platform: body?.platform ?? request.headers.get('X-Device-Platform'),
     })
     if (!saved.ok) return json({ error: { message: saved.error } }, 400)
-    return deviceStatusResponse(uid)
+    return statusResponse()
   }
 
   // ── 系统自带更新管理（仅限主密钥 Bearer 鉴权，子密钥已被上方鉴权拦截） ──
@@ -4482,7 +4461,11 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
     return json({ ok: true, config })
   }
   if (path === '/admin/config/safety' && request.method === 'POST') {
-    const body = (await request.json().catch(() => ({}))) as Record<string, unknown>
+    const body = await request.json().catch(() => null) as Record<string, unknown> | null
+    if (!body || typeof body !== 'object' || Array.isArray(body)) return jsonError(400, '配置必须是 JSON 对象', 'invalid_config')
+    if (body.limitChat !== undefined && typeof body.limitChat !== 'boolean') {
+      return jsonError(400, 'limitChat 必须是布尔值。', 'invalid_config')
+    }
     const cnPool = env.ACCOUNT_POOL.get(env.ACCOUNT_POOL.idFromName('cn'))
     const config = await cnPool.setSafetyConfig(body)
     const globalPool = env.ACCOUNT_POOL.get(env.ACCOUNT_POOL.idFromName('global'))
@@ -5363,7 +5346,7 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
         const claimed = tasks.filter((t) => t.claimed)
         const sumCredit = (list: typeof tasks): number => list.reduce((acc, t) => acc + t.credit, 0)
         const checkin = realm === 'cn'
-          ? await checkinActivity({ uid: a.uid, accessToken: credential.accessToken }, env).catch(() => undefined)
+          ? await checkinActivity({ uid: a.uid, accessToken: credential.accessToken, realm }, env).catch(() => undefined)
           : undefined
         out.push({
           uid: a.uid,
@@ -5599,21 +5582,6 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
     })
   }
 
-  if (path === '/admin/buddy/guard' || path === '/admin/buddy/guard/clear') {
-    const pool = env.ACCOUNT_POOL.get(env.ACCOUNT_POOL.idFromName('cn'))
-    if (path.endsWith('/clear')) {
-      if (request.method !== 'POST') return json({ error: { message: '解除保护请使用 POST。' } }, 405)
-      await pool.clearBuddyGate()
-    } else if (request.method === 'POST') {
-      const body = await request.json().catch(() => undefined) as { limitChat?: unknown } | undefined
-      if (typeof body?.limitChat !== 'boolean') return json({ error: { message: 'limitChat 必须是布尔值。' } }, 400)
-      await pool.setBuddyChatLimit(body.limitChat)
-    } else if (request.method !== 'GET') {
-      return json({ error: { message: '仅支持 GET 和 POST。' } }, 405)
-    }
-    return json({ realm: 'cn', ...await pool.buddyGuardStatus() })
-  }
-
   // ── IP 级 WAF 护栏状态（面板要能看出「是不是 IP 被拦了」） ──
   if (path === '/admin/waf' && request.method === 'GET') {
     const realm = url.searchParams.get('realm') ?? 'cn'
@@ -5779,14 +5747,28 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
       // ⚠️ 存储 key 加供应商前缀。
       // 不同供应商的 uid 空间互相独立，可能出现同 uid 不同家的情况；
       // 不加前缀会互相覆盖凭据（表现为「导入 B 家后 A 家坏了」）。
-      const storageUid = providerId === DEFAULT_PROVIDER ? credential.uid : `${providerId}:${credential.uid}`
+      const legacy = realmOf === 'cn' && providerId === WORKBUDDY_INTL.id
+      const storageUid = providerId === DEFAULT_PROVIDER || (legacy && credential.uid.startsWith('workbuddy:'))
+        ? credential.uid : `${providerId}:${credential.uid}`
 
       const pool = env.ACCOUNT_POOL.get(env.ACCOUNT_POOL.idFromName(realmOf))
       try {
-        await pool.createAccount(
+        if (legacy) {
+          const domain = credential.extras.domain
+          if (domain?.includes('workbuddy.ai')) throw new Error('国际版域名与国内分片冲突')
+          // 两侧已有同键账号时，无域名的旧声明不能用来覆盖任一侧。
+          if (!domain && await pool.getAccount(storageUid) &&
+              await env.ACCOUNT_POOL.get(env.ACCOUNT_POOL.idFromName('global')).getAccount(storageUid)) {
+            throw new Error('跨分片同名账号请显式声明 buddy 或提供国内域名')
+          }
+          credential.provider = providerId = DEFAULT_PROVIDER
+        }
+        if (providerId === 'buddy' && realmOf !== 'cn') throw new Error('国内版凭据分片错误')
+        const account = await pool.createAccount(
           { uid: storageUid, nickname: credential.nickname, realm: realmOf, provider: providerId },
           now,
         )
+        if (account.provider !== providerId) throw new Error('账号已属于其他供应商，拒绝覆盖凭据')
         await pool.revive(storageUid, now)
         await pool.putCredential(storageUid, credential, now)
       } catch (error) {
@@ -5926,7 +5908,10 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
       realm?: unknown
     }
     const explicitRealm = typeof body.realm === 'string' && body.realm !== '' ? body.realm : undefined
-    const onlyUid = typeof body.uid === 'string' && body.uid !== '' ? body.uid : undefined
+    if (body.uid !== undefined && (typeof body.uid !== 'string' || !body.uid.trim() || body.uid !== body.uid.trim())) {
+      return jsonError(400, '探测账号 UID 非法', 'invalid_request')
+    }
+    const onlyUid = body.uid
     const wantedModel = typeof body.model === 'string' && body.model !== '' ? body.model : undefined
 
     /**
@@ -5954,18 +5939,20 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
      * 这与本文件既有的 `otherRealm = realm === 'cn' ? 'global' : 'cn'` 模式一致
      *（见 `src/index.ts:440` 附近的同类处理）。
      */
+    if (explicitRealm && explicitRealm !== 'cn' && explicitRealm !== 'global') return jsonError(400, '分片非法', 'invalid_request')
     let realm = explicitRealm ?? 'cn'
     let stub = env.ACCOUNT_POOL.get(env.ACCOUNT_POOL.idFromName(realm))
     const now = Date.now()
     let all = await stub.listAccounts(realm, now)
     let targets = onlyUid === undefined ? all : all.filter((a) => a.uid === onlyUid)
 
-    if (onlyUid !== undefined && targets.length === 0 && explicitRealm === undefined) {
+    if (onlyUid !== undefined && explicitRealm === undefined) {
       const other = realm === 'cn' ? 'global' : 'cn'
       const otherStub = env.ACCOUNT_POOL.get(env.ACCOUNT_POOL.idFromName(other))
       const otherAll = await otherStub.listAccounts(other, now)
       const otherTargets = otherAll.filter((a) => a.uid === onlyUid)
       if (otherTargets.length > 0) {
+        if (targets.length) return jsonError(400, '两个分片存在同名账号，请指定 realm', 'invalid_request')
         realm = other
         stub = otherStub
         all = otherAll
@@ -6006,7 +5993,7 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
     const results: Array<Record<string, unknown>> = []
     for (const acct of targets) {
       const providerId = acct.provider ?? DEFAULT_PROVIDER
-      const model = wantedModel ?? `${providerId}/auto`
+      const model = wantedModel?.includes('/') ? wantedModel : `${providerId}/${wantedModel ?? 'auto'}`
       const stateBefore = diagnoseAccount(acct, Date.now())
       const startedAt = Date.now()
 
@@ -6014,7 +6001,7 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
       // 用内部 Request 走真实网关链路，等价于一次真实调用但拿到结构化结果。
       const probeReq = new Request('https://internal/v1/chat/completions', {
         method: 'POST',
-        headers: { 'content-type': 'application/json', authorization: `Bearer ${env.API_KEY ?? ''}` },
+        headers: { 'content-type': 'application/json', 'x-flr-account': acct.uid },
         // ⚠️ 超时：见上方 `PROBE_TIMEOUT_MS` 的说明。缺了它，串行探测最坏 N×60 秒。
         signal: AbortSignal.timeout(PROBE_TIMEOUT_MS),
         body: JSON.stringify({
@@ -6035,7 +6022,7 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
       let detail = ''
       let verdict = 'healthy'
       try {
-        const gatewayResult = await handleChatCompletions(probeReq, env, realm, ctx)
+        const gatewayResult = await handleChatCompletions(probeReq, env, realm, ctx, 1, { providerId, single: !!onlyUid })
         if (gatewayResult.response.ok) {
           ok = true
         } else {
@@ -7467,7 +7454,7 @@ async function runWithModelFallback(input: {
   realm: string
   ctx?: ExecutionContext
   allowedModels?: string[]
-  call: (req: Request) => Promise<{ response: Response }>
+  call: (req: Request) => Promise<GatewayResult>
 }): Promise<Response> {
   const { request, env, realm, allowedModels, call } = input
   let fallbackCfg: { enabled: boolean; map: Record<string, string[]> } | undefined
@@ -7498,8 +7485,9 @@ async function runWithModelFallback(input: {
   }
 
   let hops = 0
-  let lastRes = (await call(currentReq)).response
-  while (!lastRes.ok && [429, 502, 503].includes(lastRes.status) && parsedBody !== undefined && currentModel !== '') {
+  let result = await call(currentReq)
+  let lastRes = result.response
+  while (!result.buddyLimitUntil && !lastRes.ok && [429, 502, 503].includes(lastRes.status) && parsedBody !== undefined && currentModel !== '') {
     const errPreview = await lastRes.clone().text().catch(() => '')
     // 仅对模型限流（6004 / 14003 / rate_limit / 整池冷却）触发降级，绝不对参数错/鉴权错/余额不足降级
     const isRateOrCool = /6004|14003|rate_limit|cooling|cooldown|no_available_account|全部不可用|限流|冷却/i.test(errPreview)
@@ -7528,7 +7516,8 @@ async function runWithModelFallback(input: {
       body: nextBody,
       signal: request.signal,
     })
-    lastRes = (await call(currentReq)).response
+    result = await call(currentReq)
+    lastRes = result.response
   }
 
   if (lastRes.ok && currentModel !== '' && currentModel !== origModel) {
@@ -7987,7 +7976,7 @@ export async function refreshExpiringCredentials(
     if (task.tier === 'keepalive') touchedKeepaliveSites.add(providerId)
 
     try {
-      const fresh = await refreshWithSingleflight(provider, account.uid, credential, AbortSignal.timeout(30_000))
+      const fresh = await refreshWithSingleflight(provider, account.uid, credential, AbortSignal.timeout(30_000), account.realm)
       await pool.putCredential(account.uid, fresh, Date.now())
       summary.refreshed += 1
       console.log(
@@ -8235,6 +8224,7 @@ export async function executeAccountBalanceRefresh(
         account.uid,
         credential,
         options.signal === undefined ? AbortSignal.timeout(30_000) : makeSignal(30_000),
+        account.realm,
       )
       await pool.putCredential(account.uid, fresh, now)
       console.log(`[${tag}] ${providerId} ${account.uid} 续期成功，重试余额查询`)
@@ -8619,7 +8609,8 @@ export async function runScheduledProviderCheckins(
           if (credential === undefined) continue
 
           try {
-            const beforeCheckinExtras = snapshotCredentialExtras(credential)
+            let beforeCheckinExtras = snapshotCredentialExtras(credential)
+            let checkinVersion: string | null | undefined = await checkinCredentialVersion(pool, providerId, account.uid, credential)
             const checkinStartedAt = Date.now()
             let result: Awaited<ReturnType<NonNullable<Provider['checkin']>>>
             try {
@@ -8627,8 +8618,12 @@ export async function runScheduledProviderCheckins(
             } catch (err) {
               if (isCheckinAuthFailure(err) && provider.refresh !== undefined && credential.refreshToken !== '') {
                 try {
-                  credential = await refreshWithSingleflight(provider, account.uid, credential, AbortSignal.timeout(20_000))
-                  await pool.putCredential(account.uid, credential, Date.now()).catch(() => {})
+                  checkinVersion = null
+                  const fresh = await refreshWithSingleflight(provider, account.uid, credential, AbortSignal.timeout(20_000), account.realm)
+                  await pool.putCredential(account.uid, fresh, Date.now())
+                  credential = fresh
+                  beforeCheckinExtras = snapshotCredentialExtras(fresh)
+                  checkinVersion = await checkinCredentialVersion(pool, providerId, account.uid, fresh)
                 } catch (refreshErr) {
                   const msg = refreshErr instanceof Error ? refreshErr.message : String(refreshErr)
                   if (shouldMarkNeedsReloginForRefresh(providerId, refreshErr)) {
@@ -8648,8 +8643,8 @@ export async function runScheduledProviderCheckins(
                 throw err
               }
             } finally {
-              if (snapshotCredentialExtras(credential) !== beforeCheckinExtras) {
-                await syncCredentialExtras(pool, account.uid, credential, Date.now())
+              if (checkinVersion !== null && snapshotCredentialExtras(credential) !== beforeCheckinExtras) {
+                await syncCredentialExtras(pool, account.uid, credential, Date.now(), checkinVersion)
               }
             }
 

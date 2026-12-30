@@ -65,7 +65,7 @@ export class TaskRunnerDO extends DurableObject<Env> {
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env)
     ctx.blockConcurrencyWhile(async () => {
-      migrate(ctx.storage.sql)
+      migrate(ctx.storage.sql, ctx.storage)
     })
   }
 

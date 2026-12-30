@@ -20,11 +20,12 @@
  *    - 100% 使用 Web Standard `crypto.subtle` 实现，兼容 Cloudflare Workers 与 Node 22+。
  *
  * 3. **安全红线**：
- *    - 临时云凭证仅驻留进程内存（按 `uid` 缓存 + 到期前 60s 提前失效 + 同号并发 singleflight），绝不落盘；
+ *    - 临时云凭证仅驻留进程内存（按分片、账号和企业缓存，到期前 60s 提前失效），绝不落盘；
  *    - 任何日志与异常文本统一经 `redactThreeDSecrets` 脱敏，绝不回显 `ck_t_` 或 `Bearer` 令牌。
  */
 
 import { parseEnabled, resolveUpstream, type Env } from '../env.js'
+import { isRevokedBuddyResponse } from './auth.js'
 import { classify, UpstreamError } from './client.js'
 import { resolveDeviceToken } from './device-token.js'
 import { clientIdentityHeaders, desktopUserAgent } from './headers.js'
@@ -340,9 +341,17 @@ export function resolveManualThreeDCredential(
   return undefined
 }
 
-/**
- * 调用官方 `POST {chatBase}/v2/api-keys` 换取 900s `ck_t_` 临时云凭证。
- */
+// 先识别国内账号的明确吊销，避免当作普通 401 续期或重签临时凭证。
+function checkThreeDSession(raw: string, httpStatus: number): void {
+  if (raw.includes('12153') && isRevokedBuddyResponse(raw)) {
+    throw new UpstreamError({
+      kind: 'session_dead', httpStatus, code: 12153, raw,
+      message: '3D 请求的国内版会话已被吊销（12153）', detail: 'code=12153',
+    })
+  }
+}
+
+/** 调用官方 `POST {chatBase}/v2/api-keys` 换取 900s `ck_t_` 临时云凭证。 */
 export async function fetchClientTempKey(
   ctx: ThreeDAccountContext,
   env: Env,
@@ -398,12 +407,15 @@ export async function fetchClientTempKey(
   }
 
   const rawText = await res.text().catch(() => '')
+  if (!isGlobal) checkThreeDSession(rawText, res.status)
   if (!res.ok) {
     // 401 说明账号本身的 OAuth accessToken 已过期，交给外层媒体路由器触发 provider.refresh 再试！
     if (res.status === 401) {
       throw new UpstreamError({
         kind: 'auth_error',
         httpStatus: 401,
+        code: classify(res.status, rawText).code,
+        raw: rawText,
         message: '签发 3D 临时凭证时账号 OAuth 令牌鉴权失败 (HTTP 401)',
         detail: redactThreeDSecrets(rawText.slice(0, 200)),
       })
@@ -491,13 +503,17 @@ function waitWithSignal<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T
   })
 }
 
+function threeDCacheKey(ctx: ThreeDAccountContext): string {
+  return JSON.stringify([ctx.uid, ctx.realm ?? 'cn', ctx.enterpriseId ?? ''])
+}
+
 /**
- * 按 `uid` 维护临时云凭证的内存缓存与并发 Singleflight 合并。
+ * 仅同一分片、账号和企业共享临时云凭证与在途签发。
  *
  * - 手工环境变量覆盖优先；
  * - 缓存命中需满足 `now < expiresAt - AUTO_KEY_MARGIN_MS`（提前 60s 刷新）；
- * - 同一 `uid` 并发取凭证只向 `/v2/api-keys` 发一次请求，且单个等待方取消不中断底层飞行请求；
- * - 上游 `tcproxy` 返回 401/403/`AuthFailure*` 时由调用方触发 `invalidate(uid)` 清缓存重签。
+ * - 单个等待方取消不中断底层请求；
+ * - 上游 `tcproxy` 返回 401/403/`AuthFailure*` 时只清当前账号上下文的缓存。
  */
 export class ThreeDCredentialManager {
   private readonly cache = new Map<string, CachedTempKey>()
@@ -519,11 +535,16 @@ export class ThreeDCredentialManager {
     this.flights.clear()
   }
 
-  /** 使指定账号的缓存凭证立即失效（同时清完整 uid 与裸 uid 键）。 */
-  invalidate(uid: string): void {
-    if (!uid) return
-    this.cache.delete(uid)
-    this.cache.delete(cleanUidOf(uid))
+  /** 保留旧的按 UID 清理入口。请求失败时传完整上下文，避免误清其他分片。 */
+  invalidate(target: ThreeDAccountContext | string): void {
+    if (typeof target !== 'string') {
+      this.cache.delete(threeDCacheKey(target))
+      return
+    }
+    for (const key of this.cache.keys()) {
+      const [uid] = JSON.parse(key)
+      if (uid === target || uid === cleanUidOf(target)) this.cache.delete(key)
+    }
   }
 
   async resolve(
@@ -552,7 +573,7 @@ export class ThreeDCredentialManager {
     }
 
     const now = options.nowMs ?? Date.now()
-    const cacheKey = ctx.uid
+    const cacheKey = threeDCacheKey(ctx)
     const hit = this.cache.get(cacheKey)
     if (hit !== undefined) {
       if (now < hit.expiresAt - AUTO_KEY_MARGIN_MS) {
@@ -905,7 +926,7 @@ export function parseThreeDState(raw: unknown, fallbackJobId = ''): ThreeDState 
   }
 }
 
-function classifyTc3Rejection(httpStatus: number, tcCode: string, message: string): UpstreamError {
+function classifyTc3Rejection(httpStatus: number, tcCode: string, message: string, raw?: string): UpstreamError {
   const safeMsg = redactThreeDSecrets(message).slice(0, 400)
   const isTcAuth =
     httpStatus === 401
@@ -917,6 +938,8 @@ function classifyTc3Rejection(httpStatus: number, tcCode: string, message: strin
     return new UpstreamError({
       kind: 'auth_error',
       httpStatus: httpStatus >= 400 ? httpStatus : 401,
+      code: raw === undefined ? undefined : classify(httpStatus, raw).code,
+      raw,
       message: `3D 上游鉴权拒绝${tcCode ? ` (${tcCode})` : ''}：${safeMsg}`,
       detail: safeMsg,
     })
@@ -1058,6 +1081,7 @@ export async function callThreeDProxy(
     }
 
     const rawText = await res.text().catch(() => '')
+    if (!isGlobal) checkThreeDSession(rawText, res.status)
     let parsed: Record<string, unknown> | undefined
     try {
       const v = JSON.parse(rawText) as unknown
@@ -1070,7 +1094,7 @@ export async function callThreeDProxy(
 
     if (parsed === undefined) {
       if (res.status === 401 || res.status === 403) {
-        manager.invalidate(ctx.uid)
+        manager.invalidate(ctx)
         if (!cred.fromManual && attempt === 0) continue
       }
       const safeRaw = redactThreeDSecrets(rawText.slice(0, 300))
@@ -1079,6 +1103,7 @@ export async function callThreeDProxy(
         kind: c.kind,
         httpStatus: res.status,
         code: c.code,
+        raw: rawText,
         message: `3D tcproxy 非 JSON 响应 (HTTP ${res.status})：${safeRaw}`,
         detail: safeRaw,
       })
@@ -1102,7 +1127,7 @@ export async function callThreeDProxy(
         const tcMsg = typeof innerErr.Message === 'string' ? innerErr.Message : ''
         const isTcAuth = res.status === 401 || res.status === 403 || tcCode.startsWith('AuthFailure')
         if (isTcAuth) {
-          manager.invalidate(ctx.uid)
+          manager.invalidate(ctx)
           // 若本次使用的是缓存中的旧凭证（或首轮自动签发凭证失效），清缓存后重签重试一次
           if (!cred.fromManual && attempt === 0) continue
         }
@@ -1111,7 +1136,7 @@ export async function callThreeDProxy(
 
       if (res.status >= 400) {
         if (res.status === 401 || res.status === 403) {
-          manager.invalidate(ctx.uid)
+          manager.invalidate(ctx)
           if (!cred.fromManual && attempt === 0) continue
         }
         throw classifyTc3Rejection(res.status, '', JSON.stringify(responseEnvelope))
@@ -1123,7 +1148,7 @@ export async function callThreeDProxy(
     // 顶层错误（如 APISIX 网关或代理层直接返回 `{error, message}` 或 `{code, msg}`）
     if (res.status >= 400 || parsed.error !== undefined || (typeof parsed.code === 'number' && parsed.code !== 0)) {
       if (res.status === 401 || res.status === 403) {
-        manager.invalidate(ctx.uid)
+        manager.invalidate(ctx)
         if (!cred.fromManual && attempt === 0) continue
       }
       const msg = typeof parsed.message === 'string'
@@ -1131,7 +1156,7 @@ export async function callThreeDProxy(
         : typeof parsed.msg === 'string'
           ? parsed.msg
           : rawText.slice(0, 300)
-      throw classifyTc3Rejection(res.status, '', msg)
+      throw classifyTc3Rejection(res.status, '', msg, rawText)
     }
 
     return parsed

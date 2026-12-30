@@ -8,7 +8,6 @@ import { cn, fmtInt } from '@/lib/utils'
 interface DeviceTokenAutoStatus {
   enabled: boolean
   mode: 'win-local' | 'wine' | 'custom-node' | 'off'
-  sdkDir?: string
   lastAttemptAt: number
   lastSuccessAt: number
   nextAttemptAt: number
@@ -71,8 +70,10 @@ export function DeviceTokenSection() {
     staleTime: 10_000,
     refetchInterval: (q) => {
       const current = q.state.data?.status
-      if (!current?.ready) return false
-      if (!current.expiresAt) return current.updatedAt || current.issuedAt ? 60_000 : false
+      if (!current) return false
+      if (!current.ready || !current.expiresAt) {
+        return current.updatedAt || current.issuedAt || current.pushedAccountCount || current.fileConfigured || current.auto.enabled ? 60_000 : false
+      }
       return Math.max(1000, Math.min(60_000, current.expiresAt - Date.now()))
     },
   })
@@ -90,25 +91,12 @@ export function DeviceTokenSection() {
   })
 
   const status = q.data?.status
-  const dotClass = !status || q.isError
-    ? 'bg-zinc-400'
-    : status.expired
-      ? 'bg-[#FF453A]'
-      : status.ready && !status.stale
-        ? 'bg-[#30D158]'
-        : status.ready && status.stale
-          ? 'bg-[#FF9F0A]'
-          : 'bg-zinc-400'
-
-  const stateLabel = q.isError ? '读取失败' : !status
-    ? '检测中…'
-    : status.expired
-      ? '已超期停发'
-      : status.ready && !status.stale
-        ? '已就绪'
-        : status.ready && status.stale
-          ? '已陈旧'
-          : '未就绪'
+  const [dotClass, stateLabel] = q.isError ? ['bg-zinc-400', '读取失败']
+    : !status ? ['bg-zinc-400', '检测中…']
+    : status.expired ? ['bg-[#FF453A]', '已超期停发']
+    : !status.ready ? ['bg-zinc-400', '未就绪']
+    : status.stale ? ['bg-[#FF9F0A]', '已陈旧']
+    : ['bg-[#30D158]', '已就绪']
 
   return (
     <div className="min-w-0 px-4 pt-4 sm:px-6">
@@ -154,7 +142,7 @@ export function DeviceTokenSection() {
               <span className="font-sans tabular-nums">更新：{fmtRelativeTime(status.updatedAt)}</span>
             )}
             {status.pushedAccountCount > 0 && (
-              <span className="font-sans tabular-nums">有效账号数 {status.pushedAccountCount}</span>
+              <span className="font-sans tabular-nums">按号推送有效数 {status.pushedAccountCount}</span>
             )}
             {status.maxAgeSeconds != null && status.maxAgeSeconds > 0 && (
               <span className="font-sans tabular-nums">硬过期上限：{status.maxAgeSeconds}s</span>
@@ -169,26 +157,20 @@ export function DeviceTokenSection() {
         )}
         {status?.expired && status.maxAgeSeconds !== null && (
           <div className="mt-2 rounded-lg border border-[#FF453A]/30 bg-[#FF453A]/[0.08] px-2.5 py-1.5 text-[11.5px] text-[#C92A2A] break-words [overflow-wrap:anywhere] dark:text-[#FF6961]">
-            设备令牌已达到推送有效期或 DEVICE_TOKEN_MAX_AGE_SECONDS 上限，网关已停发该头，不回退到旧记录。
+            令牌已达到推送有效期或 DEVICE_TOKEN_MAX_AGE_SECONDS 上限，已停发。
           </div>
         )}
-        {status?.fileError && (
-          <div className="mt-2 rounded-lg border border-[#FF9F0A]/30 bg-[#FF9F0A]/[0.08] px-2.5 py-1.5 text-[11.5px] text-[#B25000] break-words [overflow-wrap:anywhere] dark:text-[#FFD60A]">
-            文件读取异常：{status.fileError}
+        {status && [
+          status.fileError && `文件读取异常：${status.fileError}`,
+          status.auto.lastError && `自动供给异常：${status.auto.lastError}`,
+          status.ready && status.stale && '距签发或更新已超过 15 分钟，请检查刷新来源。',
+        ].map((message) => message && (
+          <div key={message} className="mt-2 rounded-lg border border-[#FF9F0A]/30 bg-[#FF9F0A]/[0.08] px-2.5 py-1.5 text-[11.5px] text-[#B25000] break-words [overflow-wrap:anywhere] dark:text-[#FFD60A]">
+            {message}
           </div>
-        )}
-        {!status?.ready && status?.auto?.lastError && (
-          <div className="mt-2 rounded-lg border border-[#FF9F0A]/30 bg-[#FF9F0A]/[0.08] px-2.5 py-1.5 text-[11.5px] text-[#B25000] break-words [overflow-wrap:anywhere] dark:text-[#FFD60A]">
-            自动供给异常：{status.auto.lastError}
-          </div>
-        )}
-        {status?.ready && status.stale && (
-          <div className="mt-2 rounded-lg border border-[#FF9F0A]/30 bg-[#FF9F0A]/[0.08] px-2.5 py-1.5 text-[11.5px] text-[#B25000] break-words [overflow-wrap:anywhere] dark:text-[#FFD60A]">
-            距签发或更新已超过 5 分钟。上游是否仍接受该凭据无法从本地状态判断。
-          </div>
-        )}
+        ))}
         <p className="text-muted-foreground mt-2 text-[11.5px] leading-relaxed break-words">
-          未配置时不发送设备头。按号记录仅在当前实例有效，缺号或记录过期时停止发送，不改用全局值。
+          未配置时不发送设备头。按号记录过期后仅该号停发，删除记录即可恢复文件或全局来源。
           {status?.ready
             ? '仅对国内版 Buddy 生效（登录 / 续期 / 对话 / 计费全链路注入，支持最高 64 KiB 完整真机令牌）。设备令牌需每 3–4 分钟定时刷新（非一次即可）；首次启用后请重新微信扫码登录一次。'
             : '国内版 Buddy 需持续刷新的官方设备令牌（官方无 Linux 原生 SDK，支持最高 64 KiB 完整真机令牌）。Windows 安装官方 WorkBuddy 客户端可本机零配置自动探测；Linux / Docker / ARM 部署可在任意装有官方 WorkBuddy 的 Windows 电脑用本地包 scripts/device-token/generate.cjs 加 --push 与 --ttl 900 每 3–4 分钟定时远程推送（或用 wine 写 DEVICE_TOKEN_FILE）。国际版与其他渠道无需安装。'}

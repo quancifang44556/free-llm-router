@@ -34,6 +34,7 @@
  * 否则过期时间会落到 1970 年，续期逻辑会立刻判定「需要续期」并反复打上游。
  */
 
+import { isValidDeviceToken } from './device-token.js'
 import type { LoginCredential } from './auth.js'
 
 /** 导入结果（区分「成功」「跳过」两类，便于报告）。 */
@@ -114,6 +115,13 @@ export function parseAuthDocument(raw: unknown, source?: string): LoginCredentia
 
   // ⚠️ 判据：顶层有 `auth` 键 ⇒ 嵌套形
   const isNested = doc.auth !== null && typeof doc.auth === 'object' && !Array.isArray(doc.auth)
+
+  // 历史导出可能附带设备令牌。仅校验兼容字段，不把它作为新的持久化或供给来源。
+  for (const part of isNested ? [doc, doc.auth as Record<string, unknown>] : [doc]) {
+    for (const token of [part.deviceToken, part.device_token]) {
+      if (token !== undefined && token !== '' && !isValidDeviceToken(token)) throw new ImportError('设备令牌格式非法')
+    }
+  }
 
   let accessToken: string
   let refreshToken: string

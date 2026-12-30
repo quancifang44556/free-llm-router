@@ -45,7 +45,7 @@ import {
   type AggregatedCompletion,
 } from './stream.js'
 import { cancelAfterError, SseParser, StreamReader, type ChatFrame } from './sse-core.js'
-import { handleChatCompletions } from './server.js'
+import { handleChatCompletions, type GatewayResult } from './server.js'
 import { buildWebToolContext, detectServerWebTools, lastUserText } from './web-tools.js'
 import { subkeyOf } from './authz.js'
 import { checkMediaSubkeyModel } from './media-router.js'
@@ -1375,7 +1375,7 @@ export async function handleMessages(
   env: Env,
   realm = 'cn',
   ctx?: ExecutionContext,
-): Promise<{ response: Response }> {
+): Promise<GatewayResult> {
   let body: MessagesRequest
   try {
     const parsed = await readJsonCapped(request)
@@ -1480,12 +1480,10 @@ export async function handleMessages(
     } catch {
       // 非 JSON：保留原文
     }
-    return {
-      response: anthropicErrorJson(
-        message || `上游返回 HTTP ${inner.response.status}`,
-        inner.response.status,
-      ),
-    }
+    const response = anthropicErrorJson(message || `上游返回 HTTP ${inner.response.status}`, inner.response.status)
+    const retryAfter = inner.response.headers.get('retry-after')
+    if (retryAfter) response.headers.set('retry-after', retryAfter)
+    return { ...inner, response }
   }
 
   if (wantsStream) {

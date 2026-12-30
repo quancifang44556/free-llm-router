@@ -353,6 +353,7 @@ export function useAggregateOverview(enabled = true) {
  * 那是本项目反复吃过亏的 `parseInt(x) || 默认值` 同型缺陷。
  */
 export interface SafetyConfig {
+  limitChat: boolean
   sessionTrace: boolean
   /** 模型级冷却总开关。关掉 = 既不写入也不拦截模型级冷却（账号级维度不受影响）。 */
   modelCooldownEnabled: boolean
@@ -380,7 +381,7 @@ export function useSaveSafety() {
       // 否则用户看到的仍是自己填的那个数，会以为没保存成功。
       qc.setQueryData(['safety'], cfg)
       toast.success('防封配置已保存', {
-        description: '国内版和国际版分片都已生效，表单已回填后端实际生效的值。',
+        description: '表单已回填保存结果。国内版保守模式只限制国内版 Buddy。',
       })
     },
     onError: (e) => toast.error('保存失败', { description: e.message }),
@@ -440,41 +441,34 @@ export function useSetPermanentLock() {
   })
 }
 
-interface BuddyGuard {
+interface SessionDeadCircuit {
   active: boolean
   until: number
   recentUids: number
   threshold: number
   windowMs: number
-  pauseMs: number
-  limitChat: boolean
-  rpm: number
+  unsupported?: boolean
 }
 
-export function useBuddyGuard() {
+export function useBuddyCircuit() {
   const qc = useQueryClient()
-  const queryKey = ['buddy-guard']
-  const path = '/admin/buddy/guard'
+  const queryKey = ['session-dead-circuit', 'cn', 'buddy']
+  const path = '/admin/session-dead-circuit'
   const query = useQuery({
     queryKey,
-    queryFn: ({ signal }) => api<BuddyGuard>(path, { signal }),
-    refetchInterval: (q) => {
-      const until = q.state.data?.until
-      return until ? Math.max(1000, Math.min(15_000, until - Date.now())) : 30_000
-    },
+    queryFn: ({ signal }) => api<SessionDeadCircuit>(path + '/status?realm=cn&provider=buddy', { signal }),
+    refetchInterval: (q) => q.state.data?.active
+      ? Math.max(1000, Math.min(15_000, q.state.data.until - Date.now())) : 30_000,
   })
-  const save = useMutation({
-    mutationFn: (change: 'clear' | boolean) => change === 'clear'
-      ? api<BuddyGuard>(path + '/clear', { method: 'POST' })
-      : api<BuddyGuard>(path, { json: { limitChat: change } }),
-    onSuccess: async (status, change) => {
-      await qc.cancelQueries({ queryKey })
-      qc.setQueryData(queryKey, status)
-      toast.success(change === 'clear' ? '已解除国内版会话熔断' : status.limitChat ? '已开启国内版保守模式' : '已关闭国内版保守模式')
+  const clear = useMutation({
+    mutationFn: () => api(path + '/clear', { json: { realm: 'cn', provider: 'buddy' } }),
+    onSuccess: async () => {
+      await qc.invalidateQueries({ queryKey })
+      toast.success('已解除国内版会话熔断')
     },
     onError: (e) => toast.error('操作失败', { description: e.message }),
   })
-  return { query, save }
+  return { query, clear }
 }
 
 export interface WafStatus {

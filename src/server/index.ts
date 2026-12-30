@@ -28,7 +28,6 @@ import {
   type Env,
 } from '../env.js'
 import { isDataPlaneAuthPath } from '../gateway/authz.js'
-import { panelAsset } from '../panel/index.js'
 import { createNodeRuntime } from './env.js'
 import { installNodeDeviceTokenRuntime, type NodeDeviceTokenRuntime } from './device-token-node.js'
 import { installNodeSelfUpdateRuntime, type NodeSelfUpdateRuntime } from './self-update-node.js'
@@ -539,8 +538,6 @@ export function startServer(options: ServerOptions = {}) {
         response.body &&
         response.status === 200 &&
         rawPathname.startsWith('/panel/') &&
-        // 仅压缩已嵌入的静态文件。动态管理接口即使也在 /panel/ 下，仍须逐次计算。
-        panelAsset(rawPathname) !== undefined &&
         !response.headers.has('content-encoding') &&
         /\bgzip\b/.test(String(req.headers['accept-encoding'] ?? ''))
       ) {

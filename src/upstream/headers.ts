@@ -35,7 +35,7 @@
  *   - 桌面三元组：`commit = fa0a0901906addaa1a4259f6df347388a5563ded`，`releaseDate = 1793288804029`
  *   - 共享 HTTP 层同样全链路追加 `X-Client-Version: 5.11.7` / `X-Client-Platform: windows` / `X-Client-Product: workbuddy-ai`
  */
-import { resolveDeviceToken } from './device-token.js'
+import { normalizeBuddyUid, resolveDeviceToken } from './device-token.js'
 
 export type UpstreamRealm = 'cn' | 'global'
 
@@ -155,7 +155,7 @@ export const INTL_DESKTOP_UA = `WorkBuddy/${INTL_DESKTOP_VERSION} workbuddy-ai/$
  * 企业号附加 `"owner_uin": enterpriseId`。
  */
 export function buildUserinfoHeader(uid: string, enterpriseId?: string): string {
-  const bareUid = uid.replace(/^workbuddy:/, '').trim()
+  const bareUid = normalizeBuddyUid(uid)
   const payload: Record<string, string> = {
     uin: bareUid,
     token_source: 'bearer',
@@ -599,7 +599,7 @@ export function referenceChatHeaders(input: {
     ...(input.conversationId === undefined ? {} : { conversationId: input.conversationId }),
     ...(input.turnRequestId === undefined ? {} : { turnRequestId: input.turnRequestId }),
   })
-  const bareUid = input.uid.replace(/^workbuddy:/, '')
+  const bareUid = normalizeBuddyUid(input.uid)
   const convId = conv['X-Conversation-ID'] ?? ''
   const reqId = conv['X-Conversation-Request-ID'] ?? ''
   const traceId = deriveTraceId32(convId || reqId || bareUid)
@@ -825,7 +825,7 @@ export function billingHeaders(input: {
   }
   if (input.accessToken !== '') {
     headers.Authorization = `Bearer ${input.accessToken}`
-    const uid = isGlobal ? input.uid.replace(/^workbuddy:/, '') : input.uid
+    const uid = normalizeBuddyUid(input.uid)
     if (uid !== '') headers['X-User-Id'] = uid
   }
   return withDeviceToken(headers, realm, input.uid)
@@ -873,7 +873,7 @@ export function catalogHeaders(input: {
     input.realm ?? (input.uid.startsWith('workbuddy:') ? 'global' : 'cn')
   const isGlobal = realm === 'global'
   const domain = isGlobal ? 'www.workbuddy.ai' : 'www.workbuddy.cn'
-  const bareUid = input.uid.replace(/^workbuddy:/, '').trim()
+  const bareUid = normalizeBuddyUid(input.uid)
   const eid = (input.enterpriseId ?? '').trim()
   const headers: HeaderMap = {
     Accept: 'application/json, text/plain, */*',

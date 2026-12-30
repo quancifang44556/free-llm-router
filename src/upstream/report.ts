@@ -48,7 +48,7 @@ const FP_SAFE = String.fromCharCode(0x31, 0x31, 0x2011, 0x31, 0x32, 0x38)
 
 import { resolveUpstream, type Env } from '../env.js'
 import { callUpstream, classify, UpstreamError } from './client.js'
-import { billingHeaders, desktopHeaders, mpHeaders, webHeaders } from './headers.js'
+import { billingHeaders, desktopHeaders, mpHeaders, webHeaders, type UpstreamRealm } from './headers.js'
 import type { Event } from './events.js'
 
 /** 上报结果。 */
@@ -88,7 +88,7 @@ async function postReport(
  * 每条事件前应有 ≥1s 间隔（Go 侧 `reportGap = 1050ms`），由调用方在步骤间控节奏。
  */
 export async function reportCli(
-  ctx: { uid: string; accessToken: string },
+  ctx: { uid: string; accessToken: string; realm?: UpstreamRealm },
   env: Env,
   events: Event[],
 ): Promise<ReportResult> {
@@ -96,7 +96,7 @@ export async function reportCli(
   const bases = resolveUpstream(env)
   return await postReport(
     `${bases.billing}/v2/report`,
-    billingHeaders({ uid: ctx.uid, accessToken: ctx.accessToken }),
+    billingHeaders(ctx),
     events,
   )
 }

@@ -9,11 +9,11 @@
  *
  * ## 5 层解析优先级
  *
- * 1. 按号内存推送（`PUT /admin/accounts/:uid/device-token`），存在按号记录时缺号停发，禁止回退到以下来源。
+ * 1. 按号内存推送（`PUT /admin/accounts/:uid/device-token`），只覆盖该账号，过期后须清除或更新该记录。
  * 2. Node 侧文件热读钩子（`DEVICE_TOKEN_FILE`，支持单文件或按号目录）
  * 3. 全局内存推送（`PUT /admin/device-token` 或内置自动供给器写入）
  * 4. 账号凭据自带 `deviceToken`
- * 5. 静态环境变量 `DEVICE_TOKEN`
+ * 5. 静态环境变量 `DEVICE_TOKEN`（有其他账号的有效按号推送时，未推送账号不使用静态兜底）
  *
  * ## 域隔离
  *
@@ -30,8 +30,8 @@ export const DEVICE_TOKEN_MAX_ACCOUNTS = 2048
 /** `ttl_seconds` 上限（24 小时；0 表示不设硬过期）。 */
 export const DEVICE_TOKEN_MAX_TTL_SECONDS = 86_400
 
-/** 令牌超过 5 分钟未更新时视为 `stale`（仅作提示，不阻塞使用）。 */
-export const DEVICE_TOKEN_STALE_MS = 5 * 60 * 1000
+/** 令牌超过 15 分钟未更新时视为 `stale`（仅作提示，不阻塞使用）。 */
+export const DEVICE_TOKEN_STALE_MS = 15 * 60 * 1000
 
 /** 令牌来源标签。 */
 export type DeviceTokenSource =
@@ -47,20 +47,21 @@ export type DeviceTokenSource =
 export interface DeviceTokenFileReadResult {
   token?: string
   updatedAt?: number
-  sourcePath?: string
   stale?: boolean
   error?: string
   configured?: boolean
 }
 
 /** 文件热读钩子函数签名（由 `src/server/device-token-node.ts` 注册）。 */
-export type DeviceTokenFileReader = (uid?: string) => DeviceTokenFileReadResult | undefined
+export interface DeviceTokenFileReader {
+  (uid?: string): DeviceTokenFileReadResult | undefined
+  clearCache?(): void
+}
 
 /** 内置自动供给器状态快照（脱敏，不含令牌正文）。 */
 export interface DeviceTokenAutoStatus {
   enabled: boolean
   mode: 'win-local' | 'wine' | 'custom-node' | 'off'
-  sdkDir?: string
   lastAttemptAt: number
   lastSuccessAt: number
   nextAttemptAt: number
@@ -96,7 +97,10 @@ interface DeviceTokenState {
   maxAgeSeconds: number | null
   globalPushed: PushedEntry | undefined
   accountPushed: Map<string, PushedEntry>
-  fileReader: DeviceTokenFileReader | undefined
+  file?: {
+    read: (now: number, uid?: string) => ReturnType<typeof inspectFile>
+    clearCache: () => void
+  }
   autoController: DeviceTokenAutoController | undefined
 }
 
@@ -106,14 +110,13 @@ const state: DeviceTokenState = {
   maxAgeSeconds: 0,
   globalPushed: undefined,
   accountPushed: new Map(),
-  fileReader: undefined,
   autoController: undefined,
 }
 
-/** 归一化账号 uid（剥离 `workbuddy:` 前缀）。 */
-function normalizeUid(uid: string | undefined): string {
+/** 归一化账号 uid（兼容国内版两种历史存储前缀）。 */
+export function normalizeBuddyUid(uid: string | undefined): string {
   if (typeof uid !== 'string') return ''
-  return uid.trim().replace(/^workbuddy:/, '')
+  return uid.trim().replace(/^(?:work)?buddy:/, '')
 }
 
 /** 归一化域标识（仅 `global` 走国际版，其余归入 `cn`）。 */
@@ -122,17 +125,13 @@ function normalizeRealm(realm: string | undefined): 'cn' | 'global' {
 }
 
 /**
- * 校验设备令牌合法性：原始长度 `1..65536`，且只允许可见 ASCII `0x21..0x7e`
+ * 校验设备令牌合法性：去掉首尾空白后长度 `1..65536`，且只允许可见 ASCII `0x21..0x7e`
  * （严禁换行、空格与控制字符，杜绝 HTTP 头注入）。
  */
 export function isValidDeviceToken(raw: unknown): raw is string {
   if (typeof raw !== 'string') return false
-  if (raw.length === 0 || raw.length > DEVICE_TOKEN_MAX_LEN) return false
-  for (let i = 0; i < raw.length; i += 1) {
-    const code = raw.charCodeAt(i)
-    if (code < 0x21 || code > 0x7e) return false
-  }
-  return true
+  const token = raw.trim()
+  return token.length > 0 && token.length <= DEVICE_TOKEN_MAX_LEN && !/[^!-~]/.test(token)
 }
 
 /** `issued_at` 合法时间戳边界（2020-01-01 ~ 2100-01-01）与未来偏斜上限（5 分钟）。 */
@@ -218,9 +217,18 @@ function expire(entry: PushedEntry, now: number): void {
   if (state.maxAgeSeconds === null || (entry.expiresAt > 0 && now >= entry.expiresAt)) delete entry.token
 }
 
-function pruneExpired(now: number): void {
+function pruneExpired(now: number) {
   if (state.globalPushed) expire(state.globalPushed, now)
-  for (const entry of state.accountPushed.values()) expire(entry, now)
+  let active = 0
+  let latest = 0
+  for (const entry of state.accountPushed.values()) {
+    expire(entry, now)
+    if (entry.token) {
+      active++
+      latest = Math.max(latest, ageBase(entry.updatedAt, entry.issuedAt))
+    }
+  }
+  return { active, latest }
 }
 
 /** 更新环境变量配置（幂等轻操作，可在请求入口安全调用）。 */
@@ -244,12 +252,22 @@ export function configureDeviceTokenEnv(cfg: {
 
 /** 注册或卸载 Node 侧文件热读钩子。 */
 export function registerDeviceTokenFileReader(reader: DeviceTokenFileReader | undefined): void {
-  state.fileReader = reader
+  // 只在 Node 注册时绑定校验与诊断，Workers 不需要打包本机文件和 SDK 的错误分类。
+  state.file = reader && {
+    read: (now, uid) => inspectFile(reader, now, uid),
+    clearCache: () => reader.clearCache?.(),
+  }
 }
 
 /** 注册或卸载 Node 侧自动供给器控制器。 */
 export function registerDeviceTokenAutoController(ctrl: DeviceTokenAutoController | undefined): void {
-  state.autoController = ctrl
+  state.autoController = ctrl && {
+    getStatus: () => {
+      const { enabled, mode, lastAttemptAt, lastSuccessAt, nextAttemptAt, lastError } = ctrl.getStatus()
+      return { enabled, mode, lastAttemptAt, lastSuccessAt, nextAttemptAt, lastError: classifyDeviceTokenAutoError(lastError) }
+    },
+    triggerRefresh: () => ctrl.triggerRefresh(),
+  }
 }
 
 /** 写入内存推送令牌（支持全局或按号，校验 64 KiB 可见 ASCII 与 TTL 范围）。 */
@@ -260,7 +278,7 @@ export function pushDeviceToken(
   if (typeof rawToken !== 'string') {
     return { ok: false, error: 'token 必须是字符串' }
   }
-  const token = rawToken
+  const token = rawToken.trim()
   if (!isValidDeviceToken(token)) {
     return {
       ok: false,
@@ -296,13 +314,11 @@ export function pushDeviceToken(
     return { ok: false, error: 'DEVICE_TOKEN_MAX_AGE_SECONDS 必须是 0 到 86400 的整数' }
   }
   expire(entry, now)
-  const bareUid = normalizeUid(opts.uid)
+  const bareUid = normalizeBuddyUid(opts.uid)
   if (bareUid) {
     if (!state.accountPushed.has(bareUid) && state.accountPushed.size >= DEVICE_TOKEN_MAX_ACCOUNTS) {
-      // 腾出过期元数据的槽位。新条目同步补入，按号隔离不会因此退出。
-      const expired = Array.from(state.accountPushed).find(([, v]) => v.token === undefined)
-      if (!expired) return { ok: false, error: `按号推送条目已达上限（${DEVICE_TOKEN_MAX_ACCOUNTS}）` }
-      state.accountPushed.delete(expired[0])
+      // 过期标记也保护对应账号，不能为新 UID 腾位而使旧 UID 意外回退到全局来源。
+      return { ok: false, error: `按号推送条目已达上限（${DEVICE_TOKEN_MAX_ACCOUNTS}），请先清除不用的记录` }
     }
     state.accountPushed.set(bareUid, entry)
   } else {
@@ -318,7 +334,7 @@ export function clearDeviceToken(opts: { uid?: string; all?: boolean } = {}): vo
     state.accountPushed.clear()
     return
   }
-  const bareUid = normalizeUid(opts.uid)
+  const bareUid = normalizeBuddyUid(opts.uid)
   if (bareUid) {
     state.accountPushed.delete(bareUid)
     return
@@ -326,31 +342,63 @@ export function clearDeviceToken(opts: { uid?: string; all?: boolean } = {}): vo
   state.globalPushed = undefined
 }
 
+// 只将外部错误映射为固定分类，路径、SDK 输出及异常原文均不得进入状态响应。
+function fileProblem(error: string): string {
+  if (/ENOENT|不存在|缺少按号/.test(error)) return '令牌文件不存在'
+  if (/EACCES|EPERM|权限/.test(error)) return '文件权限不足'
+  if (/过大|EFBIG|68 KiB/.test(error)) return '文件超过 68 KiB 上限'
+  if (/符号链接|普通文件|EISDIR|ENOTDIR|ELOOP/.test(error)) return '需要普通文件，不能使用符号链接'
+  if (/格式|为空/.test(error)) return '文件令牌格式非法'
+  if (/已过期|expired/i.test(error)) return '文件令牌已过期'
+  if (/uid 非法/.test(error)) return '账号标识非法'
+  return '文件读取失败'
+}
+
+/** 对外部程序输出仅保留分类，重复处理已分类的状态也不会改变含义。 */
+export function classifyDeviceTokenAutoError(error: string): string {
+  if (!error) return ''
+  if (/\bHTTP(?:\/[\d.]+)?\s*[45]\d{2}\b/i.test(error)) return '网络或服务错误'
+  if (/变体错配|variant mismatch/i.test(error)) return 'SDK 变体错配'
+  if (/超时|timed?\s*out/i.test(error)) return '自动供给超时'
+  if (/缺少|missing|ENOENT|not found|cannot find module/i.test(error)) return '缺少 SDK 入口或运行配置'
+  if (/EACCES|EPERM|权限/.test(error)) return '自动供给权限不足'
+  if (/网络|服务|network|fetch failed|ECONN|ENOTFOUND|EAI_AGAIN/i.test(error)) return '网络或服务错误'
+  if (/empty token|未返回有效令牌|格式非法|令牌无效/.test(error)) return 'SDK 返回的令牌无效'
+  return '自动供给失败'
+}
+
 /** 出站和状态展示使用同一份有效期判据。开启年龄限制时，文件丢失也不能改用旧缓存。 */
-function inspectFile(now: number, uid?: string) {
-  if (!state.fileReader) return undefined
-  const file = state.fileReader(uid)
-  const token = isValidDeviceToken(file?.token) ? file.token : ''
+function inspectFile(reader: DeviceTokenFileReader, now: number, uid?: string) {
+  let file: DeviceTokenFileReadResult | undefined
+  try {
+    file = reader(uid)
+  } catch (error) {
+    file = { error: String(error) }
+  }
+  const token = !file?.error && isValidDeviceToken(file?.token) ? file.token.trim() : ''
   const updatedAt = file?.updatedAt ?? 0
   const metadata = inspectMetadata(token, now)
   const expiresAt = ageDeadline(updatedAt, metadata.issuedAt)
   const expired = state.maxAgeSeconds === null || (expiresAt > 0 && now >= expiresAt)
   const unverifiable = state.maxAgeSeconds !== 0 && (!token || !expiresAt)
-  return {
-    token, updatedAt, metadata, expiresAt, expired, unverifiable,
-    stale: file?.stale === true, failed: Boolean(file?.error || unverifiable),
-  }
+  let problem = ''
+  if (file?.error) problem = fileProblem(file.error)
+  else if (file?.token !== undefined && !token) problem = '文件令牌格式非法'
+  else if (state.maxAgeSeconds === null) problem = '有效期配置无效'
+  else if (expired) problem = '文件令牌已过期'
+  else if (unverifiable) problem = '无法确认文件令牌有效期'
+  return { token, updatedAt, metadata, expiresAt, expired, unverifiable, problem }
 }
 
 /** 先按优先级选来源，再检查可用性。过期记录只阻止向低优先级回退。 */
-function selectDynamicSource(now: number, uid?: string) {
-  pruneExpired(now)
-  const bareUid = normalizeUid(uid)
-  const byAccount = state.accountPushed.size > 0
-  const file = byAccount ? undefined : inspectFile(now, bareUid || undefined)
+function selectDynamicSource(now: number, uid?: string, local = true) {
+  const { active, latest } = pruneExpired(now)
+  const bareUid = normalizeBuddyUid(uid)
+  const account = local ? state.accountPushed.get(bareUid) : undefined
+  const file = account ? undefined : state.file?.read(now, bareUid || undefined)
   const useFile = Boolean(file?.token || file?.expired || file?.unverifiable)
-  const pushed = byAccount ? state.accountPushed.get(bareUid) : useFile ? undefined : state.globalPushed
-  return { byAccount, file, useFile, pushed }
+  const pushed = account ?? (useFile ? undefined : state.globalPushed)
+  return { byAccount: !!account, file, useFile, pushed, active, latest, allowStatic: !local || !bareUid || !active }
 }
 
 /** 按 5 层优先级与域隔离闸门解析出站 `X-Device-Token`。 */
@@ -360,17 +408,15 @@ export function resolveDeviceToken(opts: {
   credentialDeviceToken?: string
   now?: number
 } = {}): string | undefined {
-  if (normalizeRealm(opts.realm) === 'global' && !state.intlEnabled) {
+  const local = normalizeRealm(opts.realm) === 'cn'
+  if (!local && !state.intlEnabled) {
     return undefined
   }
   const now = opts.now ?? Date.now()
-  const { byAccount, file, useFile, pushed } = selectDynamicSource(now, opts.uid)
+  const { byAccount, file, useFile, pushed, allowStatic } = selectDynamicSource(now, opts.uid, local)
 
-  // 1) 缺少账号、该号未配置或已失效时一律停发。
-  if (byAccount) {
-    if (normalizeRealm(opts.realm) !== 'cn') return undefined
-    return pushed?.token
-  }
+  // 1) 仅命中本账号的推送记录时覆盖其他来源，包括已失效的占位。
+  if (byAccount) return pushed?.token
 
   // 2) 文件热读钩子（单文件或按号目录）
   if (useFile && file) return file.unverifiable || file.expired ? undefined : file.token
@@ -384,10 +430,7 @@ export function resolveDeviceToken(opts: {
   }
 
   // 5) 静态环境变量兜底
-  if (state.staticToken && isValidDeviceToken(state.staticToken)) {
-    return state.staticToken
-  }
-  return undefined
+  return allowStatic && state.staticToken ? state.staticToken : undefined
 }
 
 /** 对外返回的脱敏设备令牌状态（严禁包含完整 token）。 */
@@ -411,7 +454,7 @@ export interface DeviceTokenStatus extends DeviceTokenMetadata {
 
 /** 获取当前设备令牌脱敏状态快照。 */
 export function getDeviceTokenStatus(now = Date.now(), uid?: string): DeviceTokenStatus {
-  const { byAccount, file, useFile, pushed: selected } = selectDynamicSource(now, uid)
+  const { byAccount, file, useFile, pushed, active, latest, allowStatic } = selectDynamicSource(now, uid)
   const auto: DeviceTokenAutoStatus = state.autoController
     ? state.autoController.getStatus()
     : {
@@ -423,77 +466,35 @@ export function getDeviceTokenStatus(now = Date.now(), uid?: string): DeviceToke
         lastError: '',
       }
 
-  let ready = false
-  let stale = false
-  let source: DeviceTokenSource = 'none'
-  let mode: DeviceTokenStatus['mode'] = 'none'
-  let token = ''
-  let updatedAt = 0
-  let expiresAt = 0
-
-  let metadata: DeviceTokenMetadata = { downgraded: false }
-  let active = 0
-  let example: PushedEntry | undefined
-  for (const entry of state.accountPushed.values()) {
-    if (entry.token) active++
-    if (!example?.token) example = entry
-  }
-  const pushed = byAccount && uid === undefined ? example : selected
-  let expired = pushed !== undefined && pushed.token === undefined
-  if (pushed) {
-    ready = !expired
-    source = byAccount ? 'account_push' : pushed.source
-    mode = source
-    updatedAt = pushed.updatedAt
-    expiresAt = pushed.expiresAt
-    metadata = { issuedAt: pushed.issuedAt, downgraded: pushed.downgraded, platform: pushed.platform }
-  } else if (byAccount) {
-    mode = 'account_push'
-  } else if (useFile && file) {
-    source = 'file'
-    mode = 'file'
-    token = file.token
-    updatedAt = file.updatedAt
-    metadata = file.metadata
-    expiresAt = file.expiresAt
-    expired = file.expired
-    ready = !expired && !file.unverifiable
-    stale = file.stale
-  } else if (state.staticToken && isValidDeviceToken(state.staticToken)) {
-    ready = true
-    source = 'static'
-    mode = 'static'
-    token = state.staticToken
-    metadata = inspectMetadata(token, now)
-  } else if (file) {
-    mode = 'file'
-  } else if (auto.enabled) {
-    mode = 'auto'
-  }
-
-  const since = ageBase(updatedAt, metadata.issuedAt)
+  // 没有文件或全局推送时，沿用主干的按号汇总。仅一条时展示其脱敏元数据，
+  // 多条时只展示有效数，避免把某个账号的签发时间当成所有账号的状态。
+  const summary = !uid && !pushed && !useFile && state.accountPushed.size > 0
+  const entry = summary && state.accountPushed.size === 1 ? state.accountPushed.values().next().value : pushed
+  const selectedFile = useFile ? file : undefined
+  const source = byAccount || summary ? 'account_push' : selectedFile ? 'file'
+    : entry?.source ?? (allowStatic && state.staticToken ? 'static' : 'none')
+  const token = selectedFile?.token ?? (source === 'static' ? state.staticToken : '')
+  const { issuedAt, downgraded, platform } = entry ?? selectedFile?.metadata ?? inspectMetadata(token, now)
+  const updatedAt = entry?.updatedAt ?? selectedFile?.updatedAt ?? 0
+  const since = summary ? latest : ageBase(updatedAt, issuedAt)
+  const expired = summary ? !active : entry ? !entry.token : selectedFile?.expired ?? false
   return {
-    ready,
-    stale: expired || stale || (since > 0 && now - since > DEVICE_TOKEN_STALE_MS),
+    ready: source !== 'none' && !expired && !selectedFile?.unverifiable,
+    stale: since > 0 && now - since > DEVICE_TOKEN_STALE_MS,
     expired,
-    ...metadata,
+    issuedAt, downgraded, platform,
     maxAgeSeconds: state.maxAgeSeconds,
-    mode,
+    mode: source !== 'none' ? source : file ? 'file' : auto.enabled ? 'auto' : 'none',
     source,
-    tokenPrefix: source === 'file' || source === 'static' ? redactDeviceTokenPrefix(token) : pushed?.tokenPrefix ?? '',
-    tokenLen: source === 'file' || source === 'static' ? token.length : pushed?.tokenLen ?? 0,
+    tokenPrefix: entry?.tokenPrefix ?? redactDeviceTokenPrefix(token),
+    tokenLen: entry?.tokenLen ?? token.length,
     updatedAt,
-    expiresAt,
+    expiresAt: entry?.expiresAt ?? selectedFile?.expiresAt ?? 0,
     intlEnabled: state.intlEnabled,
     pushedAccountCount: active,
-    fileConfigured: Boolean(state.fileReader),
-    // 文件路径和外部程序诊断可能夹带敏感内容，状态接口只返回固定提示。
-    fileError: file?.failed ? '无法确认文件内容或有效期，请检查本机配置。' : '',
-    auto: {
-      enabled: auto.enabled, mode: auto.mode,
-      lastAttemptAt: auto.lastAttemptAt, lastSuccessAt: auto.lastSuccessAt, nextAttemptAt: auto.nextAttemptAt,
-      lastError: auto.lastError ? '自动供给失败，请检查本机配置。' : '',
-    },
+    fileConfigured: Boolean(state.file),
+    fileError: file?.problem ?? '',
+    auto,
   }
 }
 
@@ -502,12 +503,8 @@ export async function triggerDeviceTokenRefresh(): Promise<{
   refreshed: boolean
   status: DeviceTokenStatus
 }> {
-  // 触发一次立即重读（Node 侧文件钩子传入 special sentinel 或通过控制器清缓存）
-  let refreshed = false
-  if (state.fileReader) {
-    state.fileReader('__flr_force_reload__')
-    refreshed = true
-  }
+  state.file?.clearCache()
+  let refreshed = Boolean(state.file)
   if (state.autoController) {
     const autoOk = await state.autoController.triggerRefresh().catch(() => false)
     refreshed = refreshed || autoOk
@@ -522,6 +519,6 @@ export function resetDeviceTokenStateForTests(): void {
   state.intlEnabled = false
   state.globalPushed = undefined
   state.accountPushed.clear()
-  state.fileReader = undefined
+  state.file = undefined
   state.autoController = undefined
 }
