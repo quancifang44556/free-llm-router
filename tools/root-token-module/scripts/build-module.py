@@ -152,7 +152,7 @@ staged_apk = STAGE_DIR / "plugin" / "worker.apk"
 aapt2_bin = BT / ("aapt2.exe" if os.name == "nt" else "aapt2")
 badging = subprocess.run([str(aapt2_bin), "dump", "badging", str(staged_apk)], check=True, capture_output=True, text=True, encoding="utf-8", errors="replace").stdout
 assert "package: name='com.free.llmrouter.wkroot'" in badging, f"worker.apk 包名不正确: {badging[:200]}"
-assert "versionCode='2'" in badging and "versionName='1.0.1'" in badging, f"worker.apk 版本不匹配 v1.0.1: {badging[:200]}"
+assert "versionCode='3'" in badging and "versionName='1.0.2'" in badging, f"worker.apk 版本不匹配 v1.0.2: {badging[:200]}"
 APKSIGNER_JAR = BT / "lib" / "apksigner.jar"
 subprocess.run([str(JAVA), "-jar", str(APKSIGNER_JAR), "verify", str(staged_apk)], check=True)
 

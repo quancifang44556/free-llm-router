@@ -310,7 +310,7 @@ run_single_cycle() {
   PUSH_SUM=$(printf '%s\n' "$OUT" | grep '^PUSH_SUMMARY=' | tail -n 1 | cut -d= -f2-)
   case "$HTTP_CODE" in ''|*[!0-9-]*) HTTP_CODE=0 ;; esac
   NOW_S=$(date +%s 2>/dev/null || echo 0)
-  NOW_MS=$((NOW_S * 1000))
+  NOW_MS="${NOW_S}000"
 
   if [ -z "$GEN_SUM" ]; then GEN_SUM="刷票超时或被中止"; fi
   if [ -z "$PUSH_SUM" ]; then PUSH_SUM="未推送"; fi
@@ -499,18 +499,20 @@ cmd_status() {
   fi
 
   _last_run=$(grep '^last_run_at=' "$RESULT_FILE" 2>/dev/null | head -n 1 | cut -d= -f2- || echo 0)
+  _last_run_s=$(grep '^last_run_sec=' "$RESULT_FILE" 2>/dev/null | head -n 1 | cut -d= -f2- || echo 0)
   _last_ok=$(grep '^last_success_at=' "$RESULT_FILE" 2>/dev/null | head -n 1 | cut -d= -f2- || echo 0)
   _next_wait=$(grep '^next_wait_sec=' "$RESULT_FILE" 2>/dev/null | head -n 1 | cut -d= -f2- || echo "$INTERVAL")
   _gen_s=$(grep '^last_gen_summary=' "$RESULT_FILE" 2>/dev/null | head -n 1 | cut -d= -f2- || echo "尚未生成")
   _push_s=$(grep '^last_push_summary=' "$RESULT_FILE" 2>/dev/null | head -n 1 | cut -d= -f2- || echo "尚未推送")
   case "$_last_run" in ''|*[!0-9]*) _last_run=0 ;; esac
+  case "$_last_run_s" in ''|*[!0-9]*) _last_run_s=0 ;; esac
   case "$_last_ok" in ''|*[!0-9]*) _last_ok=0 ;; esac
   case "$_next_wait" in ''|*[!0-9]*) _next_wait="$INTERVAL" ;; esac
 
   _next_sec=-1
-  if [ "$RUNNING" = "true" ] && [ "$_last_run" -gt 0 ]; then
-    _now_ms=$(($(date +%s) * 1000))
-    _elapsed_s=$(( (_now_ms - _last_run) / 1000 ))
+  if [ "$RUNNING" = "true" ] && [ "$_last_run_s" -gt 0 ]; then
+    _now_s=$(date +%s 2>/dev/null || echo 0)
+    _elapsed_s=$(( _now_s - _last_run_s ))
     _next_sec=$(( _next_wait - _elapsed_s ))
     [ "$_next_sec" -lt 0 ] && _next_sec=0
   fi

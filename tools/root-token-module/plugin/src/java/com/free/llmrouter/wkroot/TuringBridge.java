@@ -205,7 +205,6 @@ public final class TuringBridge {
             if (initM.getReturnType() != int.class) return null;
             Method tokM = c.getMethod("a");
             if (tokM.getParameterTypes().length != 0) return null;
-            if (Modifier.isStatic(tokM.getModifiers())) return null;
             Class<?> rt = tokM.getReturnType();
             if (rt == String.class || rt == void.class || rt.isPrimitive()) return null;
             boolean hasNum = false;
@@ -313,8 +312,9 @@ public final class TuringBridge {
             }
             String token = null;
             long code = -1;
+            boolean tokIsStatic = Modifier.isStatic(tokenMethod.getModifiers());
             for (int attempt = 0; attempt < 3; attempt++) {
-                Object eObj = tokenMethod.invoke(bridgeInstance);
+                Object eObj = tokenMethod.invoke(tokIsStatic ? null : bridgeInstance);
                 if (eObj == null) break;
                 Class<?> ec = eObj.getClass();
 
