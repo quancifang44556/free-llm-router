@@ -25,29 +25,41 @@
  * 直接用它会对国内域发请求 ⇒ 401。国际版必须写死 `www.workbuddy.ai`，
  * 只有需要调试时才允许环境变量覆盖。
  */
-import type { Env } from '../env.js'
+import { resolveUpstream, type Env } from '../env.js'
 import { callUpstream, classify, isChallengePage, UpstreamError } from './client.js'
 import { readTextCapped } from '../gateway/body.js'
+import { resolveDeviceToken } from './device-token.js'
 import { clientIdentityHeaders, DESKTOP_VERSION, desktopHeaders, desktopUserAgent } from './headers.js'
 
 /** 国际版 web 域（**固定**，不跟随 `UPSTREAM_WEB_BASE`）。 */
 export const INTl_WEB_BASE = 'https://www.workbuddy.ai'
 
-/** 国内版 agenttool 域（`copilot.tencent.com`，挂载搜索与抓取）。 */
+/** 国内版 web 域默认基址（CN `/v2/videos/*` 默认入口）。 */
+export const CN_WEB_BASE = 'https://www.workbuddy.cn'
+
+/** 国内版 agenttool 域（`copilot.tencent.com`，挂载搜索、抓取与图像兼容入口）。 */
 export const CN_AGENT_TOOL_BASE = 'https://copilot.tencent.com'
 
-/** 媒体生成 / 检索用的模型（国际版 `/v3/config` 实测下发）。 */
+/** 媒体生成 / 检索用的模型（国际版与国内版 `/v3/config` 实测下发）。 */
 export const INTl_IMAGE_MODEL = 'hy-image-3.5'
 export const INTl_VIDEO_MODEL = 'kling-video-v3'
+export const CN_VIDEO_MODEL = 'minimax-video-h3'
 
-/** 国内版图像模型（2026-10 参考实现实测：文生图 hunyuan-image-alpha，改图 hunyuan-image-alpha-edit）。 */
+/** 国内版图像模型（文生图 hunyuan-image-alpha / hunyuan-image-v3.0-art，改图 hunyuan-image-alpha-edit）。 */
 export const CN_IMAGE_MODEL = 'hunyuan-image-alpha'
+export const CN_IMAGE_V3_MODEL = 'hunyuan-image-v3.0-art'
 export const CN_IMAGE_EDIT_MODEL = 'hunyuan-image-alpha-edit'
 
-export type ImageRealm = 'cn' | 'global'
+export type MediaRealm = 'cn' | 'global'
+export type ImageRealm = MediaRealm
 
 export interface ParsedImageModel {
-  realm?: ImageRealm
+  realm?: MediaRealm
+  model: string
+}
+
+export interface ParsedVideoModel {
+  realm?: MediaRealm
   model: string
 }
 
@@ -59,7 +71,7 @@ export function parseImageModelPrefix(raw: string): ParsedImageModel {
   const trimmed = raw.trim()
   const colon = /^(cn|global):(.+)$/i.exec(trimmed)
   if (colon !== null) {
-    return { realm: (colon[1] ?? '').toLowerCase() as ImageRealm, model: (colon[2] ?? '').trim() }
+    return { realm: (colon[1] ?? '').toLowerCase() as MediaRealm, model: (colon[2] ?? '').trim() }
   }
   const slash = /^(buddy|workbuddy)\/(.+)$/i.exec(trimmed)
   if (slash !== null) {
@@ -71,18 +83,63 @@ export function parseImageModelPrefix(raw: string): ParsedImageModel {
   return { model: trimmed }
 }
 
-/** 已知模型 → 实测有路由的域；未知模型返回 undefined（由调用方按前缀/默认域决定）。 */
-export function imageModelRealm(model: string): ImageRealm | undefined {
+/**
+ * 剥离视频模型名上的 realm / provider 前缀。
+ * 支持 `cn:minimax-video-h3`、`global:kling-video-v3`、`buddy/kling-video-v3`、`workbuddy/pixverse-video-v7`。
+ */
+export function parseVideoModelPrefix(raw: string): ParsedVideoModel {
+  return parseImageModelPrefix(raw)
+}
+
+/** 已知图像模型 → 实测有路由的域；未知模型返回 undefined（由调用方按前缀/默认域决定）。 */
+export function imageModelRealm(model: string): MediaRealm | undefined {
   const m = model.trim().toLowerCase()
   if (m === '') return undefined
-  if (m === CN_IMAGE_MODEL || m === CN_IMAGE_EDIT_MODEL || m.startsWith('hunyuan-image')) return 'cn'
-  if (m === INTl_IMAGE_MODEL || m.startsWith('hy-image')) return 'global'
+  if (
+    m === CN_IMAGE_MODEL
+    || m === CN_IMAGE_V3_MODEL
+    || m === CN_IMAGE_EDIT_MODEL
+    || m.startsWith('hunyuan-image')
+  ) {
+    return 'cn'
+  }
+  if (
+    m === INTl_IMAGE_MODEL
+    || m.startsWith('hy-image')
+    || m.startsWith('minimax-image')
+    || m.startsWith('kling-image')
+    || m.startsWith('custom-model-happywan')
+  ) {
+    return 'global'
+  }
   return undefined
 }
 
-export function defaultImageModelForRealm(realm: ImageRealm, edit: boolean): string {
+/**
+ * 已知视频模型 → 专属域（`kling-video-v3` 与 `minimax-video-h3` 双域均有，返回 undefined 由调用方选域）。
+ */
+export function videoModelRealm(model: string): MediaRealm | undefined {
+  const m = model.trim().toLowerCase()
+  if (m === '') return undefined
+  if (m === 'kling-video-v3' || m === 'minimax-video-h3') return undefined
+  if (
+    m.startsWith('kling-video-v4')
+    || m.startsWith('pixverse-video-')
+    || m === 'minimax-video-h3-lite'
+    || m === 'minimax-video-h3-highspeed'
+  ) {
+    return 'global'
+  }
+  return undefined
+}
+
+export function defaultImageModelForRealm(realm: MediaRealm, edit: boolean): string {
   if (realm === 'cn') return edit ? CN_IMAGE_EDIT_MODEL : CN_IMAGE_MODEL
   return INTl_IMAGE_MODEL
+}
+
+export function defaultVideoModelForRealm(realm: MediaRealm): string {
+  return realm === 'cn' ? CN_VIDEO_MODEL : INTl_VIDEO_MODEL
 }
 
 export const IMAGE_DEFAULT_SIZE = '1024x1024'
@@ -140,10 +197,27 @@ export class ImageRequestError extends Error {
 }
 
 /**
- * 媒体能力是否可用（生图、视频等目前只有国际版支持）。
+ * 目标网页抓取失败（非账号故障，例如目标站反爬/Cloudflare 盾/空正文）。
+ * 调用方据此跳过账号惩罚与熔断，避免目标站拦截拖垮健康账号。
+ */
+export class FetchTargetError extends UpstreamError {
+  constructor(input: { httpStatus: number; code?: number; message: string; detail: string }) {
+    super({
+      kind: 'unknown',
+      httpStatus: input.httpStatus,
+      code: input.code,
+      message: input.message,
+      detail: input.detail,
+    })
+    this.name = 'FetchTargetError'
+  }
+}
+
+/**
+ * 媒体能力是否可用（2026-12 实测国内版与国际版均已开放图像与视频生成）。
  */
 export function mediaCapable(realm: string): boolean {
-  return realm === 'global'
+  return realm === 'global' || realm === 'cn'
 }
 
 /**
@@ -220,31 +294,47 @@ export function buildCnAgentToolHeaders(uid: string, accessToken: string, enterp
     headers['X-No-Enterprise-Id'] = '1'
   }
   headers['traceparent'] = agentToolTraceparent()
+  const deviceToken = resolveDeviceToken({ realm: 'cn', uid: cleanUid })
+  if (deviceToken) headers['X-Device-Token'] = deviceToken
   return headers
 }
 
 /**
- * 通用「媒体 / 工具」族请求：支持国际版与国内版（国内版自动补齐桌面端 IDE 头）。
+ * 通用「媒体 / 工具」族请求：支持国际版与国内版。
+ * - CN `/v2/videos/*` 走 `resolveUpstream(env).web`（默认 `https://www.workbuddy.cn`）+ `desktopHeaders('cn')`
+ *   （严禁附加 `X-Codebuddy-Request` 等多余头，实测会在 CN APISIX 触发 401）；
+ * - CN 图像/搜索/抓取继续走 `CN_AGENT_TOOL_BASE` + `buildCnAgentToolHeaders`。
  */
 async function mediaCall<T = unknown>(
-  ctx: { uid: string; accessToken: string; realm?: string; enterpriseId?: string },
+  ctx: { uid: string; accessToken: string; realm?: string; enterpriseId?: string; signal?: AbortSignal },
   env: Env,
   path: string,
   body: unknown,
   timeoutMs = 120_000,
 ): Promise<{ data: T; raw: string; credit: number | undefined }> {
   const isCn = ctx.realm === 'cn'
-  const base = INTl_WEB_BASE
-  const endpointBase = isCn ? CN_AGENT_TOOL_BASE : base
-  const headers = isCn
-    ? buildCnAgentToolHeaders(ctx.uid, ctx.accessToken, ctx.enterpriseId)
-    : desktopHeaders({ uid: ctx.uid.replace(/^workbuddy:/, ''), accessToken: ctx.accessToken, realm: 'global' })
+  const isCnVideo = isCn && path.startsWith('/v2/videos/')
+  const endpointBase = isCnVideo
+    ? resolveUpstream(env).web
+    : isCn
+      ? CN_AGENT_TOOL_BASE
+      : INTl_WEB_BASE
+  const headers = isCnVideo
+    ? desktopHeaders({
+        uid: ctx.uid.replace(/^buddy:|^workbuddy:/, ''),
+        accessToken: ctx.accessToken,
+        realm: 'cn',
+      })
+    : isCn
+      ? buildCnAgentToolHeaders(ctx.uid, ctx.accessToken, ctx.enterpriseId)
+      : desktopHeaders({ uid: ctx.uid.replace(/^workbuddy:/, ''), accessToken: ctx.accessToken, realm: 'global' })
   const res = await callUpstream({
     method: 'POST',
     url: `${endpointBase}${path}`,
     headers,
     body: JSON.stringify(body),
     timeoutMs,
+    ...(ctx.signal === undefined ? {} : { signal: ctx.signal }),
   })
 
   if (!res.ok) {
@@ -349,7 +439,7 @@ export interface ImageEditInput extends ImageCommonOptions {
   inputFidelity?: string
 }
 
-type ImageCallCtx = { uid: string; accessToken: string; realm?: string; enterpriseId?: string }
+type ImageCallCtx = { uid: string; accessToken: string; realm?: string; enterpriseId?: string; signal?: AbortSignal }
 
 function buildImageBody(
   model: string,
@@ -915,6 +1005,27 @@ export async function webFetch(
     }
     console.warn(`[webfetch] 上游 webfetch 疑似被盾拦截或正文为空（${input.url}），回退直连抓取`)
   } catch (upstreamError) {
+    // 账号/鉴权/限流/额度/渠道/请求非法等明确上游错误禁止吞进 directFetch，
+    // 否则既不触发凭据续期，又会在目标站反爬时把健康账号连环误熔断。
+    if (
+      upstreamError instanceof UpstreamError
+      && (
+        upstreamError.httpStatus === 401
+        || upstreamError.httpStatus === 402
+        || upstreamError.httpStatus === 403
+        || upstreamError.httpStatus === 429
+        || upstreamError.kind === 'auth_error'
+        || upstreamError.kind === 'session_dead'
+        || upstreamError.kind === 'rate_limited'
+        || upstreamError.kind === 'credit_exhausted'
+        || upstreamError.kind === 'request_illegal'
+        || upstreamError.kind === 'channel_blocked'
+        || upstreamError.kind === 'waf_blocked'
+        || upstreamError.kind === 'bad_request'
+      )
+    ) {
+      throw upstreamError
+    }
     /**
      * 🔴 **上游 webfetch 本身失败也要回退直连**（2026-11-07 实测）。
      *
@@ -940,8 +1051,7 @@ export async function webFetch(
       const upstreamMsg = upstreamError instanceof Error ? upstreamError.message : String(upstreamError)
       const directMsg = directError instanceof Error ? directError.message : String(directError)
       const upstreamCode = upstreamError instanceof UpstreamError ? upstreamError.code : undefined
-      throw new UpstreamError({
-        kind: 'unknown',
+      throw new FetchTargetError({
         httpStatus: 502,
         ...(upstreamCode === undefined ? {} : { code: upstreamCode }),
         message: `抓取失败：上游接口与直连抓取均不可用`,
@@ -954,13 +1064,21 @@ export async function webFetch(
   try {
     return await directFetch(input.url)
   } catch (directError) {
-    // 直连也失败：如实报错，附带上游原文片段以便排查
+    if (directError instanceof UpstreamError && directError.kind === 'bad_request') throw directError
+    // 直连也失败：如实报错，不计入账号故障
     if (rawContent) {
-      throw new UpstreamError({
-        kind: 'unknown',
+      throw new FetchTargetError({
         httpStatus: 502,
         message: '目标站点有反爬保护（Cloudflare 盾 / 人机验证），上游与直连抓取均被拦截',
         detail: `直连错误：${directError instanceof Error ? directError.message : String(directError)}；上游正文：${rawContent.slice(0, 300)}`,
+      })
+    }
+    if (directError instanceof UpstreamError) {
+      throw new FetchTargetError({
+        httpStatus: directError.httpStatus || 502,
+        code: directError.code,
+        message: directError.message,
+        detail: directError.detail,
       })
     }
     throw directError
@@ -1434,7 +1552,7 @@ export function normalizeVideoReferences(
 }
 
 export async function submitVideo(
-  ctx: { uid: string; accessToken: string },
+  ctx: { uid: string; accessToken: string; realm?: string; enterpriseId?: string; signal?: AbortSignal },
   env: Env,
   input: {
     prompt: string
@@ -1464,7 +1582,9 @@ export async function submitVideo(
     referenceAudios?: unknown
   },
 ): Promise<VideoSubmitResult> {
-  const model = (input.model ?? '').trim() || INTl_VIDEO_MODEL
+  const realm: MediaRealm = ctx.realm === 'cn' ? 'cn' : 'global'
+  const parsedModel = parseVideoModelPrefix(input.model ?? '')
+  const model = parsedModel.model || defaultVideoModelForRealm(realm)
   const seconds = typeof input.seconds === 'number' && input.seconds > 0
     ? Math.min(Math.max(Math.round(input.seconds), 1), 15) // 实测支持 4–15
     : 5
@@ -1554,7 +1674,7 @@ export async function submitVideo(
  * 看起来像「视频一直卡在排队」。
  */
 export async function getVideoTask(
-  ctx: { uid: string; accessToken: string },
+  ctx: { uid: string; accessToken: string; realm?: string; enterpriseId?: string; signal?: AbortSignal },
   env: Env,
   taskId: string,
 ): Promise<VideoTaskResult> {

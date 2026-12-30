@@ -1103,6 +1103,73 @@ test('受限子密钥安全闭环：/mcp 媒体与 3D 工具（含 JSON-RPC 批�
     const listBody = (await listRes.json()) as { result: { tools: Array<{ name: string }> } }
     const visibleNames = listBody.result.tools.map((t) => t.name)
     assert.deepEqual(visibleNames, [])
+
+    // 5. JSON-RPC 批量 tools/list 同样必须过滤受限工具
+    const batchListRes = await worker.fetch(
+      new Request('http://localhost/mcp', {
+        method: 'POST',
+        headers: { authorization: `Bearer ${chatOnlyKey}`, 'content-type': 'application/json' },
+        body: JSON.stringify([
+          { jsonrpc: '2.0', id: 10, method: 'ping' },
+          { jsonrpc: '2.0', id: 11, method: 'tools/list' },
+        ]),
+      }),
+      env,
+      ctx,
+    )
+    assert.equal(batchListRes.status, 200)
+    const batchListBody = (await batchListRes.json()) as Array<{ id: number; result?: { tools?: Array<{ name: string }> } }>
+    const toolsItem = batchListBody.find((x) => x.id === 11)
+    assert.deepEqual(toolsItem?.result?.tools ?? [], [])
+
+    // 6. 仅授权 cn:hunyuan-image-alpha 的子密钥：禁止用 global:hunyuan-image-alpha 绕过
+    const cnImgKeyRes = await worker.fetch(
+      new Request('http://localhost/admin/apikeys', {
+        method: 'POST',
+        headers: { authorization: `Bearer ${env.API_KEY}`, 'content-type': 'application/json' },
+        body: JSON.stringify({
+          name: 'cn-img-only',
+          limits: { maxRequests: 50, maxTokens: 0, windowHours: 24, models: ['cn:hunyuan-image-alpha'], allowedIps: [], expiresAt: 0 },
+        }),
+      }),
+      env,
+      ctx,
+    )
+    const { key: cnImgKey } = (await cnImgKeyRes.json()) as { key: string }
+    const bypassRes = await worker.fetch(
+      new Request('http://localhost/v1/images/generations', {
+        method: 'POST',
+        headers: { authorization: `Bearer ${cnImgKey}`, 'content-type': 'application/json' },
+        body: JSON.stringify({ prompt: '猫', model: 'global:hunyuan-image-alpha' }),
+      }),
+      env,
+      ctx,
+    )
+    assert.equal(bypassRes.status, 403, 'cn: 前缀白名单必须拦截 global: 绕过')
+
+    // 7. 仅授权 kling-video-v4 的子密钥：查询任务不得误返 403（无任务时应进入路由返 404/503）
+    const v4KeyRes = await worker.fetch(
+      new Request('http://localhost/admin/apikeys', {
+        method: 'POST',
+        headers: { authorization: `Bearer ${env.API_KEY}`, 'content-type': 'application/json' },
+        body: JSON.stringify({
+          name: 'v4-only',
+          limits: { maxRequests: 50, maxTokens: 0, windowHours: 24, models: ['kling-video-v4'], allowedIps: [], expiresAt: 0 },
+        }),
+      }),
+      env,
+      ctx,
+    )
+    const { key: v4Key } = (await v4KeyRes.json()) as { key: string }
+    const v4QueryRes = await worker.fetch(
+      new Request('http://localhost/v1/videos/nonexistent-v4-id', {
+        method: 'GET',
+        headers: { authorization: `Bearer ${v4Key}` },
+      }),
+      env,
+      ctx,
+    )
+    assert.notEqual(v4QueryRes.status, 403, '授权 kling-video-v4 的子密钥查任务不得被 403 误拦')
   } finally {
     rt.db.close()
     wipe(dbPath)

@@ -10,7 +10,8 @@
  */
 import type { Env } from '../env.js'
 import { classify, UpstreamError } from './client.js'
-import { desktopUserAgent } from './headers.js'
+import { resolveDeviceToken } from './device-token.js'
+import { clientIdentityHeaders, desktopUserAgent } from './headers.js'
 import { INTl_WEB_BASE } from './media.js'
 
 export const TTS_DEFAULT_MODEL = 'hunyuan-tts-2.5'
@@ -65,7 +66,8 @@ function audioHeaders(ctx: AudioContext, accept: string): Record<string, string>
   // 11101 `missing required header`（实测 2026-11-21）。
   const realm = ctx.realm === 'cn' ? 'cn' : 'global'
   const domain = realm === 'cn' ? 'www.workbuddy.cn' : 'www.workbuddy.ai'
-  const uid = realm === 'cn' ? ctx.uid : ctx.uid.replace(/^workbuddy:/, '')
+  const uid = ctx.uid.replace(/^buddy:|^workbuddy:/, '')
+  const deviceToken = resolveDeviceToken({ realm, uid })
   const headers: Record<string, string> = {
     'Content-Type': 'application/json',
     Accept: accept,
@@ -75,6 +77,8 @@ function audioHeaders(ctx: AudioContext, accept: string): Record<string, string>
     'X-IDE-Type': 'WorkBuddy',
     'X-IDE-Name': 'WorkBuddy',
     'User-Agent': desktopUserAgent(realm),
+    ...clientIdentityHeaders(realm),
+    ...(deviceToken ? { 'X-Device-Token': deviceToken } : {}),
     'X-Request-ID': crypto.randomUUID(),
     'X-Conversation-ID': crypto.randomUUID(),
     'X-Conversation-Request-ID': crypto.randomUUID(),
@@ -201,14 +205,23 @@ async function collectTtsPcm(response: Response): Promise<Uint8Array> {
     const record = obj as Record<string, unknown>
     if (record.type === 'error' || record.error !== undefined) {
       const { message, code } = errorMessageOf(record)
-      throw isRequestCode(code, message)
-        ? new AudioRequestError(400, code || 'tts_bad_request', message || 'TTS 请求参数不合法')
-        : new UpstreamError({
-            kind: 'unknown',
-            httpStatus: 502,
-            message: message || 'TTS 上游返回错误',
-            detail: code,
-          })
+      if (isRequestCode(code, message)) {
+        throw new AudioRequestError(400, code || 'tts_bad_request', message || 'TTS 请求参数不合法')
+      }
+      const numericCode = Number.parseInt(code, 10)
+      const payload = JSON.stringify({
+        code: Number.isFinite(numericCode) ? numericCode : code,
+        msg: message,
+      })
+      const c = classify(502, payload)
+      const httpStatus = c.kind === 'auth_error' ? 401 : c.kind === 'rate_limited' ? 429 : c.kind === 'credit_exhausted' ? 402 : 502
+      throw new UpstreamError({
+        kind: c.kind === 'server' ? 'unknown' : c.kind,
+        httpStatus,
+        ...(c.code === undefined ? {} : { code: c.code }),
+        message: message || c.msg || 'TTS 上游返回错误',
+        detail: code,
+      })
     }
     if (record.type === 'speech.audio.done') {
       sawDone = true
@@ -284,11 +297,11 @@ async function collectTtsPcm(response: Response): Promise<Uint8Array> {
 export async function speechToPcm(
   ctx: AudioContext,
   _env: Env,
-  input: { text: string; voice: string; signal?: AbortSignal },
+  input: { text: string; voice: string; model?: string; signal?: AbortSignal },
 ): Promise<{ pcm: Uint8Array }> {
   const path = '/v2/audio/speech'
   const body = {
-    model: TTS_DEFAULT_MODEL,
+    model: (input.model ?? '').trim() || TTS_DEFAULT_MODEL,
     stream: true,
     speech: {
       input: input.text,
@@ -341,17 +354,44 @@ export function parseAudioMultipart(
   if (pos < 0) throw new AudioRequestError(400, 'invalid_multipart', 'multipart boundary is missing')
   const boundary = (contentType.slice(pos + marker.length).split(';')[0] ?? '').trim().replace(/^"|"$/g, '')
   if (boundary === '') throw new AudioRequestError(400, 'invalid_multipart', 'multipart boundary is empty')
+  if (boundary.length > 200) throw new AudioRequestError(400, 'invalid_multipart', 'multipart boundary is too long')
 
   const separator = new TextEncoder().encode(`--${boundary}`)
   const crlfcrlf = new TextEncoder().encode('\r\n\r\n')
-  const indexOf = (haystack: Uint8Array, needle: Uint8Array, from: number): number => {
-    outer: for (let i = from; i <= haystack.length - needle.length; i += 1) {
+  const lflf = new TextEncoder().encode('\n\n')
+  const crlf = new TextEncoder().encode('\r\n')
+  const MAX_MULTIPART_PARTS = 64
+  const indexOf = (haystack: Uint8Array, needle: Uint8Array, from: number, limit = haystack.length): number => {
+    const end = Math.min(limit, haystack.length) - needle.length
+    outer: for (let i = from; i <= end; i += 1) {
       for (let j = 0; j < needle.length; j += 1) {
         if (haystack[i + j] !== needle[j]) continue outer
       }
       return i
     }
     return -1
+  }
+  const findBoundaryLine = (from: number): { index: number; after: number; closing: boolean } | undefined => {
+    let search = from
+    while (search <= body.length - separator.length) {
+      const idx = indexOf(body, separator, search)
+      if (idx < 0) return undefined
+      const afterSep = idx + separator.length
+      // 校验 boundary 必须位于行首且后紧跟 \r\n、\n 或 --，防止 --boundaryx 误切分
+      const atLineStart = idx === 0 || body[idx - 1] === 10
+      const isClosing = body[afterSep] === 45 && body[afterSep + 1] === 45
+      const isCrlf = body[afterSep] === 13 && body[afterSep + 1] === 10
+      const isLf = body[afterSep] === 10
+      if (atLineStart && (isClosing || isCrlf || isLf)) {
+        return {
+          index: idx,
+          after: afterSep + (isCrlf ? 2 : isLf ? 1 : 0),
+          closing: isClosing,
+        }
+      }
+      search = afterSep
+    }
+    return undefined
   }
 
   let audioPart: { data: Uint8Array; filename: string; mime: string } | undefined
@@ -360,27 +400,32 @@ export function parseAudioMultipart(
   let realm: string | undefined
 
   let cursor = 0
-  for (;;) {
-    const start = indexOf(body, separator, cursor)
-    if (start < 0) break
-    let partStart = start + separator.length
-    if (body[partStart] === 13 && body[partStart + 1] === 10) partStart += 2
-    else if (body[partStart] === 10) partStart += 1
-    if (body[partStart] === 45 && body[partStart + 1] === 45) break
-    const next = indexOf(body, separator, partStart)
-    if (next < 0) break
-    let partEnd = next
-    if (body[partEnd - 2] === 13 && body[partEnd - 1] === 10) partEnd -= 2
-    else if (body[partEnd - 1] === 10) partEnd -= 1
-    cursor = next
+  for (let parts = 0; parts < MAX_MULTIPART_PARTS; parts += 1) {
+    const startHit = findBoundaryLine(cursor)
+    if (startHit === undefined || startHit.closing) break
+    const partStart = startHit.after
+    const nextHit = findBoundaryLine(partStart)
+    if (nextHit === undefined) break
+    let partEnd = nextHit.index
+    if (partEnd >= partStart + 2 && body[partEnd - 2] === 13 && body[partEnd - 1] === 10) partEnd -= 2
+    else if (partEnd >= partStart + 1 && body[partEnd - 1] === 10) partEnd -= 1
+    cursor = nextHit.index
 
-    const headEnd = indexOf(body, crlfcrlf, partStart)
+    let headEnd = indexOf(body, crlfcrlf, partStart, partEnd)
+    let sepLen = crlfcrlf.length
+    if (headEnd < 0) {
+      // 仅在 part 本身未出现 CRLF 时回退 LF 风格头分隔，防止畸形 CRLF part 误切 body
+      if (indexOf(body, crlf, partStart, partEnd) < 0) {
+        headEnd = indexOf(body, lflf, partStart, partEnd)
+        sepLen = lflf.length
+      }
+    }
     if (headEnd < 0 || headEnd > partEnd) continue
     const head = new TextDecoder().decode(body.subarray(partStart, headEnd))
     let field = ''
     let filename = 'audio.wav'
     let mime = 'application/octet-stream'
-    for (const line of head.split('\r\n')) {
+    for (const line of head.split(/\r?\n/)) {
       const lower = line.toLowerCase()
       if (lower.startsWith('content-disposition:')) {
         for (const piece of line.split(';')) {
@@ -395,7 +440,7 @@ export function parseAudioMultipart(
       }
     }
 
-    const partData = body.subarray(headEnd + crlfcrlf.length, partEnd)
+    const partData = body.subarray(headEnd + sepLen, partEnd)
     if ((ASR_FIELD_NAMES as readonly string[]).includes(field)) {
       if (audioPart === undefined) {
         if (partData.byteLength === 0) {
@@ -519,10 +564,13 @@ export async function transcribeAudio(
   const codeText = code === undefined ? '' : String(code)
   const status = codeText === '15052' ? 413 : isRequestCode(codeText, message) ? 400 : 502
   if (status === 502) {
+    const c = classify(502, raw)
+    const httpStatus = c.kind === 'auth_error' ? 401 : c.kind === 'rate_limited' ? 429 : c.kind === 'credit_exhausted' ? 402 : 502
     throw new UpstreamError({
-      kind: 'unknown',
-      httpStatus: 502,
-      message: message || 'ASR 识别失败',
+      kind: c.kind === 'server' ? 'unknown' : c.kind,
+      httpStatus,
+      ...(c.code === undefined ? {} : { code: c.code }),
+      message: message || c.msg || 'ASR 识别失败',
       detail: raw.slice(0, 600),
     })
   }

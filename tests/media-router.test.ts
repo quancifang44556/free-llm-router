@@ -703,7 +703,7 @@ test('🔴 语音路由：TTS 缺 done 截断自动换号且不罚号 + ASR resp
 
     const asrJsonRes = await handleAudioTranscriptions(buildMultipartReq('json'), env)
     assert.equal(asrJsonRes.status, 200)
-    assert.deepEqual(await asrJsonRes.json(), { text: '今天天气晴朗' })
+    assert.deepEqual(await asrJsonRes.json(), { text: '今天天气晴朗', realm: 'cn' })
 
     const asrLog = cnBucket.logs.find((l) => l.model === 'hunyuan-asr' && l.status === 200)
     assert.ok(asrLog, 'ASR 成功必须写入 model=hunyuan-asr 的请求台账')
@@ -881,23 +881,273 @@ test('🔴 /v1/fetch 边缘故障（15021 路由策略拒 / 15022 目标站连�
       assert.deepEqual(webfetchAuths, ['Bearer tok_c1'], `${edge.code} 同分片只允许打 1 个号，不得轮转 c2/c3`)
       assert.equal(cnBucket.failures.length, 0, `${edge.code} 边缘错误绝不能罚健康账号`)
 
-      // 加入 1 个国际版号后：CN 第 1 个号命中边缘故障立即切到 global 分片成功返回 200
+      // 加入 1 个国际版号后：
+      // ① 显式 ?realm=cn 严格单域：命中边缘故障后仍只停留在 CN 分片（502），不得越界打 global
       globalBucket.accounts.push(makeAccount('g1', { realm: 'global', provider: 'workbuddy' }))
       globalBucket.credentials.set('g1', makeCred('g1', 'tok_g1'))
       webfetchAuths.length = 0
 
-      const crossRes = await handleFetch(
+      const strictCnRes = await handleFetch(
         new Request('https://gw/v1/fetch?realm=cn', {
           method: 'POST',
           body: JSON.stringify({ url: 'https://docs.example.com/a' }),
         }),
         env,
       )
+      assert.equal(strictCnRes.status, 502)
+      assert.deepEqual(webfetchAuths, ['Bearer tok_c1'], `${edge.code} 显式 realm=cn 应严格单域不跨分片`)
+
+      // ② 未指定 realm（auto 模式）：优先分片命中边缘故障跳过同分片其余号并跨分片回退到另一分片返回 200
+      webfetchAuths.length = 0
+      const crossRes = await handleFetch(
+        new Request('https://gw/v1/fetch', {
+          method: 'POST',
+          body: JSON.stringify({ url: 'https://docs.example.com/a' }),
+        }),
+        env,
+      )
       assert.equal(crossRes.status, 200)
-      assert.deepEqual(webfetchAuths, ['Bearer tok_c1', 'Bearer tok_g1'], `${edge.code} 应跳过 c2/c3 直接跨分片回退到 g1`)
+      assert.ok(webfetchAuths.includes('Bearer tok_g1'), `${edge.code} auto 模式应跨分片回退到 g1`)
       assert.equal(cnBucket.failures.length, 0)
     } finally {
       globalThis.fetch = origFetch
     }
+  }
+})
+
+test('v2.4.5 回归：CN 视频直走 www.workbuddy.cn + desktopHeaders（无 X-Codebuddy-Request）+ exclude 键对齐', async () => {
+  const cnBucket: FakePoolBucket = {
+    accounts: [
+      makeAccount('cn-v1', { realm: 'cn', provider: 'buddy', credits: 100 }),
+      makeAccount('cn-v2', { realm: 'cn', provider: 'buddy', credits: 90 }),
+    ],
+    credentials: new Map([
+      ['cn-v1', { ...makeCred('cn-v1', 'tok_cn_v1'), provider: 'buddy', extras: { realm: 'cn' } }],
+      ['cn-v2', { ...makeCred('cn-v2', 'tok_cn_v2'), provider: 'buddy', extras: { realm: 'cn' } }],
+    ]),
+    logs: [],
+    usages: [],
+    failures: [],
+    successes: [],
+    putCalls: [],
+  }
+  const env = createFakeEnv({ cn: cnBucket })
+  const pool = env.ACCOUNT_POOL.get(env.ACCOUNT_POOL.idFromName('cn'))
+
+  // 1. exclude 必须兼容 ${realm}:${uid} 键
+  const excluded = await selectMediaCandidates(pool, 'cn', 'buddy', {
+    exclude: new Set(['cn:cn-v1']),
+  })
+  assert.deepEqual(excluded.map((a) => a.uid), ['cn-v2'])
+
+  // 2. CN 视频请求必须走 www.workbuddy.cn 且不带 X-Codebuddy-Request / X-No-Enterprise-Id
+  let hitUrl = ''
+  let hitHeaders: Headers | undefined
+  let hitBody: Record<string, unknown> | undefined
+  const origFetch = globalThis.fetch
+  globalThis.fetch = async (input, init) => {
+    hitUrl = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+    hitHeaders = new Headers(init?.headers)
+    hitBody = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>
+    return Response.json({ code: 0, data: { id: 'cn-vid-1', status: 'queued' } })
+  }
+  try {
+    const res = await handleVideoGenerations(
+      new Request('https://gw/v1/videos/generations?realm=cn', {
+        method: 'POST',
+        body: JSON.stringify({ prompt: '海边日落', resolution: '768P', enable_audio: true }),
+      }),
+      env,
+    )
+    assert.equal(res.status, 200)
+    const body = (await res.json()) as { id: string; realm: string }
+    assert.equal(body.id, 'cn-vid-1')
+    assert.equal(body.realm, 'cn')
+    assert.equal(hitUrl, 'https://www.workbuddy.cn/v2/videos/generations')
+    assert.equal(hitBody?.model, 'minimax-video-h3')
+    assert.equal(hitHeaders?.get('x-codebuddy-request'), null)
+    assert.equal(hitHeaders?.get('x-no-enterprise-id'), null)
+  } finally {
+    globalThis.fetch = origFetch
+    mediaTaskLedger.clear()
+  }
+})
+
+test('v2.4.5 回归：非对话媒体模型过滤 + auth_error 软冷却 + 11140/11128 立即止损', async () => {
+  const { isNonChatModel } = await import('../src/gateway/models.ts')
+  for (const id of [
+    'hy-image-3.5-official',
+    'minimax-image-h3',
+    'minimax-image-h3-highspeed',
+    'kling-image-v4',
+    'custom-model-happywan',
+    'custom-model-happywan-prime',
+    'minimax-video-h3-lite',
+    'minimax-video-h3-highspeed',
+    'pixverse-video-v7',
+    'kling-video-v4.5-preview',
+    'kling-video-v4',
+    'kling-video-v4-flash',
+    'hunyuan-image-v3.0-art',
+  ]) {
+    assert.equal(isNonChatModel(id), true, `应过滤非对话媒体模型: ${id}`)
+  }
+  assert.equal(isNonChatModel({ id: 'custom-vid', videoGeneration: true }), true)
+  assert.equal(isNonChatModel({ id: 'custom-img', imageGeneration: true }), true)
+  assert.equal(isNonChatModel('deepseek-v4.1-flash-sg'), false)
+
+  // 11140 必须仅罚当前号并立刻止损（不打第 2 个号）
+  const bucket: FakePoolBucket = {
+    accounts: [makeAccount('g1', { credits: 100 }), makeAccount('g2', { credits: 90 })],
+    credentials: new Map([
+      ['g1', makeCred('g1', 'tok_g1')],
+      ['g2', makeCred('g2', 'tok_g2')],
+    ]),
+    logs: [],
+    usages: [],
+    failures: [],
+    successes: [],
+    putCalls: [],
+  }
+  const env = createFakeEnv({ global: bucket })
+  let calls = 0
+  await assert.rejects(() =>
+    executeMediaWithFailover(
+      env,
+      [{ realm: 'global', providerId: 'workbuddy' }],
+      async () => {
+        calls += 1
+        const { UpstreamError } = await import('../src/upstream/client.ts')
+        throw new UpstreamError({ kind: 'request_illegal', httpStatus: 403, code: 11140, message: 'restricted', detail: '' })
+      },
+    ),
+  )
+  assert.equal(calls, 1, '11140 不得换号连坐')
+  assert.equal(bucket.failures.length, 1)
+  assert.equal(bucket.failures[0]?.kind, 'restricted')
+
+  // 无 refreshToken 的 401 auth_error 必须写入软冷却惩罚
+  bucket.failures.length = 0
+  bucket.credentials.set('g1', { ...makeCred('g1', 'tok_g1'), refreshToken: '' })
+  bucket.credentials.set('g2', { ...makeCred('g2', 'tok_g2'), refreshToken: '' })
+  await assert.rejects(() =>
+    executeMediaWithFailover(
+      env,
+      [{ realm: 'global', providerId: 'workbuddy' }],
+      async () => {
+        const { UpstreamError } = await import('../src/upstream/client.ts')
+        throw new UpstreamError({ kind: 'auth_error', httpStatus: 401, message: 'unauthorized', detail: '' })
+      },
+    ),
+  )
+  assert.ok(bucket.failures.some((f) => f.uid === 'g1' && f.kind === 'soft'), 'auth_error 必须冷却死号防止饿死健康号')
+})
+
+test('v2.4.5 回归：parseAudioMultipart 支持 LF 换行与 webFetch 不吞 401', async () => {
+  const { parseAudioMultipart } = await import('../src/upstream/audio.ts')
+  const { webFetch } = await import('../src/upstream/media.ts')
+  const enc = new TextEncoder()
+  const lfBody = enc.encode(
+    '--lfbound\nContent-Disposition: form-data; name="file"; filename="a.wav"\nContent-Type: audio/wav\n\nRIFFDATA\n--lfbound--\n',
+  )
+  const parsed = parseAudioMultipart(lfBody, 'multipart/form-data; boundary=lfbound')
+  assert.equal(new TextDecoder().decode(parsed.data), 'RIFFDATA')
+
+  const origFetch = globalThis.fetch
+  globalThis.fetch = async (input) => {
+    const u = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+    if (u.endsWith('/agenttool/v1/webfetch')) {
+      return new Response(JSON.stringify({ code: 401, msg: 'token expired' }), { status: 401 })
+    }
+    throw new Error('不应回退直连抓取')
+  }
+  try {
+    await assert.rejects(
+      () => webFetch({ uid: 'u1', accessToken: 'bad', realm: 'global' }, {} as Env, { url: 'https://example.com' }),
+      (err: unknown) => err instanceof Error && /401|auth_error|token expired/.test(err.message),
+    )
+  } finally {
+    globalThis.fetch = origFetch
+  }
+})
+
+test('v2.4.5 红队回归：TaskOwnership 子密钥隔离、parseAudioMultipart 边界与 redactThreeDSecrets', async () => {
+  const { parseAudioMultipart } = await import('../src/upstream/audio.ts')
+  const { redactThreeDSecrets } = await import('../src/upstream/three-d.ts')
+
+  // 1. 边界长度与行首校验（--lbx 不得误切分 --lb）
+  const enc = new TextEncoder()
+  assert.throws(() => parseAudioMultipart(enc.encode('x'), `multipart/form-data; boundary=${'a'.repeat(201)}`))
+  const trickBody = enc.encode(
+    '--lb\r\nContent-Disposition: form-data; name="file"; filename="a.wav"\r\nContent-Type: audio/wav\r\n\r\nDATA--lbxNO\r\n--lb--\r\n',
+  )
+  const parsed = parseAudioMultipart(trickBody, 'multipart/form-data; boundary=lb')
+  assert.equal(new TextDecoder().decode(parsed.data), 'DATA--lbxNO')
+
+  // 2. redactThreeDSecrets 脱敏 Credential 与 X-Device-Token
+  const redacted = redactThreeDSecrets('Authorization: TC3 Credential=AKID12345/2026/ai3d, Signature=deadbeef X-Device-Token: v3:secret-tok')
+  assert.ok(!redacted.includes('AKID12345'))
+  assert.ok(!redacted.includes('deadbeef'))
+  assert.ok(!redacted.includes('secret-tok'))
+
+  // 3. TaskOwnership 子密钥绑定隔离（subkey-B 不得查询 subkey-A 提交的任务）
+  mediaTaskLedger.clear()
+  const bucket: FakePoolBucket = {
+    accounts: [makeAccount('g1', { credits: 100 })],
+    credentials: new Map([['g1', makeCred('g1', 'tok_g1')]]),
+    logs: [],
+    usages: [],
+    failures: [],
+    successes: [],
+    putCalls: [],
+  }
+  const env = createFakeEnv({ global: bucket })
+  const origFetch = globalThis.fetch
+  globalThis.fetch = async (input) => {
+    const u = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+    if (u.endsWith('/v2/videos/generations')) {
+      return Response.json({ code: 0, data: { id: 'vid-owner-1', status: 'queued' } })
+    }
+    if (u.endsWith('/v2/videos/tasks')) {
+      return Response.json({ code: 0, data: { id: 'vid-owner-1', status: 'completed', data: [{ url: 'https://a.myqcloud.com/v.mp4' }] } })
+    }
+    return new Response('nope', { status: 404 })
+  }
+  try {
+    const subRes = await handleVideoGenerations(
+      new Request('https://gw/v1/videos/generations?realm=global', {
+        method: 'POST',
+        body: JSON.stringify({ prompt: '一只猫' }),
+      }),
+      env,
+      undefined,
+      { subkeyId: 'sub-A' },
+    )
+    assert.equal(subRes.status, 200)
+
+    const otherRes = await handleVideoTasks(
+      new Request('https://gw/v1/videos/tasks?realm=global', {
+        method: 'POST',
+        body: JSON.stringify({ task_id: 'vid-owner-1' }),
+      }),
+      env,
+      undefined,
+      { subkeyId: 'sub-B' },
+    )
+    assert.equal(otherRes.status, 404, 'sub-B 不得读取 sub-A 的任务')
+
+    const sameRes = await handleVideoTasks(
+      new Request('https://gw/v1/videos/tasks?realm=global', {
+        method: 'POST',
+        body: JSON.stringify({ task_id: 'vid-owner-1' }),
+      }),
+      env,
+      undefined,
+      { subkeyId: 'sub-A' },
+    )
+    assert.equal(sameRes.status, 200)
+  } finally {
+    globalThis.fetch = origFetch
+    mediaTaskLedger.clear()
   }
 })

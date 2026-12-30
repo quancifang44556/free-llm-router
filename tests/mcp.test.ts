@@ -302,28 +302,63 @@ test('MCP：generate_video -> get_video_task 与 generate_3d -> get_3d_task 多�
   }
 })
 
-test('🔴 媒体能力按 realm 判：只有国际版有（实测国内 401）', () => {
+test('🔴 媒体能力按 realm 判：v2.4.5 起国内版与国际版双域均已开放', () => {
   assert.equal(mediaCapable('global'), true)
-  assert.equal(mediaCapable('cn'), false)
-
-  // 媒体路由必须如实拒绝不支持的 realm，不能悄悄回落成对话
-  const src = readFileSync('src/gateway/media-router.ts', 'utf8')
-  assert.ok(/unsupported_realm/.test(src), '⚠️ realm 不支持时必须明确报错 unsupported_realm')
+  assert.equal(mediaCapable('cn'), true)
+  assert.equal(mediaCapable('other'), false)
 })
 
-test('🔴 媒体端点必须用 web 域（不跟随 chat 域）', () => {
+test('🔴 媒体端点域名隔离：国际走 INTl_WEB_BASE，CN 视频走 resolveUpstream(env).web + desktopHeaders', () => {
   const src = readFileSync('src/upstream/media.ts', 'utf8')
+  assert.ok(/INTl_WEB_BASE = 'https:\/\/www\.workbuddy\.ai'/.test(src),
+    '⚠️ 必须保留国际版固定域名')
+  assert.ok(/CN_WEB_BASE = 'https:\/\/www\.workbuddy\.cn'/.test(src),
+    '⚠️ 必须定义国内版默认 web 域名')
+  assert.ok(/const isCnVideo = isCn && path\.startsWith\('\/v2\/videos\/'\)/.test(src),
+    '⚠️ CN 视频必须单独走 web 域与 desktopHeaders')
+  assert.ok(/resolveUpstream\(env\)\.web/.test(src),
+    '⚠️ CN 视频必须使用 resolveUpstream(env).web')
   assert.ok(!/bases\.chat\}\$\{path\}/.test(src),
     '⚠️ 不能用 chat 域（那会 404）')
 })
 
-test('🔴 媒体端点必须用国际版固定域，不能用 resolveUpstream(env).web', () => {
-  const src = readFileSync('src/upstream/media.ts', 'utf8')
-  assert.ok(/INTl_WEB_BASE = 'https:\/\/www\.workbuddy\.ai'/.test(src),
-    '⚠️ 必须写死国际版域名')
-  assert.ok(!/resolveUpstream\(/.test(src.replace(/\/\*[\s\S]*?\*\//g, '').replace(/\/\/.*$/gm, '')),
-    '⚠️ 不得使用 resolveUpstream（它的 web 默认是国内域）')
-  assert.ok(/const base = INTl_WEB_BASE/.test(src), '⚠️ 实际请求必须用这个常量')
+test('🔴 MCP 批量 JSON-RPC 数组逐项执行并全部回传', async () => {
+  const env = {} as Env
+  const res = await handleMcp(
+    new Request('https://gw/mcp', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify([
+        { jsonrpc: '2.0', id: 1, method: 'ping' },
+        { jsonrpc: '2.0', method: 'notifications/initialized' },
+        { jsonrpc: '2.0', id: 2, method: 'tools/list' },
+      ]),
+    }),
+    env,
+  )
+  assert.ok(res !== undefined)
+  const items = (await res.json()) as Array<{ id: number; result?: { tools?: Array<{ inputSchema: { properties: Record<string, unknown> } }> } }>
+  assert.equal(items.length, 2, '通知无响应，2 个有 id 的请求必须全部返回')
+  assert.equal(items[0]?.id, 1)
+  assert.equal(items[1]?.id, 2)
+  const tools = items[1]?.result?.tools ?? []
+  assert.equal(tools.length, 8)
+  for (const t of tools) {
+    assert.ok('realm' in t.inputSchema.properties, '全部 8 个 MCP 工具 schema 必须支持 realm')
+  }
+
+  // 批量超过 20 条必须拒绝
+  const tooMany = await handleMcp(
+    new Request('https://gw/mcp', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(Array.from({ length: 21 }, (_, i) => ({ jsonrpc: '2.0', id: i + 1, method: 'ping' }))),
+    }),
+    env,
+  )
+  assert.ok(tooMany !== undefined)
+  const errBody = (await tooMany.json()) as { error?: { code?: number } }
+  assert.equal(errBody.error?.code, -32600)
 })
 
 test('🔴 agenttool 返回「裸对象」而非 code 信封，必须都认（否则静默空结果）', () => {

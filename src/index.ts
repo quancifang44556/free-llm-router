@@ -185,6 +185,7 @@ import {
   handleThreeDJobGet,
   handleThreeDTasks,
   handleVideoGenerations,
+  handleVideoGetById,
   handleVideoTasks,
   isAllowedMediaProxyUrl,
 } from './gateway/media-router.js'
@@ -6654,7 +6655,11 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
     const reqModel = subkeyRecord !== undefined && subkeyRecord.limits.models.length > 0 ? await peekOptionalModel(request) : ''
     const denied = checkMediaSubkeyModel(subkeyRecord, imageModelCandidates(reqModel))
     if (denied !== undefined) return denied
-    return await handleImageGenerations(request, env, ctx)
+    const modelGuard = subkeyRecord !== undefined && subkeyRecord.limits.models.length > 0
+      ? (realm: 'cn' | 'global', model: string): Response | undefined =>
+          checkMediaSubkeyModel(subkeyRecord, scopedMediaCandidates(realm, model))
+      : undefined
+    return await handleImageGenerations(request, env, ctx, modelGuard === undefined ? undefined : { modelGuard })
   }
 
   if (path === '/v1/images/edits' && request.method === 'POST') {
@@ -6662,7 +6667,8 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
     const denied = checkMediaSubkeyModel(subkeyRecord, imageModelCandidates(reqModel))
     if (denied !== undefined) return denied
     const modelGuard = subkeyRecord !== undefined && subkeyRecord.limits.models.length > 0
-      ? (model: string): Response | undefined => checkMediaSubkeyModel(subkeyRecord, imageModelCandidates(model))
+      ? (realm: 'cn' | 'global', model: string): Response | undefined =>
+          checkMediaSubkeyModel(subkeyRecord, scopedMediaCandidates(realm, model))
       : undefined
     return await handleImageEdits(request, env, ctx, modelGuard === undefined ? undefined : { modelGuard })
   }
@@ -6732,23 +6738,28 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
 
   if ((path === '/v1/videos/generations' || path === '/v1/videos') && request.method === 'POST') {
     const reqModel = subkeyRecord !== undefined && subkeyRecord.limits.models.length > 0 ? await peekOptionalModel(request) : ''
-    const candidates = isVideoModelId(reqModel)
-      ? [reqModel, `workbuddy/${reqModel}`]
-      : ['kling-video-v3', 'minimax-video-h3', 'workbuddy/kling-video-v3', 'workbuddy/minimax-video-h3']
-    const denied = checkMediaSubkeyModel(subkeyRecord, candidates)
+    const denied = checkMediaSubkeyModel(subkeyRecord, videoModelCandidates(reqModel))
     if (denied !== undefined) return denied
-    return await handleVideoGenerations(request, env, ctx)
+    const modelGuard = subkeyRecord !== undefined && subkeyRecord.limits.models.length > 0
+      ? (realm: 'cn' | 'global', model: string): Response | undefined =>
+          checkMediaSubkeyModel(subkeyRecord, scopedMediaCandidates(realm, model))
+      : undefined
+    return await handleVideoGenerations(request, env, ctx, {
+      ...(subkeyRecord?.id ? { subkeyId: subkeyRecord.id } : {}),
+      ...(modelGuard ? { modelGuard } : {}),
+    })
   }
 
   if (path === '/v1/videos/tasks' && request.method === 'POST') {
-    const denied = checkMediaSubkeyModel(subkeyRecord, [
-      'kling-video-v3',
-      'minimax-video-h3',
-      'workbuddy/kling-video-v3',
-      'workbuddy/minimax-video-h3',
-    ])
+    const denied = checkMediaSubkeyModel(subkeyRecord, videoModelCandidates(''))
     if (denied !== undefined) return denied
-    return await handleVideoTasks(request, env, ctx)
+    return await handleVideoTasks(request, env, ctx, subkeyRecord?.id ? { subkeyId: subkeyRecord.id } : undefined)
+  }
+
+  if (path.startsWith('/v1/videos/') && request.method === 'GET') {
+    const denied = checkMediaSubkeyModel(subkeyRecord, videoModelCandidates(''))
+    if (denied !== undefined) return denied
+    return await handleVideoGetById(request, env, ctx, undefined, subkeyRecord?.id ? { subkeyId: subkeyRecord.id } : undefined)
   }
 
   if (path === '/v1/3d/generations' && request.method === 'POST') {
@@ -6761,19 +6772,19 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
     ]
     const denied = checkMediaSubkeyModel(subkeyRecord, candidates)
     if (denied !== undefined) return denied
-    return await handleThreeDGenerations(request, env, ctx)
+    return await handleThreeDGenerations(request, env, ctx, subkeyRecord?.id ? { subkeyId: subkeyRecord.id } : undefined)
   }
 
   if (path === '/v1/3d/tasks' && request.method === 'POST') {
     const denied = checkMediaSubkeyModel(subkeyRecord, ['hy-3d', 'workbuddy/hy-3d', 'buddy/hy-3d', 'hy-3d-3.0', 'hy-3d-3.1'])
     if (denied !== undefined) return denied
-    return await handleThreeDTasks(request, env, ctx)
+    return await handleThreeDTasks(request, env, ctx, subkeyRecord?.id ? { subkeyId: subkeyRecord.id } : undefined)
   }
 
   if (path.startsWith('/v1/3d/') && request.method === 'GET') {
     const denied = checkMediaSubkeyModel(subkeyRecord, ['hy-3d', 'workbuddy/hy-3d', 'buddy/hy-3d', 'hy-3d-3.0', 'hy-3d-3.1'])
     if (denied !== undefined) return denied
-    return await handleThreeDJobGet(request, env, ctx)
+    return await handleThreeDJobGet(request, env, ctx, undefined, subkeyRecord?.id ? { subkeyId: subkeyRecord.id } : undefined)
   }
 
   // ── 媒体**代理下载**（解决图片/视频/3D 直链的跨域问题） ──
@@ -6838,7 +6849,14 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
   if (path === '/mcp') {
     const mcpCheck = await guardMcpSubkey(request, subkeyRecord)
     if (mcpCheck.denied !== undefined) return mcpCheck.denied
-    const r = await handleMcp(request, env, ctx)
+    const mcpModelGuard = subkeyRecord !== undefined && subkeyRecord.limits.models.length > 0
+      ? (realm: 'cn' | 'global', model: string): Response | undefined =>
+          checkMediaSubkeyModel(subkeyRecord, scopedMediaCandidates(realm, model))
+      : undefined
+    const r = await handleMcp(request, env, ctx, {
+      ...(subkeyRecord?.id ? { subkeyId: subkeyRecord.id } : {}),
+      ...(mcpModelGuard ? { modelGuard: mcpModelGuard } : {}),
+    })
     if (r === undefined) return new Response(null, { status: 202 })
     return mcpCheck.isToolsList && subkeyRecord !== undefined && subkeyRecord.limits.models.length > 0
       ? await filterMcpToolsListResponse(r, subkeyRecord)
@@ -6909,6 +6927,16 @@ function resolveAllowedProvidersForSubkey(
       continue
     }
 
+    // 2.5 显式域前缀（cn: / global:）严格绑定对应分片供应商，绝不回落双域
+    if (/^cn:/i.test(r)) {
+      allowed.add(DEFAULT_PROVIDER)
+      continue
+    }
+    if (/^global:/i.test(r)) {
+      allowed.add(WORKBUDDY_INTL.id)
+      continue
+    }
+
     // 3. 显式携带已知供应商前缀（如 codearts/deepseek-v4.1-flash、modelscope/Qwen/...）
     const slash = r.indexOf('/')
     if (slash > 0) {
@@ -6926,18 +6954,38 @@ function resolveAllowedProvidersForSubkey(
       lower === 'wb-search-fetch' ||
       lower === 'hy-3d' ||
       lower === 'hy-3d-3.0' ||
-      lower === 'hy-3d-3.1'
+      lower === 'hy-3d-3.1' ||
+      lower === 'kling-video-v3' ||
+      lower === 'minimax-video-h3' ||
+      lower === 'hunyuan-tts-2.5' ||
+      lower === 'hunyuan-asr'
     ) {
       allowed.add(WORKBUDDY_INTL.id)
       allowed.add(DEFAULT_PROVIDER)
       continue
     }
     if (
+      lower === 'hunyuan-image-alpha' ||
+      lower === 'hunyuan-image-alpha-edit' ||
+      lower === 'hunyuan-image-v3.0-art'
+    ) {
+      allowed.add(DEFAULT_PROVIDER)
+      continue
+    }
+    if (
       lower === 'hy-image-3.5' ||
-      lower === 'kling-video-v3' ||
-      lower === 'minimax-video-h3' ||
-      lower === 'hunyuan-tts-2.5' ||
-      lower === 'hunyuan-asr'
+      lower === 'hy-image-3.5-official' ||
+      lower === 'minimax-image-h3' ||
+      lower === 'minimax-image-h3-highspeed' ||
+      lower === 'kling-image-v4' ||
+      lower === 'custom-model-happywan' ||
+      lower === 'custom-model-happywan-prime' ||
+      lower === 'minimax-video-h3-lite' ||
+      lower === 'minimax-video-h3-highspeed' ||
+      lower === 'kling-video-v4' ||
+      lower === 'kling-video-v4-flash' ||
+      lower === 'kling-video-v4.5-preview' ||
+      lower === 'pixverse-video-v7'
     ) {
       allowed.add(WORKBUDDY_INTL.id)
       continue
@@ -7105,43 +7153,106 @@ async function handleBalanceSummary(
   })
 }
 
+function parseExplicitMediaPrefix(raw: string): { realm?: 'cn' | 'global'; bare: string } {
+  const m = raw.trim()
+  const colon = /^(cn|global):(.+)$/i.exec(m)
+  if (colon !== null) {
+    return { realm: (colon[1] ?? '').toLowerCase() as 'cn' | 'global', bare: (colon[2] ?? '').trim() }
+  }
+  const slash = /^(buddy|workbuddy)\/(.+)$/i.exec(m)
+  if (slash !== null) {
+    return { realm: (slash[1] ?? '').toLowerCase() === 'buddy' ? 'cn' : 'global', bare: (slash[2] ?? '').trim() }
+  }
+  return { bare: m }
+}
+
+/** 按真实生效 `(realm, bare)` 构造同域候选（绝不跨前缀展开到另一分片）。 */
+function scopedMediaCandidates(realm: 'cn' | 'global', rawModel: string): string[] {
+  const { bare } = parseExplicitMediaPrefix(rawModel)
+  if (bare === '') return []
+  return realm === 'cn'
+    ? [`buddy/${bare}`, `cn:${bare}`]
+    : [`workbuddy/${bare}`, `global:${bare}`]
+}
+
+const ALL_KNOWN_VIDEO_MODELS: readonly string[] = [
+  'kling-video-v3',
+  'minimax-video-h3',
+  'kling-video-v4',
+  'kling-video-v4-flash',
+  'kling-video-v4.5-preview',
+  'pixverse-video-v7',
+  'minimax-video-h3-lite',
+  'minimax-video-h3-highspeed',
+]
+
 function isImageModelId(model: string): boolean {
-  return model !== '' && /image|flux|dall-e|seedream|kolors|wanx/i.test(model)
+  return model !== '' && /image|flux|dall-e|seedream|kolors|wanx|happywan/i.test(model)
 }
 
 function imageModelCandidates(rawModel: string): string[] {
   const m = rawModel.trim()
-  const out = new Set<string>()
-  if (isImageModelId(m)) {
-    out.add(m)
-    const bare = /^(?:cn|global):(.+)$/i.exec(m)?.[1]?.trim()
-      ?? /^(?:buddy|workbuddy)\/(.+)$/i.exec(m)?.[1]?.trim()
-      ?? m
-    if (bare !== '') {
-      out.add(bare)
-      out.add(`workbuddy/${bare}`)
-      out.add(`buddy/${bare}`)
-      out.add(`cn:${bare}`)
-      out.add(`global:${bare}`)
+  if (m !== '') {
+    const parsed = parseExplicitMediaPrefix(m)
+    if (!isImageModelId(parsed.bare)) return []
+    if (parsed.realm !== undefined) {
+      return scopedMediaCandidates(parsed.realm, parsed.bare)
     }
-  } else {
-    for (const candidate of [
-      'hy-image-3.5',
-      'workbuddy/hy-image-3.5',
-      'global:hy-image-3.5',
-      'hunyuan-image-alpha',
-      'hunyuan-image-alpha-edit',
-      'buddy/hunyuan-image-alpha',
-      'buddy/hunyuan-image-alpha-edit',
-      'cn:hunyuan-image-alpha',
-      'cn:hunyuan-image-alpha-edit',
-    ]) out.add(candidate)
+    const lower = parsed.bare.toLowerCase()
+    if (lower.startsWith('hunyuan-image')) return scopedMediaCandidates('cn', parsed.bare)
+    if (
+      lower.startsWith('hy-image')
+      || lower.startsWith('minimax-image')
+      || lower.startsWith('kling-image')
+      || lower.startsWith('custom-model-happywan')
+    ) {
+      return scopedMediaCandidates('global', parsed.bare)
+    }
+    return [
+      ...scopedMediaCandidates('cn', parsed.bare),
+      ...scopedMediaCandidates('global', parsed.bare),
+    ]
   }
-  return [...out]
+  return [
+    ...scopedMediaCandidates('global', 'hy-image-3.5'),
+    ...scopedMediaCandidates('cn', 'hunyuan-image-alpha'),
+    ...scopedMediaCandidates('cn', 'hunyuan-image-alpha-edit'),
+    ...scopedMediaCandidates('cn', 'hunyuan-image-v3.0-art'),
+  ]
 }
 
 function isVideoModelId(model: string): boolean {
-  return model !== '' && /video|kling|veo|sora|seedance|hailuo/i.test(model)
+  return model !== '' && /video|kling|veo|sora|seedance|hailuo|pixverse/i.test(model)
+}
+
+function videoModelCandidates(rawModel: string): string[] {
+  const m = rawModel.trim()
+  if (m !== '') {
+    const parsed = parseExplicitMediaPrefix(m)
+    if (!isVideoModelId(parsed.bare)) return []
+    if (parsed.realm !== undefined) {
+      return scopedMediaCandidates(parsed.realm, parsed.bare)
+    }
+    const lower = parsed.bare.toLowerCase()
+    const globalOnly =
+      lower.startsWith('kling-video-v4')
+      || lower.startsWith('pixverse-video-')
+      || lower === 'minimax-video-h3-lite'
+      || lower === 'minimax-video-h3-highspeed'
+    if (globalOnly) return scopedMediaCandidates('global', parsed.bare)
+    return [
+      ...scopedMediaCandidates('cn', parsed.bare),
+      ...scopedMediaCandidates('global', parsed.bare),
+    ]
+  }
+  const out = new Set<string>()
+  for (const model of ALL_KNOWN_VIDEO_MODELS) {
+    for (const c of scopedMediaCandidates('global', model)) out.add(c)
+    if (model === 'kling-video-v3' || model === 'minimax-video-h3') {
+      for (const c of scopedMediaCandidates('cn', model)) out.add(c)
+    }
+  }
+  return [...out]
 }
 
 function mcpToolModelCandidates(toolName: string, argModel: string): string[] | undefined {
@@ -7154,11 +7265,9 @@ function mcpToolModelCandidates(toolName: string, argModel: string): string[] | 
     case 'edit_image':
       return imageModelCandidates(argModel)
     case 'generate_video':
-      return isVideoModelId(argModel)
-        ? [argModel, `workbuddy/${argModel}`]
-        : ['kling-video-v3', 'minimax-video-h3', 'workbuddy/kling-video-v3', 'workbuddy/minimax-video-h3']
+      return videoModelCandidates(argModel)
     case 'get_video_task':
-      return ['kling-video-v3', 'minimax-video-h3', 'workbuddy/kling-video-v3', 'workbuddy/minimax-video-h3']
+      return videoModelCandidates('')
     case 'generate_3d':
       return [
         'hy-3d',
@@ -7220,13 +7329,14 @@ async function guardMcpSubkey(
 }
 
 async function filterMcpToolsListResponse(response: Response, record: ApiKeyRecord): Promise<Response> {
-  try {
-    const body = (await response.clone().json()) as {
+  const filterOne = (item: unknown): unknown => {
+    if (item === null || typeof item !== 'object' || Array.isArray(item)) return item
+    const body = item as {
       jsonrpc?: string
       id?: unknown
       result?: { tools?: Array<{ name?: unknown }> }
     }
-    if (!Array.isArray(body?.result?.tools)) return response
+    if (!Array.isArray(body?.result?.tools)) return item
     const visibleTools = body.result.tools.filter((tool) => {
       const name = typeof tool?.name === 'string' ? tool.name : ''
       const candidates =
@@ -7235,10 +7345,12 @@ async function filterMcpToolsListResponse(response: Response, record: ApiKeyReco
           : mcpToolModelCandidates(name, '')
       return candidates === undefined || checkMediaSubkeyModel(record, candidates) === undefined
     })
-    return Response.json(
-      { ...body, result: { ...body.result, tools: visibleTools } },
-      { status: response.status, headers: response.headers },
-    )
+    return { ...body, result: { ...body.result, tools: visibleTools } }
+  }
+  try {
+    const raw = (await response.clone().json()) as unknown
+    const filtered = Array.isArray(raw) ? raw.map(filterOne) : filterOne(raw)
+    return Response.json(filtered, { status: response.status, headers: response.headers })
   } catch {
     return response
   }

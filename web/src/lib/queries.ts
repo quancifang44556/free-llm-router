@@ -809,11 +809,18 @@ export const useResetApiKey = () => useAction((k: ApiKey) => api<{ key: string }
 export const useResetApiKeyUsage = () =>
   useAction((k: ApiKey) => api('/admin/apikeys/reset-usage', { json: { id: k.id } }), ['apikeys'], '窗口用量已清零')
 
-// ── 媒体能力（生图 / 联网检索 / 抓网页） ──
+// ── 媒体能力（生图 / 视频 / 语音 / 混元 3D / 联网检索 / 抓网页） ──
 //
-// 注意：这三个能力**只有国际版账号支持**（实测国内分片 401）。
-// 服务端已做默认 realm 解析（没给 ?realm= 时自动选 global），
-// 前端**不需要**拼参数 —— 拼了反而会在没有国际账号的部署上写死错误值。
+// 2026-12 起上述能力均已支持国内版（cn）与国际版（global）双域路由。
+// 默认 `realm: 'auto'` 时省略参数，交由服务端按模型与可用账号池自动选号与容灾；
+// 显式选择 `cn` 或 `global` 时透传给服务端固定线路。
+
+export type MediaRealmChoice = 'auto' | 'cn' | 'global'
+export type MediaRealm = 'cn' | 'global'
+
+function optionalRealm(realm?: MediaRealmChoice): { realm?: MediaRealm } {
+  return realm === 'cn' || realm === 'global' ? { realm } : {}
+}
 
 export interface GeneratedImage {
   url?: string
@@ -823,10 +830,14 @@ export interface GeneratedImage {
 }
 
 export function useGenerateImage() {
-  return useMutation<{ created: number; data: GeneratedImage[]; usage?: { credit?: number } }, Error, { prompt: string; size?: string; model?: string; quality?: string; response_format?: string }>({
-    mutationFn: (v) =>
+  return useMutation<
+    { created: number; realm?: MediaRealm; data: GeneratedImage[]; usage?: { credit?: number } },
+    Error,
+    { prompt: string; size?: string; model?: string; quality?: string; response_format?: string; realm?: MediaRealmChoice }
+  >({
+    mutationFn: ({ realm, ...rest }) =>
       api('/v1/images/generations', {
-        json: v,
+        json: { ...rest, ...optionalRealm(realm) },
         // 上游出图实测 10~15 秒，慢时可能 30 秒+，给到 180 秒避免假超时
         timeoutMs: 180_000,
       }),
@@ -842,15 +853,28 @@ export interface SearchHit {
 }
 
 export function useWebSearch() {
-  return useMutation<{ query: string; results: SearchHit[]; total_results?: number }, Error, { query: string }>({
-    mutationFn: (v) => api('/v1/search', { json: { query: v.query, max_results: 6 }, timeoutMs: 90_000 }),
+  return useMutation<
+    { query: string; realm?: MediaRealm; results: SearchHit[]; total_results?: number },
+    Error,
+    { query: string; realm?: MediaRealmChoice }
+  >({
+    mutationFn: (v) =>
+      api('/v1/search', {
+        json: { query: v.query, max_results: 6, ...optionalRealm(v.realm) },
+        timeoutMs: 90_000,
+      }),
     onError: (e) => toast.error('搜索失败', { description: e.message }),
   })
 }
 
 export function useWebFetch() {
-  return useMutation<{ url: string; title: string; content: string }, Error, { url: string }>({
-    mutationFn: (v) => api('/v1/fetch', { json: v, timeoutMs: 90_000 }),
+  return useMutation<
+    { url: string; title: string; content: string; realm?: MediaRealm },
+    Error,
+    { url: string; realm?: MediaRealmChoice }
+  >({
+    mutationFn: ({ realm, ...rest }) =>
+      api('/v1/fetch', { json: { ...rest, ...optionalRealm(realm) }, timeoutMs: 90_000 }),
     onError: (e) => toast.error('抓取失败', { description: e.message }),
   })
 }
@@ -868,11 +892,12 @@ export function fileToDataUrl(file: File): Promise<string> {
 /** 图生图（`/v1/images/edits`）。 */
 export function useEditImage() {
   return useMutation<
-    { created: number; data: GeneratedImage[]; usage?: { credit?: number } },
+    { created: number; realm?: MediaRealm; data: GeneratedImage[]; usage?: { credit?: number } },
     Error,
-    { prompt: string; image: string[]; size?: string; model?: string; quality?: string; response_format?: string }
+    { prompt: string; image: string[]; size?: string; model?: string; quality?: string; response_format?: string; realm?: MediaRealmChoice }
   >({
-    mutationFn: (v) => api('/v1/images/edits', { json: v, timeoutMs: 180_000 }),
+    mutationFn: ({ realm, ...rest }) =>
+      api('/v1/images/edits', { json: { ...rest, ...optionalRealm(realm) }, timeoutMs: 180_000 }),
     onError: (e) => toast.error('生成失败', { description: e.message }),
   })
 }
@@ -881,6 +906,7 @@ export function useEditImage() {
 
 export interface VideoTask {
   id: string
+  realm?: MediaRealm
   status: string
   data?: Array<{ url: string }>
   seconds?: number
@@ -889,16 +915,33 @@ export interface VideoTask {
   hint?: string
 }
 
+export interface VideoSubmitPayload {
+  prompt: string
+  seconds?: number
+  aspect_ratio?: string
+  resolution?: string
+  enable_audio?: boolean
+  image?: string
+  last_image?: string
+  model?: string
+  realm?: MediaRealmChoice
+}
+
 export function useSubmitVideo() {
-  return useMutation<{ id: string; status: string; hint?: string }, Error, { prompt: string; seconds?: number; aspect_ratio?: string; image?: string; model?: string }>({
-    mutationFn: (v) => api('/v1/videos/generations', { json: v, timeoutMs: 120_000 }),
+  return useMutation<{ id: string; realm?: MediaRealm; status: string; hint?: string }, Error, VideoSubmitPayload>({
+    mutationFn: ({ realm, ...rest }) =>
+      api('/v1/videos/generations', { json: { ...rest, ...optionalRealm(realm) }, timeoutMs: 120_000 }),
     onError: (e) => toast.error('提交失败', { description: e.message }),
   })
 }
 
 /** 查视频任务（**POST**，不是 GET —— 上游那样写会 404）。 */
-export const checkVideoTask = (taskId: string, signal: AbortSignal) =>
-  api<VideoTask>('/v1/videos/tasks', { json: { task_id: taskId }, signal, timeoutMs: 60_000 })
+export const checkVideoTask = (taskId: string, signal: AbortSignal, realm?: MediaRealmChoice) =>
+  api<VideoTask>('/v1/videos/tasks', {
+    json: { task_id: taskId, ...optionalRealm(realm) },
+    signal,
+    timeoutMs: 60_000,
+  })
 
 // ── 混元 3D（异步：提交 → 轮询） ──
 
@@ -911,6 +954,7 @@ export interface ThreeDResultFile {
 export interface ThreeDTask {
   id: string
   job_id: string
+  realm?: MediaRealm
   object?: string
   status: string
   model?: string
@@ -929,18 +973,24 @@ export interface ThreeDSubmitPayload {
   result_format?: string
   generate_type?: string
   enable_pbr?: boolean
+  realm?: MediaRealmChoice
 }
 
 export function useSubmitThreeD() {
   return useMutation<ThreeDTask, Error, ThreeDSubmitPayload>({
-    mutationFn: (v) => api<ThreeDTask>('/v1/3d/generations', { json: v, timeoutMs: 120_000 }),
+    mutationFn: ({ realm, ...rest }) =>
+      api<ThreeDTask>('/v1/3d/generations', { json: { ...rest, ...optionalRealm(realm) }, timeoutMs: 120_000 }),
     onError: (e) => toast.error('3D 任务提交失败', { description: e.message }),
   })
 }
 
 /** 查询混元 3D 异步任务进度（`POST /v1/3d/tasks`）。 */
-export const checkThreeDTask = (jobId: string, signal: AbortSignal) =>
-  api<ThreeDTask>('/v1/3d/tasks', { json: { job_id: jobId }, signal, timeoutMs: 60_000 })
+export const checkThreeDTask = (jobId: string, signal: AbortSignal, realm?: MediaRealmChoice) =>
+  api<ThreeDTask>('/v1/3d/tasks', {
+    json: { job_id: jobId, ...optionalRealm(realm) },
+    signal,
+    timeoutMs: 60_000,
+  })
 
 // ── 语音合成（TTS）与语音转写（ASR） ──
 
@@ -948,12 +998,18 @@ export interface SpeechSynthesisInput {
   input: string
   voice?: string
   response_format?: 'wav' | 'pcm'
+  realm?: MediaRealmChoice
 }
 
 export interface SpeechSynthesisOutput {
   blob: Blob
   byteLength: number
   format: 'wav' | 'pcm'
+  realm?: MediaRealm
+}
+
+function readRealmHeader(value: string | null): MediaRealm | undefined {
+  return value === 'cn' || value === 'global' ? value : undefined
 }
 
 async function parseErrorBody(res: Response): Promise<unknown> {
@@ -987,6 +1043,7 @@ export function useSynthesizeSpeech() {
             input: v.input,
             ...(v.voice && v.voice.trim() !== '' ? { voice: v.voice.trim() } : {}),
             response_format: format,
+            ...optionalRealm(v.realm),
           }),
           signal: ctrl.signal,
         })
@@ -995,7 +1052,8 @@ export function useSynthesizeSpeech() {
         const raw = await res.arrayBuffer()
         const mime = format === 'pcm' ? 'audio/pcm' : 'audio/wav'
         const blob = new Blob([raw], { type: mime })
-        return { blob, byteLength: raw.byteLength, format }
+        const realm = readRealmHeader(res.headers.get('x-router-realm'))
+        return { blob, byteLength: raw.byteLength, format, ...(realm ? { realm } : {}) }
       } catch (e) {
         if (timedOut) throw new Error('请求超时（120 秒）')
         throw e
@@ -1010,14 +1068,16 @@ export function useSynthesizeSpeech() {
 export interface TranscribeInput {
   file: File
   responseFormat?: 'json' | 'text'
+  realm?: MediaRealmChoice
 }
 
 export function useTranscribeAudio() {
-  return useMutation<{ text: string }, Error, TranscribeInput>({
-    mutationFn: async ({ file, responseFormat = 'json' }) => {
+  return useMutation<{ text: string; realm?: MediaRealm }, Error, TranscribeInput>({
+    mutationFn: async ({ file, responseFormat = 'json', realm }) => {
       const form = new FormData()
       form.append('file', file, file.name || 'audio.wav')
       form.append('response_format', responseFormat)
+      if (realm === 'cn' || realm === 'global') form.append('realm', realm)
       const ctrl = new AbortController()
       let timedOut = false
       const timer = setTimeout(() => {
@@ -1035,11 +1095,16 @@ export function useTranscribeAudio() {
         })
         if (res.status === 401) window.dispatchEvent(new Event('auth:expired'))
         if (!res.ok) throw new ApiError(res.status, await parseErrorBody(res))
+        const headerRealm = readRealmHeader(res.headers.get('x-router-realm'))
         if (responseFormat === 'text') {
-          return { text: await res.text() }
+          return { text: await res.text(), ...(headerRealm ? { realm: headerRealm } : {}) }
         }
-        const body = (await res.json()) as { text?: unknown }
-        return { text: typeof body?.text === 'string' ? body.text : '' }
+        const body = (await res.json()) as { text?: unknown; realm?: unknown }
+        const bodyRealm = body?.realm === 'cn' || body?.realm === 'global' ? body.realm : headerRealm
+        return {
+          text: typeof body?.text === 'string' ? body.text : '',
+          ...(bodyRealm ? { realm: bodyRealm } : {}),
+        }
       } catch (e) {
         if (timedOut) throw new Error('请求超时（120 秒）')
         throw e

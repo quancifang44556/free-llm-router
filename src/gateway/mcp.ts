@@ -16,10 +16,14 @@ import type { Env } from '../env.js'
 import { WORKBUDDY_INTL } from '../providers/buddy.js'
 import { DEFAULT_PROVIDER } from '../providers/index.js'
 import { INTl_IMAGE_MODEL, INTl_VIDEO_MODEL } from '../upstream/media.js'
-import { redactThreeDSecrets } from '../upstream/three-d.js'
+import { UpstreamError } from '../upstream/client.js'
+import { redactThreeDSecrets, ThreeDNoCredentialError } from '../upstream/three-d.js'
 import { APP_VERSION } from '../version.js'
 import {
+  buildDualRealmTargets,
   formatThreeDTaskPayload,
+  MediaModelForbiddenError,
+  NoAvailableMediaAccountError,
   resolveImageTarget,
   runMediaFetch,
   runMediaImageEdit,
@@ -30,6 +34,7 @@ import {
   runMediaVideoQuery,
   runMediaVideoSubmit,
   type MediaExecutionHooks,
+  type RealmTarget,
 } from './media-router.js'
 import { BodyTooLargeError, readJsonCapped } from './body.js'
 import { recordLog } from './server.js'
@@ -62,6 +67,26 @@ type ToolResult = { content: Array<{ type: 'text'; text: string }>; isError?: bo
  * ⚠️ `description` 会被塞进模型的系统提示，必须写清「何时使用、参数边界与签名直链时效」；
  * ⚠️ `inputSchema` 必须是合法 JSON Schema（`type: 'object'` + `properties`）。
  */
+const REALM_SCHEMA = {
+  type: 'string',
+  enum: ['auto', 'cn', 'global'],
+  description: '线路选择：auto（默认自动选号与双域容灾）、cn（仅国内版）、global（仅国际版）',
+} as const
+
+function normalizeMcpRealm(raw: unknown): 'cn' | 'global' | undefined {
+  if (typeof raw !== 'string') return undefined
+  const s = raw.trim().toLowerCase()
+  if (s === 'cn' || s === 'global') return s
+  return undefined
+}
+
+function mcpRealmTargets(raw: unknown): RealmTarget[] {
+  const explicit = normalizeMcpRealm(raw)
+  if (explicit === 'cn') return [{ realm: 'cn', providerId: DEFAULT_PROVIDER }]
+  if (explicit === 'global') return [{ realm: 'global', providerId: WORKBUDDY_INTL.id }]
+  return buildDualRealmTargets('global')
+}
+
 const TOOLS = [
   {
     name: 'web_search',
@@ -82,6 +107,7 @@ const TOOLS = [
           type: 'boolean',
           description: '是否按相关性重排（默认 true）。搜型号/专有名词时可压制同名不同物的噪声结果。',
         },
+        realm: REALM_SCHEMA,
       },
       required: ['query'],
     },
@@ -95,6 +121,7 @@ const TOOLS = [
       type: 'object',
       properties: {
         url: { type: 'string', description: '要抓取的 http(s) 地址' },
+        realm: REALM_SCHEMA,
       },
       required: ['url'],
     },
@@ -110,7 +137,8 @@ const TOOLS = [
         prompt: { type: 'string', description: '图片描述，越具体越好' },
         size: { type: 'string', description: '尺寸如 1024x1024（默认）、1536x1024、2048x2048；总像素不超过约 4.19MP' },
         quality: { type: 'string', enum: ['low', 'medium', 'high'], description: '画质档位（国际版支持，默认由上游决定）' },
-        model: { type: 'string', description: `模型名，默认 ${INTl_IMAGE_MODEL}；国内版可用 hunyuan-image-alpha` },
+        model: { type: 'string', description: `模型名，默认 ${INTl_IMAGE_MODEL}；国内版可用 hunyuan-image-v3.0-art / hunyuan-image-alpha` },
+        realm: REALM_SCHEMA,
       },
       required: ['prompt'],
     },
@@ -134,7 +162,8 @@ const TOOLS = [
         mask: { type: 'string', description: '可选蒙版（http(s) URL 或 data:image/...;base64,...）' },
         size: { type: 'string', description: '输出尺寸如 1024x1024（默认）' },
         quality: { type: 'string', enum: ['low', 'medium', 'high'], description: '画质档位（国际版支持）' },
-        model: { type: 'string', description: `模型名，默认 ${INTl_IMAGE_MODEL}；国内版可用 hunyuan-image-alpha` },
+        model: { type: 'string', description: `模型名，默认 ${INTl_IMAGE_MODEL}；国内版可用 hunyuan-image-alpha-edit` },
+        realm: REALM_SCHEMA,
       },
       required: ['prompt', 'image'],
     },
@@ -142,7 +171,7 @@ const TOOLS = [
   {
     name: 'generate_video',
     description:
-      '提交异步视频生成任务（支持文生视频与图生视频首尾帧）。'
+      '提交异步视频生成任务（支持文生视频与图生视频首尾帧，支持国内版与国际版）。'
       + '默认立即返回 task_id（通常 60–120 秒出片，随后用 get_video_task 轮询），也可设 wait=true 等待完成。'
       + '成品视频为签名直链（约 12 小时有效）。',
     inputSchema: {
@@ -167,17 +196,18 @@ const TOOLS = [
           items: { type: 'string' },
           description: '可选参考音频 URL 数组（配乐/音色参考，同样需为上游可达的公网地址）',
         },
-        model: { type: 'string', description: `视频模型名，默认 ${INTl_VIDEO_MODEL}` },
+        model: { type: 'string', description: `视频模型名，默认国际版 ${INTl_VIDEO_MODEL} / 国内版 minimax-video-h3` },
         seconds: { type: 'integer', minimum: 1, maximum: 15, description: '时长（秒），默认 5，实测支持 4–15 秒' },
         aspect_ratio: {
           type: 'string',
-          enum: ['16:9', '9:16', '1:1'],
-          description: '画面比例（仅文生视频有效），默认 16:9',
+          enum: ['adaptive', '21:9', '16:9', '4:3', '1:1', '3:4', '9:16'],
+          description: '画面比例（仅文生视频有效），默认 16:9；具体可用项随模型而异',
         },
-        resolution: { type: 'string', description: '分辨率档位（如 768P / 1080P）' },
-        enable_audio: { type: 'boolean', description: '是否生成音轨（默认 true）' },
+        resolution: { type: 'string', description: '分辨率档位（如 720P / 768P / 1080P / 2K / 4K）' },
+        enable_audio: { type: 'boolean', description: '是否生成音轨（默认 true；minimax-video-h3 恒开音轨）' },
         wait: { type: 'boolean', description: '是否阻塞等待出片（默认 false 立即返回 task_id）' },
         timeout_seconds: { type: 'integer', minimum: 1, maximum: 600, description: 'wait=true 时的最长等待秒数（最大 600）' },
+        realm: REALM_SCHEMA,
       },
       required: ['prompt'],
     },
@@ -191,6 +221,7 @@ const TOOLS = [
       type: 'object',
       properties: {
         task_id: { type: 'string', description: 'generate_video 返回的任务 ID' },
+        realm: REALM_SCHEMA,
       },
       required: ['task_id'],
     },
@@ -228,6 +259,7 @@ const TOOLS = [
         },
         wait: { type: 'boolean', description: '默认 false 立即返回 job_id；true 时阻塞等待至完成或超时' },
         timeout_seconds: { type: 'integer', minimum: 1, maximum: 600, description: 'wait=true 时的最长等待秒数（最大 600）' },
+        realm: REALM_SCHEMA,
       },
     },
   },
@@ -240,6 +272,7 @@ const TOOLS = [
       type: 'object',
       properties: {
         job_id: { type: 'string', description: 'generate_3d 返回的 job_id' },
+        realm: REALM_SCHEMA,
       },
       required: ['job_id'],
     },
@@ -311,7 +344,7 @@ async function callTool(
         },
         {
           ...routerHooks,
-          targets: [{ realm: 'global', providerId: WORKBUDDY_INTL.id }],
+          targets: mcpRealmTargets(args.realm),
         },
       )
       if (r.results.length === 0) {
@@ -341,7 +374,7 @@ async function callTool(
         { url },
         {
           ...routerHooks,
-          targets: [{ realm: 'global', providerId: WORKBUDDY_INTL.id }],
+          targets: mcpRealmTargets(args.realm),
         },
       )
       const head = r.title === '' ? `# ${r.url}` : `# ${r.title}\n\n来源：${r.url}`
@@ -358,10 +391,13 @@ async function callTool(
     try {
       const target = await resolveImageTarget(
         env,
-        undefined,
+        normalizeMcpRealm(args.realm),
         typeof args.model === 'string' && args.model.trim() !== '' ? args.model.trim() : undefined,
         false,
       )
+      if (routerHooks.modelGuard?.(target.realm, target.model) !== undefined) {
+        return { result: text(`该 API Key 无权使用图像模型「${target.realm}:${target.model}」`, true), auditedByRouter: false }
+      }
       const { result: r } = await runMediaImageGeneration(
         env,
         {
@@ -430,10 +466,13 @@ async function callTool(
     try {
       const target = await resolveImageTarget(
         env,
-        undefined,
+        normalizeMcpRealm(args.realm),
         typeof args.model === 'string' && args.model.trim() !== '' ? args.model.trim() : undefined,
         true,
       )
+      if (routerHooks.modelGuard?.(target.realm, target.model) !== undefined) {
+        return { result: text(`该 API Key 无权使用改图模型「${target.realm}:${target.model}」`, true), auditedByRouter: false }
+      }
       const { result: r } = await runMediaImageEdit(
         env,
         {
@@ -509,14 +548,18 @@ async function callTool(
           ...(typeof args.wait === 'boolean' ? { wait: args.wait } : {}),
           ...(typeof args.timeout_seconds === 'number' ? { timeoutSeconds: args.timeout_seconds } : {}),
         },
-        routerHooks,
+        {
+          ...routerHooks,
+          explicitRealm: normalizeMcpRealm(args.realm),
+        },
       )
 
       if (completedTask !== undefined) {
         if (completedTask.status === 'failed') {
+          const safeErr = redactThreeDSecrets(completedTask.error ?? '未知原因')
           return {
             result: text(
-              `视频任务失败（task_id=${completedTask.taskId}）：${completedTask.error ?? '未知原因'}`,
+              `视频任务失败（task_id=${completedTask.taskId}）：${safeErr}`,
               true,
             ),
             auditedByRouter: true,
@@ -542,6 +585,9 @@ async function callTool(
       }
       return { result: text(JSON.stringify(payload, null, 2)), auditedByRouter: true }
     } catch (error) {
+      if (error instanceof MediaModelForbiddenError) {
+        return { result: text('该 API Key 无权使用目标视频线路或模型', true), auditedByRouter: false }
+      }
       const msg = redactThreeDSecrets(error instanceof Error ? error.message : String(error))
       return { result: text(`视频提交失败：${msg}`, true), auditedByRouter: true }
     }
@@ -559,7 +605,11 @@ async function callTool(
     if (taskId === '') return { result: text('缺少 task_id', true), auditedByRouter: false }
 
     try {
-      const { task: r } = await runMediaVideoQuery(env, taskId, routerHooks)
+      const { task: r } = await runMediaVideoQuery(env, taskId, {
+        ...routerHooks,
+        explicitRealm: normalizeMcpRealm(args.realm),
+      })
+      const safeError = r.error === undefined ? undefined : redactThreeDSecrets(r.error)
       const payload = {
         id: r.taskId,
         task_id: r.taskId,
@@ -568,7 +618,7 @@ async function callTool(
         ...(r.urls.length === 0 ? {} : { data: r.urls.map((u) => ({ url: u })) }),
         ...(r.durationSeconds === undefined ? {} : { seconds: r.durationSeconds }),
         ...(r.credit === undefined ? {} : { usage: { credit: r.credit } }),
-        ...(r.error === undefined ? {} : { error: { message: r.error } }),
+        ...(safeError === undefined ? {} : { error: { message: safeError } }),
       }
       return {
         result: text(JSON.stringify(payload, null, 2), r.status === 'failed'),
@@ -584,7 +634,7 @@ async function callTool(
     try {
       const { state, model } = await runMediaThreeDSubmit(env, args, {
         ...routerHooks,
-        preferredRealm: 'global',
+        explicitRealm: normalizeMcpRealm(args.realm),
       })
       const payload = formatThreeDTaskPayload(state.jobId, state, model, state.credit)
       return {
@@ -593,8 +643,11 @@ async function callTool(
       }
     } catch (error) {
       const msg = redactThreeDSecrets(error instanceof Error ? error.message : String(error))
-      // 参数校验错误发生在进路由器之前，auditedByRouter=false 由外层补一条错误日志
-      const isValidation = !(msg.includes('没有可用') || msg.includes('临时云凭证') || msg.includes('3D '))
+      const isValidation = !(
+        error instanceof UpstreamError
+        || error instanceof NoAvailableMediaAccountError
+        || error instanceof ThreeDNoCredentialError
+      )
       return { result: text(`3D 生成失败：${msg}`, true), auditedByRouter: !isValidation }
     }
   }
@@ -613,7 +666,7 @@ async function callTool(
     try {
       const { state, model, cachedCredit } = await runMediaThreeDQuery(env, jobId, {
         ...routerHooks,
-        preferredRealm: 'global',
+        explicitRealm: normalizeMcpRealm(args.realm),
       })
       const payload = formatThreeDTaskPayload(jobId, state, model, cachedCredit)
       return {
@@ -670,10 +723,24 @@ export async function handleMcp(
     return fail(null, RPC.parseError, '请求体不是合法 JSON')
   }
 
+  const MAX_MCP_BATCH = 20
   if (Array.isArray(payload)) {
     if (payload.length === 0) return fail(null, RPC.invalidRequest, '空批量')
-    const first = payload[0] as RpcRequest
-    return await handleOne(first, env, request.signal, ctx, hooks)
+    if (payload.length > MAX_MCP_BATCH) {
+      return fail(null, RPC.invalidRequest, `批量请求数量超过上限（最多 ${MAX_MCP_BATCH} 条）`)
+    }
+    const results: unknown[] = []
+    for (const item of payload) {
+      if (item === null || typeof item !== 'object' || Array.isArray(item)) {
+        results.push({ jsonrpc: '2.0', id: null, error: { code: RPC.invalidRequest, message: '无效批量项' } })
+        continue
+      }
+      const res = await handleOne(item as RpcRequest, env, request.signal, ctx, hooks)
+      if (res !== undefined) {
+        results.push(await res.json())
+      }
+    }
+    return results.length > 0 ? Response.json(results) : undefined
   }
   return await handleOne(payload as RpcRequest, env, request.signal, ctx, hooks)
 }
@@ -698,9 +765,9 @@ async function handleOne(
       capabilities: { tools: {} },
       serverInfo: { name: 'free-llm-router', version: APP_VERSION },
       instructions:
-        '本网关提供联网检索（web_search）、网页抓取（web_fetch）、文生图（generate_image）、'
+        '本网关提供联网检索（web_search）、网页抓取（web_fetch）、文生图（generate_image）、图生图/改图（edit_image）、'
         + '异步视频生成（generate_video / get_video_task）与混元 3D 模型生成（generate_3d / get_3d_task）。'
-        + '需要实时信息时优先用 web_search；视频与 3D 默认返回任务 ID，请按原 ID 轮询进度，勿重复提交。',
+        + '所有工具均支持 realm=auto|cn|global；需要实时信息时优先用 web_search；视频与 3D 默认返回任务 ID，请按原 ID 轮询进度，勿重复提交。',
     })
   }
 

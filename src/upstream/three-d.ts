@@ -26,6 +26,7 @@
 
 import { parseEnabled, resolveUpstream, type Env } from '../env.js'
 import { classify, UpstreamError } from './client.js'
+import { resolveDeviceToken } from './device-token.js'
 import { cliUserAgent, clientIdentityHeaders, INTL_DESKTOP_UA } from './headers.js'
 import { INTl_WEB_BASE } from './media.js'
 
@@ -119,6 +120,8 @@ export function redactThreeDSecrets(text: string): string {
     .replace(/\b(?:ck|pt)_[A-Za-z0-9._-]+/g, '[REDACTED_KEY]')
     .replace(/Bearer\s+[A-Za-z0-9._~+/-]+=*/gi, 'Bearer [REDACTED]')
     .replace(/Signature=[0-9a-fA-F]+/gi, 'Signature=[REDACTED]')
+    .replace(/Credential=(?!hy-3d\.\[REDACTED\])[^,\s]+/gi, 'Credential=[REDACTED]')
+    .replace(/X-Device-Token:\s*\S+/gi, 'X-Device-Token: [REDACTED]')
 }
 
 function cleanUidOf(uid: string): string {
@@ -1015,10 +1018,14 @@ export async function callThreeDProxy(
     })
 
     const isGlobal = ctx.realm === 'global'
+    const cleanUid = ctx.uid.replace(/^buddy:|^workbuddy:/, '')
+    const deviceToken = resolveDeviceToken({ realm: isGlobal ? 'global' : 'cn', uid: cleanUid })
     const headers: Record<string, string> = {
       Accept: 'application/json',
       'User-Agent': isGlobal ? INTL_DESKTOP_UA : cliUserAgent(),
+      ...(cleanUid !== '' ? { 'X-User-Id': cleanUid } : {}),
       ...clientIdentityHeaders(isGlobal ? 'global' : 'cn'),
+      ...(deviceToken ? { 'X-Device-Token': deviceToken } : {}),
       ...tc3Headers,
     }
 
