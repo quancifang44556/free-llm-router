@@ -1,11 +1,16 @@
 package com.free.llmrouter.wkroot;
 
+import java.io.ByteArrayOutputStream;
+import java.io.InputStream;
 import java.io.OutputStream;
 import java.net.HttpURLConnection;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
 
 public final class TokenPusher {
+    private static final int MAX_RESP_BYTES = 1024;
+    private static final long TRANSIENT_RETRY_DELAY_MS = 3_000L;
+
     private TokenPusher() {}
 
     public static final class PushResult {
@@ -20,8 +25,25 @@ public final class TokenPusher {
         }
     }
 
-    /** 推送令牌到 free-llm-router 网关 PUT /admin/device-token（绝不打印 token 正文）。 */
+    /** 推送令牌到 free-llm-router 网关 PUT /admin/device-token（瞬时故障自动短重试 1 次，绝不打印 token 正文）。 */
     public static PushResult push(String gatewayUrl, String apiKey, String token, int ttlSeconds, String targetUid) {
+        PushResult first = pushOnce(gatewayUrl, apiKey, token, ttlSeconds, targetUid);
+        if (first.ok) return first;
+        boolean transientErr = first.httpCode == -1
+                || first.httpCode == 408
+                || first.httpCode == 429
+                || (first.httpCode >= 500 && first.httpCode < 600);
+        if (!transientErr) return first;
+        try {
+            Thread.sleep(TRANSIENT_RETRY_DELAY_MS);
+        } catch (InterruptedException ie) {
+            Thread.currentThread().interrupt();
+            return first;
+        }
+        return pushOnce(gatewayUrl, apiKey, token, ttlSeconds, targetUid);
+    }
+
+    private static PushResult pushOnce(String gatewayUrl, String apiKey, String token, int ttlSeconds, String targetUid) {
         HttpURLConnection conn = null;
         try {
             if (apiKey == null || apiKey.trim().isEmpty()) {
@@ -30,6 +52,9 @@ public final class TokenPusher {
             String base = gatewayUrl == null ? "" : gatewayUrl.trim();
             while (base.endsWith("/")) base = base.substring(0, base.length() - 1);
             if (base.isEmpty()) return new PushResult(false, -1, "网关地址为空");
+            if (!base.startsWith("http://") && !base.startsWith("https://")) {
+                return new PushResult(false, -1, "网关地址须以 https:// 或 http:// 开头");
+            }
 
             String path = "/admin/device-token";
             if (targetUid != null && !targetUid.trim().isEmpty()) {
@@ -38,14 +63,15 @@ public final class TokenPusher {
             URL u = new URL(base + path);
             conn = (HttpURLConnection) u.openConnection();
             conn.setRequestMethod("PUT");
-            conn.setConnectTimeout(10000);
-            conn.setReadTimeout(15000);
+            conn.setConnectTimeout(10_000);
+            conn.setReadTimeout(15_000);
             conn.setDoOutput(true);
             conn.setRequestProperty("Authorization", "Bearer " + apiKey.trim());
             conn.setRequestProperty("Content-Type", "application/json; charset=utf-8");
 
-            StringBuilder body = new StringBuilder();
-            body.append("{\"token\":\"").append(escapeJson(token)).append("\",\"ttl_seconds\":").append(ttlSeconds).append('}');
+            StringBuilder body = new StringBuilder(token.length() + 48);
+            body.append("{\"token\":\"").append(escapeJson(token))
+                    .append("\",\"ttl_seconds\":").append(ttlSeconds).append('}');
             byte[] bytes = body.toString().getBytes(StandardCharsets.UTF_8);
             conn.setFixedLengthStreamingMode(bytes.length);
             OutputStream os = conn.getOutputStream();
@@ -55,29 +81,81 @@ public final class TokenPusher {
 
             int code = conn.getResponseCode();
             if (code >= 200 && code < 300) {
+                drainQuietly(conn.getInputStream());
                 return new PushResult(true, code, "推送成功（HTTP " + code + "）");
             }
-            String errSnippet = "";
-            try {
-                java.io.InputStream es = conn.getErrorStream();
-                if (es != null) {
-                    byte[] buf = new byte[256];
-                    int n = es.read(buf);
-                    es.close();
-                    if (n > 0) {
-                        String s = new String(buf, 0, n, StandardCharsets.UTF_8);
-                        // 只提取 error.message，避免任何意外内容
-                        if (s.length() > 120) s = s.substring(0, 120);
-                        errSnippet = " " + s;
-                    }
-                }
-            } catch (Throwable ignore) {}
-            return new PushResult(false, code, "推送失败 HTTP " + code + errSnippet);
+            String errBody = readBoundedUtf8(conn.getErrorStream(), MAX_RESP_BYTES);
+            String msg = extractErrorMessage(errBody);
+            if (!msg.isEmpty()) {
+                return new PushResult(false, code, "推送失败 HTTP " + code + "：" + msg);
+            }
+            return new PushResult(false, code, "推送失败 HTTP " + code);
         } catch (Throwable t) {
             return new PushResult(false, -1, "网络连接失败: " + String.valueOf(t.getMessage()));
         } finally {
             if (conn != null) conn.disconnect();
         }
+    }
+
+    private static void drainQuietly(InputStream is) {
+        if (is == null) return;
+        try {
+            byte[] buf = new byte[512];
+            int total = 0;
+            int n;
+            while (total < 4096 && (n = is.read(buf)) >= 0) total += n;
+        } catch (Throwable ignore) {
+        } finally {
+            try { is.close(); } catch (Throwable ignore) {}
+        }
+    }
+
+    private static String readBoundedUtf8(InputStream is, int maxBytes) {
+        if (is == null) return "";
+        try {
+            ByteArrayOutputStream out = new ByteArrayOutputStream(256);
+            byte[] buf = new byte[256];
+            int total = 0;
+            int n;
+            while ((n = is.read(buf)) >= 0) {
+                int take = Math.min(n, maxBytes - total);
+                if (take > 0) {
+                    out.write(buf, 0, take);
+                    total += take;
+                }
+                if (total >= maxBytes) break;
+            }
+            return new String(out.toByteArray(), StandardCharsets.UTF_8);
+        } catch (Throwable ignore) {
+            return "";
+        } finally {
+            try { is.close(); } catch (Throwable ignore) {}
+        }
+    }
+
+    private static String extractErrorMessage(String raw) {
+        if (raw == null) return "";
+        String s = raw.trim();
+        if (s.isEmpty()) return "";
+        if (s.startsWith("<")) return "网关返回异常页面（可能反代/网络不可达）";
+        int keyIdx = s.indexOf("\"message\"");
+        if (keyIdx < 0) keyIdx = s.indexOf("\"error\"");
+        if (keyIdx >= 0) {
+            int colon = s.indexOf(':', keyIdx);
+            if (colon >= 0) {
+                int q1 = s.indexOf('"', colon + 1);
+                if (q1 >= 0) {
+                    int q2 = s.indexOf('"', q1 + 1);
+                    if (q2 > q1) {
+                        String val = s.substring(q1 + 1, q2);
+                        if (val.length() > 140) val = val.substring(0, 140);
+                        return val.replace("\r", " ").replace("\n", " ");
+                    }
+                }
+            }
+        }
+        s = s.replace("\r", " ").replace("\n", " ");
+        return s.length() > 120 ? s.substring(0, 120) : s;
     }
 
     private static String escapeJson(String s) {

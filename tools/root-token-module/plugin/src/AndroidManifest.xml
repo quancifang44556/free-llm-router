@@ -1,8 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="com.free.llmrouter.wkroot"
-    android:versionCode="1"
-    android:versionName="1.0.0">
+    android:versionCode="2"
+    android:versionName="1.0.1">
 
     <uses-sdk android:minSdkVersion="26" android:targetSdkVersion="34" />
 
@@ -11,6 +11,7 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
     <uses-permission android:name="android.permission.WAKE_LOCK" />
+    <uses-permission android:name="android.permission.SCHEDULE_EXACT_ALARM" />
 
     <queries>
         <package android:name="com.tencent.workbuddy.app" />
@@ -32,5 +33,11 @@
                 android:name="android.app.property.SPECIAL_USE_FGS_SUBTYPE"
                 android:value="Generate WorkBuddy X-Device-Token on demand and push to user-configured router gateway, then exit" />
         </service>
+
+        <!-- 仅由本包 PendingIntent 触发的硬件 RTC 唤醒接收器：短持 8s WakeLock 唤醒 CPU 供 Root 守护脚本按墙钟补票 -->
+        <receiver
+            android:name=".WakeAlarmReceiver"
+            android:enabled="true"
+            android:exported="false" />
     </application>
 </manifest>

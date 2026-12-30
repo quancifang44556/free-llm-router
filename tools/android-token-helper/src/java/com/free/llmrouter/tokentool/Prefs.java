@@ -13,6 +13,7 @@ public final class Prefs {
     public static final String KEY_LAST_PUSH = "last_push_summary";
     public static final String KEY_LAST_SUCCESS_AT = "last_success_at";
     public static final String KEY_NEXT_RUN_AT = "next_run_at";
+    public static final String KEY_CYCLE_RUNNING = "cycle_running";
 
     public static final String DEFAULT_GATEWAY = "http://127.0.0.1:11451";
     public static final int DEFAULT_INTERVAL_SEC = 180;
@@ -42,11 +43,17 @@ public final class Prefs {
         return get(ctx).getBoolean(KEY_ENABLED, false);
     }
 
+    public static void setCycleRunning(Context ctx, boolean running) {
+        get(ctx).edit().putBoolean(KEY_CYCLE_RUNNING, running).apply();
+    }
+
+    public static boolean isCycleRunning(Context ctx) {
+        return get(ctx).getBoolean(KEY_CYCLE_RUNNING, false);
+    }
+
     public static void saveConfig(Context ctx, String gw, String key, int intervalSec, boolean enabled) {
         String g = gw == null ? "" : gw.trim();
-        if (g.endsWith("/")) {
-            while (g.endsWith("/")) g = g.substring(0, g.length() - 1);
-        }
+        while (g.endsWith("/")) g = g.substring(0, g.length() - 1);
         get(ctx).edit()
                 .putString(KEY_GATEWAY, g.isEmpty() ? DEFAULT_GATEWAY : g)
                 .putString(KEY_API_KEY, key == null ? "" : key.trim())
@@ -58,9 +65,10 @@ public final class Prefs {
     public static void recordResult(Context ctx, String genSummary, String pushSummary, boolean pushOk, long nextRunAt) {
         SharedPreferences.Editor e = get(ctx).edit()
                 .putString(KEY_LAST_GEN, genSummary)
-                .putString(KEY_LAST_PUSH, pushSummary);
+                .putString(KEY_LAST_PUSH, pushSummary)
+                .putBoolean(KEY_CYCLE_RUNNING, false);
         if (pushOk) e.putLong(KEY_LAST_SUCCESS_AT, System.currentTimeMillis());
-        if (nextRunAt > 0) e.putLong(KEY_NEXT_RUN_AT, nextRunAt);
+        if (nextRunAt >= 0) e.putLong(KEY_NEXT_RUN_AT, nextRunAt);
         e.apply();
     }
 }

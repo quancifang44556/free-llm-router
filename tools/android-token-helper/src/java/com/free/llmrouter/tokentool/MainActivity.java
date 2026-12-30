@@ -41,7 +41,8 @@ public class MainActivity extends Activity {
     private TextView wbStatusVal, genStatusVal, pushStatusVal, lastTimeVal, lastErrText, nextRunText;
     private EditText gwInput, keyInput, intervalInput;
     private Switch autoSwitch;
-    private Button primaryBtn, stopBtn, saveBtn, batteryBtn;
+    private Button primaryBtn, stopBtn, saveBtn, batteryBtn, exactAlarmBtn;
+    private boolean updatingSwitch = false;
     private final Handler uiHandler = new Handler(Looper.getMainLooper());
     private FrameLayout rootFrame;
     private View hudToast;
@@ -110,7 +111,7 @@ public class MainActivity extends Activity {
         keyInput = input(Prefs.apiKey(this), InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD, true);
         card.addView(keyInput, lp(-1, dp(46)));
 
-        card.addView(label("自动刷新间隔（秒，建议 180 秒）"));
+        card.addView(label("自动刷新间隔（秒，建议 180 秒；动态 TTL 最低 30 分钟）"));
         intervalInput = input(String.valueOf(Prefs.intervalSec(this)), InputType.TYPE_CLASS_NUMBER, false);
         card.addView(intervalInput, lp(-1, dp(46)));
 
@@ -119,11 +120,16 @@ public class MainActivity extends Activity {
         switchRow.setGravity(Gravity.CENTER_VERTICAL);
         LinearLayout.LayoutParams srLp = lp(-1, -2);
         srLp.setMargins(0, dp(14), 0, dp(10));
-        TextView swLabel = text("开启后台自动续期守护（含开机自启）", 14, TEXT_MAIN, false);
+        TextView swLabel = text("开启后台自动续期守护（含开机/升级自启）", 14, TEXT_MAIN, false);
         switchRow.addView(swLabel, new LinearLayout.LayoutParams(0, -2, 1f));
         autoSwitch = new Switch(this);
         autoSwitch.setChecked(Prefs.autoEnabled(this));
         autoSwitch.setOnCheckedChangeListener((buttonView, isChecked) -> {
+            if (updatingSwitch) return;
+            String gw = gwInput.getText().toString().trim();
+            if (isChecked && TokenPusher.isInsecurePublicHttp(gw)) {
+                showHud("警告：公网网关请使用 https:// 防止主密钥明文传输");
+            }
             saveInputsQuietly(isChecked);
             if (isChecked) TokenService.start(this);
             else TokenService.stop(this);
@@ -148,6 +154,10 @@ public class MainActivity extends Activity {
                 v.animate().scaleX(0.98f).scaleY(0.98f).setDuration(90).withEndAction(() ->
                         v.animate().scaleX(1f).scaleY(1f).setDuration(120).start()).start();
             }
+            String gw = gwInput.getText().toString().trim();
+            if (TokenPusher.isInsecurePublicHttp(gw)) {
+                showHud("警告：公网网关请使用 https:// 防止主密钥明文传输");
+            }
             saveInputsQuietly(autoSwitch.isChecked());
             primaryBtn.setText("正在生成并推送...");
             primaryBtn.setEnabled(false);
@@ -159,8 +169,13 @@ public class MainActivity extends Activity {
         secRow.setOrientation(LinearLayout.HORIZONTAL);
         saveBtn = secondaryButton("仅保存配置");
         saveBtn.setOnClickListener(v -> {
+            String gw = gwInput.getText().toString().trim();
             saveInputsQuietly(autoSwitch.isChecked());
-            showHud("配置已保存");
+            if (TokenPusher.isInsecurePublicHttp(gw)) {
+                showHud("已保存（警告：公网地址请改用 https://）");
+            } else {
+                showHud("配置已保存");
+            }
             refreshStatus();
         });
         LinearLayout.LayoutParams s1 = new LinearLayout.LayoutParams(0, dp(44), 1f);
@@ -170,7 +185,9 @@ public class MainActivity extends Activity {
         stopBtn = secondaryButton("停止守护");
         stopBtn.setOnClickListener(v -> {
             TokenService.stop(this);
+            updatingSwitch = true;
             autoSwitch.setChecked(false);
+            updatingSwitch = false;
             refreshStatus();
             showHud("已停止后台守护");
         });
@@ -216,6 +233,20 @@ public class MainActivity extends Activity {
         asLp.setMargins(0, dp(10), 0, 0);
         autostartBtn.setOnClickListener(v -> openAutostartSettings());
         content.addView(autostartBtn, asLp);
+
+        // Android 12+ exact alarm permission shortcut
+        exactAlarmBtn = secondaryButton("允许精确闹钟（闹钟和提醒，Android 14+ 必开）");
+        LinearLayout.LayoutParams eaLp = lp(-1, dp(44));
+        eaLp.setMargins(0, dp(10), 0, 0);
+        exactAlarmBtn.setOnClickListener(v -> openExactAlarmSettings());
+        content.addView(exactAlarmBtn, eaLp);
+
+        // Xiaomi MIUI / HyperOS powerkeeper unrestricted shortcut
+        Button miuiPowerBtn = secondaryButton("省电策略设为无限制（小米 HyperOS 必设）");
+        LinearLayout.LayoutParams mpLp = lp(-1, dp(44));
+        mpLp.setMargins(0, dp(10), 0, 0);
+        miuiPowerBtn.setOnClickListener(v -> openMiuiPowerSettings());
+        content.addView(miuiPowerBtn, mpLp);
 
         // Notes card
         LinearLayout notes = cardContainer();
@@ -268,11 +299,8 @@ public class MainActivity extends Activity {
     }
 
     private void handleLaunchIntent(Intent launch) {
-        // 安全红线：MainActivity 是 exported 组件，严禁外部 App 通过 Intent 静默覆盖 gateway / api_key，
-        // 防止恶意应用将 token 重定向推送到陌生服务器。只允许在 App 界面内手动填写保存。
-        if (launch != null && launch.getBooleanExtra("run_now", false)) {
-            TokenService.runNow(this);
-        }
+        // 安全红线：MainActivity 是 exported 组件，严禁外部 App 通过 Intent 静默覆盖 gateway / api_key
+        // 或远程触发前台服务与 WakeLock（防范本地 DoS）。所有操作仅在 App 界面内手动触发。
     }
 
     private void saveInputsQuietly(boolean enabled) {
@@ -346,20 +374,67 @@ public class MainActivity extends Activity {
             nextRunText.setText(p.getBoolean(Prefs.KEY_ENABLED, false) ? "自动续期已开启（等待任务调度）" : "当前未开启自动续期");
         }
 
-        if (primaryBtn.isEnabled() || !"正在生成并推送...".equals(primaryBtn.getText())) {
-            // If cycle finished (last gen timestamp > 1s ago or gen text not running), restore button text
-            String cur = gen + push;
-            if (primaryBtn.getText().toString().equals("正在生成并推送...")) {
-                uiHandler.postDelayed(() -> {
-                    primaryBtn.setEnabled(true);
-                    primaryBtn.setText("立即生成并推送一次");
-                }, 800);
-            }
+        boolean runningCycle = p.getBoolean(Prefs.KEY_CYCLE_RUNNING, false);
+        if (runningCycle) {
+            primaryBtn.setEnabled(false);
+            primaryBtn.setText("正在生成并推送...");
         } else {
             primaryBtn.setEnabled(true);
             primaryBtn.setText("立即生成并推送一次");
         }
+        if (exactAlarmBtn != null) {
+            boolean exactOk = AlarmScheduler.canScheduleExact(this);
+            exactAlarmBtn.setText(exactOk ? "精确闹钟权限：已允许" : "允许精确闹钟（未授权 · Android 14+ 必开）");
+            exactAlarmBtn.setTextColor(exactOk ? TEXT_MAIN : ORANGE);
+        }
+        updatingSwitch = true;
         autoSwitch.setChecked(p.getBoolean(Prefs.KEY_ENABLED, false));
+        updatingSwitch = false;
+    }
+
+    private void openExactAlarmSettings() {
+        if (AlarmScheduler.canScheduleExact(this)) {
+            showHud("已拥有精确闹钟权限");
+            return;
+        }
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                Intent i = new Intent(android.provider.Settings.ACTION_REQUEST_SCHEDULE_EXACT_ALARM);
+                i.setData(android.net.Uri.parse("package:" + getPackageName()));
+                startActivity(i);
+                showHud("请开启「允许设置闹钟和提醒」");
+                return;
+            }
+        } catch (Throwable ignore) {}
+        try {
+            Intent details = new Intent(android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS);
+            details.setData(android.net.Uri.parse("package:" + getPackageName()));
+            startActivity(details);
+            showHud("请在应用详情中允许「闹钟和提醒」");
+        } catch (Throwable t) {
+            showHud("请前往系统设置 -> 特殊应用权限 -> 闹钟和提醒 手动开启");
+        }
+    }
+
+    private void openMiuiPowerSettings() {
+        try {
+            Intent i = new Intent();
+            i.setClassName("com.miui.powerkeeper", "com.miui.powerkeeper.ui.HiddenAppsConfigActivity");
+            i.putExtra("package_name", getPackageName());
+            i.putExtra("package_label", "Token 助手");
+            i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            startActivity(i);
+            showHud("请选择「无限制」");
+            return;
+        } catch (Throwable ignore) {}
+        try {
+            Intent details = new Intent(android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS);
+            details.setData(android.net.Uri.parse("package:" + getPackageName()));
+            startActivity(details);
+            showHud("请在「省电策略 / 耗电管理」中设为「无限制」");
+        } catch (Throwable t) {
+            showHud("请前往系统应用详情将省电策略设为「无限制」");
+        }
     }
 
     private void openAutostartSettings() {
@@ -465,6 +540,9 @@ public class MainActivity extends Activity {
         e.setTextColor(TEXT_MAIN);
         e.setHintTextColor(TEXT_SUB);
         e.setInputType(inputType);
+        if (mask) {
+            e.setTransformationMethod(android.text.method.PasswordTransformationMethod.getInstance());
+        }
         e.setPadding(dp(12), 0, dp(12), 0);
         GradientDrawable bg = rounded(Color.rgb(245, 245, 247), dp(10));
         bg.setStroke(dp(1), Color.argb(20, 0, 0, 0));

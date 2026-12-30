@@ -65,8 +65,6 @@ BUILD_DIR = OUT_DIR / "build"
 KEYSTORE_DIR = Path(os.environ.get("FLR_KEYSTORE_DIR") or str(Path.home() / ".keystores"))
 KEYSTORE = KEYSTORE_DIR / "flr-token-helper.jks"
 KEYSTORE_PASS = os.environ.get("FLR_KEYSTORE_PASS", "flr-token-helper-2026")
-APK_NAME = "free-llm-router-token-helper-v1.0.2.apk"
-APK_OUT = OUT_DIR / APK_NAME
 
 # 确认 release-local 已被 git 忽略，避免 keystore 入库
 for p in [BUILD_DIR, KEYSTORE_DIR]:

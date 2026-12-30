@@ -72,10 +72,13 @@ if STAGE_DIR.exists():
     shutil.rmtree(STAGE_DIR)
 STAGE_DIR.mkdir(parents=True, exist_ok=True)
 
-# 1. Copy plugin worker.apk into staging (plugin is prebuilt by plugin/scripts/build-plugin.py)
-plugin_apk = ROOT / "plugin" / "worker.apk"
-if not plugin_apk.is_file():
-    plugin_apk = REPO_ROOT / "release-local" / "root-plugin" / "worker.apk"
+# 1. Copy plugin worker.apk into staging (prefer freshly built release-local/root-plugin/worker.apk)
+plugin_apk_local = REPO_ROOT / "release-local" / "root-plugin" / "worker.apk"
+plugin_apk_in_tree = ROOT / "plugin" / "worker.apk"
+if plugin_apk_local.is_file() and (not plugin_apk_in_tree.is_file() or plugin_apk_local.stat().st_mtime >= plugin_apk_in_tree.stat().st_mtime):
+    plugin_apk = plugin_apk_local
+else:
+    plugin_apk = plugin_apk_in_tree
 if not plugin_apk.is_file():
     raise RuntimeError("找不到插件 APK —— 请先运行 python plugin/scripts/build-plugin.py")
 staged_plugin_dir = STAGE_DIR / "plugin"
@@ -149,6 +152,7 @@ staged_apk = STAGE_DIR / "plugin" / "worker.apk"
 aapt2_bin = BT / ("aapt2.exe" if os.name == "nt" else "aapt2")
 badging = subprocess.run([str(aapt2_bin), "dump", "badging", str(staged_apk)], check=True, capture_output=True, text=True, encoding="utf-8", errors="replace").stdout
 assert "package: name='com.free.llmrouter.wkroot'" in badging, f"worker.apk 包名不正确: {badging[:200]}"
+assert "versionCode='2'" in badging and "versionName='1.0.1'" in badging, f"worker.apk 版本不匹配 v1.0.1: {badging[:200]}"
 APKSIGNER_JAR = BT / "lib" / "apksigner.jar"
 subprocess.run([str(JAVA), "-jar", str(APKSIGNER_JAR), "verify", str(staged_apk)], check=True)
 
@@ -168,6 +172,12 @@ for script_rel in ("customize.sh", "service.sh", "action.sh", "uninstall.sh", "b
 assert (STAGE_DIR / "webroot" / "index.html").is_file(), "webroot/index.html 必须存在"
 assert (STAGE_DIR / "bin" / "ctl.sh").is_file(), "bin/ctl.sh 必须存在"
 assert (STAGE_DIR / "plugin" / "worker.apk").is_file(), "plugin/worker.apk 必须存在"
+# v1.0.1 兼容性与 SELinux 回归门禁
+worker_code = "\n".join(ln for ln in (STAGE_DIR / "bin/worker.sh").read_text(encoding="utf-8").splitlines() if not ln.strip().startswith("#"))
+ctl_code = "\n".join(ln for ln in (STAGE_DIR / "bin/ctl.sh").read_text(encoding="utf-8").splitlines() if not ln.strip().startswith("#"))
+assert "restorecon" not in worker_code, "严禁对 /data/user/0 目录使用 restorecon（会抹掉 SELinux MCS categories）"
+assert "read -r -d" not in ctl_code, "严禁使用非 POSIX read -r -d（BusyBox ash 不支持）"
+assert "timeout -k" not in ctl_code, "严禁使用不兼容精简 BusyBox 的 timeout -k"
 
 # 4. Pack ZIP with root-level module.prop
 out_zip = OUT_DIR / f"free-llm-router-token-root-module-{version_name}.zip"

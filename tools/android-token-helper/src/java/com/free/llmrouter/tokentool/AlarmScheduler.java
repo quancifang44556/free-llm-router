@@ -16,6 +16,16 @@ public final class AlarmScheduler {
 
     private AlarmScheduler() {}
 
+    public static boolean canScheduleExact(Context ctx) {
+        try {
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return true;
+            AlarmManager am = (AlarmManager) ctx.getSystemService(Context.ALARM_SERVICE);
+            return am != null && am.canScheduleExactAlarms();
+        } catch (Throwable ignore) {
+            return false;
+        }
+    }
+
     public static void schedule(Context ctx, long intervalMs) {
         try {
             AlarmManager am = (AlarmManager) ctx.getSystemService(Context.ALARM_SERVICE);

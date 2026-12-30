@@ -116,7 +116,7 @@
 ```
 
 字段说明：
-- `token`（string，必填）：非空令牌字符串。去除首尾空白后长度必须为 **1–4096** 字符，且只允许可见 ASCII（`0x21`–`0x7E`），严禁包含换行、空格或控制字符（防 HTTP 头注入）。
+- `token`（string，必填）：非空令牌字符串。去除首尾空白后长度必须为 **1–65536** 字符（64 KiB），且只允许可见 ASCII（`0x21`–`0x7E`），严禁包含换行、空格或控制字符（防 HTTP 头注入）。
 - `ttl_seconds`（number，可选）：内存令牌有效秒数。合法范围 **`0`–`86400`**（24 小时上限），`0` 或省略表示不设硬过期（但仍建议设置略大于刷新周期的 TTL，如刷新 180 秒对应 `ttl_seconds: 900`，防止推送方彻底离线后网关长期使用陈旧令牌）。
 
 ### 3. 响应格式
@@ -147,7 +147,7 @@
 **常见失败响应**：
 - `400 Bad Request`：`{"error":{"message":"..."}}` —— JSON 格式错误、token 为空/超长/含非法字符或 `ttl_seconds` 越界。
 - `401 / 403`：缺少 `Authorization: Bearer` 头、密钥错误或误用了子密钥。
-- `413 Payload Too Large`：请求体超过 16 KiB 上限。
+- `413 Payload Too Large`：请求体超过 128 KiB 上限。
 
 ### 4. 代码示例
 
@@ -450,7 +450,7 @@ Any client that can produce a valid `v3:` token can push it to `free-llm-router`
 }
 ```
 
-- `token` (string, required): `1–4096` characters after trimming, printable ASCII only (`0x21–0x7E`, no spaces, newlines, or control characters).
+- `token` (string, required): `1–65536` characters (64 KiB) after trimming, printable ASCII only (`0x21–0x7E`, no spaces, newlines, or control characters).
 - `ttl_seconds` (number, optional): `0–86400`. `0` or omitted means no hard expiry. Setting it higher than your push interval (e.g., `900` for a `180`s interval) is recommended.
 
 ### Responses
@@ -472,7 +472,7 @@ Any client that can produce a valid `v3:` token can push it to `free-llm-router`
   }
   ```
 - Pushed tokens live **in memory only** and are cleared when the gateway process restarts.
-- Error codes: `400` (invalid JSON, token characters/length, or TTL range), `401`/`403` (missing or wrong master key), `413` (body > 16 KiB).
+- Error codes: `400` (invalid JSON, token characters/length, or TTL range), `401`/`403` (missing or wrong master key), `413` (body > 128 KiB).
 - Status query: `GET {gateway}/admin/device-token` (with `Authorization: Bearer <API_KEY>`); clear global push: `DELETE {gateway}/admin/device-token`.
 
 ### Examples (`curl`, Node.js, Java)

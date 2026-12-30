@@ -75,12 +75,17 @@ if not KEYSTORE.exists():
 res_zip = BUILD_DIR / "compiled-res" / "res.zip"
 subprocess.run([str(AAPT2), "compile", "--dir", str(RES_DIR), "-o", str(res_zip)], check=True)
 
+import re
+manifest_txt = MANIFEST.read_text(encoding="utf-8")
+version_code = re.search(r'android:versionCode="(\d+)"', manifest_txt).group(1)
+version_name = re.search(r'android:versionName="([^"]+)"', manifest_txt).group(1)
+
 unsigned = BUILD_DIR / "unsigned.apk"
 subprocess.run([
     str(AAPT2), "link", "-o", str(unsigned), "-I", str(ANDROID_JAR),
     "--manifest", str(MANIFEST), "--java", str(BUILD_DIR / "gen"),
     "--min-sdk-version", "26", "--target-sdk-version", "34",
-    "--version-code", "1", "--version-name", "1.0.0",
+    "--version-code", str(version_code), "--version-name", str(version_name),
     str(res_zip)
 ], check=True)
 

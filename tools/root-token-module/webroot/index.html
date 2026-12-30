@@ -904,7 +904,7 @@
           <ul>
             <li><code>Authorization: Bearer &lt;网关的 API_KEY&gt;</code> —— 必须是网关 <code>.env</code> 中的主密钥 <code>API_KEY</code>，子密钥无权访问 <code>/admin/*</code>。</li>
             <li><code>Content-Type: application/json</code></li>
-            <li>Body 示例：<code>{"token":"v3:xxxxx...","ttl_seconds":900}</code>（<code>token</code> 为 1–4096 字节可见 ASCII；<code>ttl_seconds</code> 范围 0–86400，0 表示不硬过期，建议 900 秒）。</li>
+            <li>Body 示例：<code>{"token":"v3:xxxxx...","ttl_seconds":1800}</code>（<code>token</code> 为 100–65536 字节可见 ASCII；<code>ttl_seconds</code> 范围 0–86400，模块按 <code>max(1800, intervalSec×3)</code> 动态计算）。</li>
           </ul>
 
           <h4>3. 成功响应（HTTP 200）</h4>
@@ -912,7 +912,7 @@
           <p>出于安全设计，服务端响应<strong>绝不回显完整 token</strong>，只返回脱敏前缀 <code>tokenPrefix</code> 与长度 <code>tokenLen</code>。推送的令牌仅驻留网关内存、不落盘，网关重启后需重新推送（守护模块周期推送天然覆盖此场景）。</p>
 
           <h4>4. curl 快速测试示例</h4>
-          <div id="curlExample" class="code-box">curl -X PUT "http://127.0.0.1:11451/admin/device-token" -H "Authorization: Bearer YOUR_API_KEY" -H "Content-Type: application/json" -d '{"token":"v3:YOUR_TOKEN","ttl_seconds":900}'</div>
+          <div id="curlExample" class="code-box">curl -X PUT "http://127.0.0.1:11451/admin/device-token" -H "Authorization: Bearer YOUR_API_KEY" -H "Content-Type: application/json" -d '{"token":"v3:YOUR_TOKEN","ttl_seconds":1800}'</div>
           <div class="btn-row" style="margin-top:4px; margin-bottom:10px;">
             <button type="button" class="btn btn-sm" data-copy-target="curlExample">复制 curl 示例</button>
           </div>
@@ -942,7 +942,7 @@
           <h4>为什么 Root 守护比普通 APK 更省电、更稳？</h4>
           <ul>
             <li><strong>零国产 ROM 限制：</strong>Root 原生进程不受 MIUI / 澎湃 / ColorOS / OriginOS 等自启动权限拦截、后台一键清理或省电策略强杀影响。</li>
-            <li><strong>免疫 Doze 与待机桶：</strong>不受 Android Doze 深度休眠限制与 App Standby Buckets 应用冻结约束，定时唤醒准时可靠。</li>
+            <li><strong>硬件 RTC 唤醒 + 墙钟差值补票：</strong>插件预约 <code>ELAPSED_REALTIME_WAKEUP</code> 闹钟在深度休眠（CPU Suspend）下准时唤醒，守护脚本按真实墙钟差值判断到期立即补票，避免息屏超 TTL 断档。</li>
             <li><strong>零 Java 常驻内存：</strong>平时只有极轻量的 Root shell 循环分段 sleep（不占用 Java 堆内存、无前台服务通知、无 WebView 界面）；每 180 秒（可调）才唤醒一次内嵌的 21 KB 隐藏工作组件刷票并推送，完成后几秒内立即自杀退出，刷票结果与 token 绝不落盘留存。</li>
           </ul>
           <h4>安全边界（防变砖承诺）</h4>
@@ -1181,16 +1181,20 @@
         };
       }
 
-      function buildConfigCommand() {
+      function buildConfigCommand(forDisplay) {
         var cfg = readFormConfig();
         var gwB64 = cfg.gw ? toSafeB64Arg(cfg.gw) : '-';
-        var keyB64 = cfg.key ? toSafeB64Arg(cfg.key) : '-';
+        // 安全防线：展示与复制时绝不把 API_KEY 转为可逆 Base64 渲染到页面或系统剪贴板
+        var keyB64 = '-';
+        if (cfg.key) {
+          keyB64 = forDisplay ? "'<BASE64_API_KEY>'" : toSafeB64Arg(cfg.key);
+        }
         return CTL + ' config set --gw-b64 ' + gwB64 + ' --key-b64 ' + keyB64 + ' --interval ' + cfg.interval + ' --enabled ' + cfg.enabled;
       }
 
       function updateManualCommands() {
         try {
-          var cfgCmd = buildConfigCommand();
+          var cfgCmd = buildConfigCommand(true);
           $('manualCmdConfig').textContent = 'su -c "' + cfgCmd + '"';
         } catch (e) {
           $('manualCmdConfig').textContent = '（请先完善上方网关与 API_KEY 或检查间隔范围）';
@@ -1401,8 +1405,8 @@
 
       $('btnCopyCurrentCmd').addEventListener('click', function () {
         try {
-          var cmd = buildConfigCommand();
-          copyText('su -c "' + cmd + '"', '已复制完整配置命令（含当前输入）');
+          var cmd = buildConfigCommand(true);
+          copyText('su -c "' + cmd + '"', '已复制配置命令模板（请将占位符替换为实际 Base64 密钥）');
         } catch (e) {
           showToast(e.message, 'error');
         }
@@ -1459,14 +1463,14 @@
         runGuarded('save', function () {
           var cmd;
           try {
-            cmd = buildConfigCommand();
+            cmd = buildConfigCommand(!isKSU && !mockMode);
           } catch (e) {
             showToast(e.message, 'error');
             return;
           }
           if (!isKSU && !mockMode) {
             $('manualCard').hidden = false;
-            copyText('su -c "' + cmd + '"', '非 KSU 环境：已复制配置命令，请在 root 终端执行');
+            copyText('su -c "' + cmd + '"', '非 KSU 环境：已复制配置命令模板（请替换密钥占位符后执行）');
             return;
           }
           return ksuExec(cmd, 15000).then(function () {
@@ -1497,9 +1501,9 @@
               copyText('su -c "' + CTL + ' ' + subCmd + '"', '非 KSU 环境：已复制「' + label + '」命令');
               return;
             }
-            var pre = extraAfter ? ksuExec(buildConfigCommand(), 15000) : Promise.resolve();
+            var pre = extraAfter ? ksuExec(buildConfigCommand(false), 15000) : Promise.resolve();
             return pre.then(function () {
-              return ksuExec(CTL + ' ' + subCmd, subCmd === 'run_now' ? 45000 : 20000);
+              return ksuExec(CTL + ' ' + subCmd, subCmd === 'run_now' ? 75000 : 20000);
             }).then(function (res) {
               var summary = '';
               if (subCmd === 'run_now') {
