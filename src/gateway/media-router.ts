@@ -93,8 +93,8 @@ import { recordLog } from './server.js'
 export const DEFAULT_TASK_LEDGER_MAX = 2048
 export const DEFAULT_TASK_TTL_MS = 24 * 60 * 60 * 1000
 export const MAX_MEDIA_ATTEMPTS_PER_REALM = 4
-export const MAX_PROBE_ACCOUNTS = 6
-export const MAX_PROBE_TOTAL_ACCOUNTS = 12
+export const MAX_PROBE_ACCOUNTS = 16
+export const MAX_PROBE_TOTAL_ACCOUNTS = 24
 export const DEFAULT_TASK_POLL_INTERVAL_MS = 3_000
 export const MAX_WAIT_TIMEOUT_SECONDS = 600
 
@@ -1786,18 +1786,13 @@ export async function runMediaVideoSubmit(
 
   let latestTask = await pollUntilDone(submitted.taskId)
 
-  // wait=true 且调用方未锁定模型时，若首引擎（如可灵 v3）因内容风控拒绝（失败不扣积分），自动回退其他候选视频引擎重试
+  // wait=true 且调用方未锁定模型时，若首引擎（如可灵 v3）因内容风控拒绝（失败不扣积分），在真实开通的双域引擎间自动互为回退
   if (resolved.bareModel === '' && isVideoRiskControlFailure(latestTask)) {
-    const hasGlobal = targets.some((t) => t.realm === 'global')
     const fallbackChain: Array<{ model: string; targetRealms: RealmTarget[] }> = []
     if (effectiveModel !== CN_VIDEO_MODEL) {
       fallbackChain.push({ model: CN_VIDEO_MODEL, targetRealms: targets })
-    }
-    if (hasGlobal && effectiveModel !== 'pixverse-video-v7') {
-      fallbackChain.push({
-        model: 'pixverse-video-v7',
-        targetRealms: targets.filter((t) => t.realm === 'global'),
-      })
+    } else {
+      fallbackChain.push({ model: INTl_VIDEO_MODEL, targetRealms: targets })
     }
     for (const fb of fallbackChain) {
       if (hooks.signal?.aborted) {

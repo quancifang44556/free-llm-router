@@ -78,19 +78,13 @@ interface ModelOption {
 const IMAGE_MODELS: readonly ModelOption[] = [
   { value: '', label: '默认（自动选池）', tag: '' },
   { value: 'hunyuan-image-v3.0-art', label: 'hunyuan-image-v3.0-art', tag: '国内', onlyRealm: 'cn' },
-  { value: 'hunyuan-image-alpha', label: 'hunyuan-image-alpha', tag: '国内', onlyRealm: 'cn' },
   { value: 'hy-image-3.5', label: 'hy-image-3.5', tag: '国际', onlyRealm: 'global' },
-  { value: 'minimax-image-h3', label: 'minimax-image-h3', tag: '国际', onlyRealm: 'global' },
-  { value: 'kling-image-v4', label: 'kling-image-v4', tag: '国际', onlyRealm: 'global' },
 ]
 
 const VIDEO_MODELS: readonly ModelOption[] = [
   { value: '', label: '默认（自动）', tag: '' },
   { value: 'minimax-video-h3', label: 'minimax-video-h3', tag: '海螺 H3 · 双域' },
   { value: 'kling-video-v3', label: 'kling-video-v3', tag: '可灵 v3 · 双域' },
-  { value: 'kling-video-v4', label: 'kling-video-v4', tag: '可灵 v4 · 国际', onlyRealm: 'global' },
-  { value: 'kling-video-v4-flash', label: 'kling-video-v4-flash', tag: '国际', onlyRealm: 'global' },
-  { value: 'pixverse-video-v7', label: 'pixverse-video-v7', tag: '国际', onlyRealm: 'global' },
 ]
 
 interface VideoModelCap {
@@ -1194,24 +1188,24 @@ function VideoTab() {
                 {prompt.trim() !== '' && (
                   <div className="flex min-w-0 flex-wrap items-center gap-2">
                     <span className="text-muted-foreground text-xs">失败不扣积分，可切换其他引擎重试：</span>
-                    <Button
-                      size="sm"
-                      variant="outline"
-                      disabled={submit.isPending || polling}
-                      onClick={() => submitWith('minimax-video-h3', realm)}
-                    >
-                      换用海螺 H3（minimax-video-h3）重试
-                    </Button>
-                    {realm !== 'cn' && (
+                    {model !== 'minimax-video-h3' && (
                       <Button
                         size="sm"
                         variant="outline"
                         disabled={submit.isPending || polling}
-                        onClick={() => submitWith('pixverse-video-v7', 'global')}
+                        onClick={() => submitWith('minimax-video-h3', realm)}
                       >
-                        换用 PixVerse V7（pixverse-video-v7）重试
+                        换用海螺 H3（minimax-video-h3）重试
                       </Button>
                     )}
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      disabled={submit.isPending || polling}
+                      onClick={() => submitWith('kling-video-v3', realm)}
+                    >
+                      换用可灵 v3（kling-video-v3）重试
+                    </Button>
                   </div>
                 )}
               </div>

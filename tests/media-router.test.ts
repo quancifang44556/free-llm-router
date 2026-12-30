@@ -1447,7 +1447,7 @@ test('v2.4.6 红队 P1 回归：备选引擎提交成功后轮询抛错不得再
       () => runMediaVideoSubmit(env, { prompt: '测试轮询抛错止损', wait: true, timeoutSeconds: 60 }, { ledger: mediaTaskLedger, pollIntervalMs: 10 }),
       /500|upstream boom/,
     )
-    assert.deepEqual(submittedModels, ['kling-video-v3', 'minimax-video-h3'], '轮询抛错绝不能再提交第 3 个备选引擎 pixverse-video-v7')
+    assert.deepEqual(submittedModels, ['kling-video-v3', 'minimax-video-h3'], '轮询抛错绝不能再提交多余备选引擎或吞错混拼旧 failed 状态')
   } finally {
     globalThis.fetch = origFetch
     mediaTaskLedger.clear()
