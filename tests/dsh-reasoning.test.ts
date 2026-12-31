@@ -181,6 +181,13 @@ test('🔴 dshSnippet：生成 DSH profile 片段（档位、视觉、容量、�
     '              low: "low"',
     '              max: "max"',
     '            name: "GLM: \\"x\\" #y"',
+    '- id: mcp-manager',
+    '      flr:',
+    '        transport: streamable-http',
+    '        url: "https://gw.example.com:10443/mcp"',
+    '          Authorization: "Bearer ${credential:FLR_API_KEY}"',
+    '        toolCallTimeoutMs: 120000',
+    '        enabled: true',
     'refs:',
     '  FLR_API_KEY: "YOUR_API_KEY"',
   ]) {

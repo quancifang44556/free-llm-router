@@ -107,6 +107,7 @@ export function resolveRateJitterMs(env: Env): number {
 function envFallback(env: Env): SafetyConfig {
   const burn = resolveBurnRate(env)
   return {
+    limitChat: false,
     sessionTrace: true,
     // ⚠️ 与环境变量无关的字段：默认值写在这里，且必须与
     // `AccountPoolDO.getSafetyConfig()` 的回落值**逐字一致** ——
@@ -181,9 +182,10 @@ export async function safetyConfigFor(
  */
 export function resolveSafetyFor(global: SafetyConfig, override?: SafetyOverride): SafetyConfig {
   if (override === undefined) return global
-  const pick = <K extends keyof SafetyConfig>(key: K): SafetyConfig[K] =>
+  const pick = <K extends keyof SafetyOverride>(key: K): SafetyConfig[K] =>
     override[key] === undefined ? global[key] : (override[key] as SafetyConfig[K])
   return {
+    ...global,
     sessionTrace: pick('sessionTrace'),
     modelCooldownEnabled: pick('modelCooldownEnabled'),
     maxContextMessages: pick('maxContextMessages'),

@@ -32,7 +32,8 @@ export class SseParser {
   private event?: string
   private bareJson = false
 
-  constructor(private readonly onComment?: (line: string) => void) {}
+  // 已确认是 SSE 时只允许 data 字段提供正文，避免把事件里的裸诊断 JSON 当作错误帧。
+  constructor(private readonly onComment?: (line: string) => void, private readonly allowBareJson = true) {}
 
   push(chunk: Uint8Array | string): IterableIterator<SseFrame> {
     return this.consume(typeof chunk === 'string' ? chunk : this.decoder.decode(chunk, { stream: true }))
@@ -72,7 +73,7 @@ export class SseParser {
       this.onComment?.(line.trimEnd())
     } else if (line.startsWith('event:') || line === 'event') {
       this.event = fieldValue(line, 6)
-    } else if (this.data.length === 0 && line.startsWith('{')) {
+    } else if (this.allowBareJson && this.data.length === 0 && line.startsWith('{')) {
       // 部分上游用 HTTP 200 返回整个 JSON 错误对象（可能带缩进和空行）。
       this.bareJson = true
       this.data.push(line)
@@ -260,6 +261,8 @@ export class StreamReader {
   }
 
   async read(): Promise<ReadableStreamReadResult<Uint8Array>> {
+    // 首帧预读可能已经读到 EOF 并释放锁。回放缓存后仍应返回正常的结束信号。
+    if (this.state === 'eof') return { done: true, value: undefined }
     try {
       const result = await this.reader.read()
       if (result.done && this.state === 'open') {

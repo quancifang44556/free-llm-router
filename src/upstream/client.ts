@@ -18,6 +18,7 @@
  */
 
 import { readTextCappedEx } from '../gateway/body.js'
+import { SseParser } from '../gateway/sse-core.js'
 import type { HeaderMap } from './headers.js'
 
 /** 上游业务信封（所有端点统一形态）。 */
@@ -84,6 +85,7 @@ export type ErrorKind =
 
 /** 上游错误。`detail` 保留**原文片段**，便于定位（AGENTS.md §7.2 禁止静默失败）。 */
 export class UpstreamError extends Error {
+  readonly businessMessage?: string
   readonly kind: ErrorKind
   readonly httpStatus: number
   readonly code: number | undefined
@@ -95,6 +97,8 @@ export class UpstreamError extends Error {
     code?: number
     message: string
     detail: string
+    /** 截断前的响应。仅提取结构化业务消息，不保留额外原文。 */
+    raw?: string
   }) {
     super(input.message)
     this.name = 'UpstreamError'
@@ -102,6 +106,28 @@ export class UpstreamError extends Error {
     this.httpStatus = input.httpStatus
     this.code = input.code
     this.detail = input.detail
+    if (input.code === 12153 && input.raw !== undefined) this.businessMessage = buddyRevocationMessage(input.raw)
+  }
+}
+
+/** 吊销证据只取完整的顶层信封或 SSE 数据帧。通用 parseEnvelope 仍可识别包装过的错误。 */
+export function buddyRevocationMessage(raw: string): string {
+  let text = raw.trim()
+  if (!text.startsWith('{')) {
+    if (text.split(/\r?\n/).some(line => line && !/^(?::|(?:data|event|id|retry)(?::|$))/.test(line))) return ''
+    const parser = new SseParser(undefined, false)
+    const first = parser.push(text + '\n\n').next()
+    if (first.done) return ''
+    text = first.value.data
+  }
+  try {
+    const obj = JSON.parse(text)
+    const envelope = obj?.code === undefined ? obj?.error : obj
+    if (envelope?.code !== 12153 && envelope?.code !== '12153') return ''
+    const msg = envelope.msg ?? envelope.message ?? envelope.error?.message
+    return typeof msg === 'string' ? msg : ''
+  } catch {
+    return ''
   }
 }
 
@@ -1088,6 +1114,6 @@ export async function mustUpstream<T = unknown>(options: RequestOptions): Promis
     httpStatus: res.httpStatus,
     code,
     message: `上游错误（${kind}）：${msg || res.raw.slice(0, 200)}`,
-    detail: res.raw,
+    detail: res.raw, raw: res.raw,
   })
 }

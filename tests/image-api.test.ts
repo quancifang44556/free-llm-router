@@ -450,3 +450,129 @@ test('HTTP 200 业务码错误分类：6004 走模型级限流冷却，14401 立
     globalThis.fetch = origFetch
   }
 })
+
+test('改图 URL 安全校验：拦截内网地址与非图片 HTML 页，不罚号且不打上游', async () => {
+  const { env, buckets } = makeBuckets()
+  const origFetch = globalThis.fetch
+  let upstreamCalls = 0
+  globalThis.fetch = async (input) => {
+    const url = urlOf(input)
+    if (url.endsWith('/v2/images/edits')) {
+      upstreamCalls += 1
+      return Response.json({ code: 0, data: { created: 1, data: [{ url: 'https://a.myqcloud.com/ok.png' }] } })
+    }
+    if (url === 'https://example.com/fake.png') {
+      return new Response('<html>403 Forbidden</html>', { status: 200, headers: { 'content-type': 'image/png' } })
+    }
+    if (url === 'https://a.myqcloud.com/redir.png') {
+      return new Response(null, { status: 302, headers: { location: 'http://127.0.0.1:8080/secret' } })
+    }
+    return new Response('not mocked', { status: 404 })
+  }
+  try {
+    const ssrfRes = await handleImageEdits(
+      new Request('https://gw/v1/images/edits', {
+        method: 'POST',
+        body: JSON.stringify({ prompt: '改色', image: 'http://127.0.0.1/secret.png' }),
+      }),
+      env,
+    )
+    assert.equal(ssrfRes.status, 400)
+
+    const htmlRes = await handleImageEdits(
+      new Request('https://gw/v1/images/edits', {
+        method: 'POST',
+        body: JSON.stringify({ prompt: '改色', image: 'https://example.com/fake.png' }),
+      }),
+      env,
+    )
+    assert.equal(htmlRes.status, 400)
+
+    const redirRes = await handleImageEdits(
+      new Request('https://gw/v1/images/edits', {
+        method: 'POST',
+        body: JSON.stringify({ prompt: '改色', image: 'https://a.myqcloud.com/redir.png' }),
+      }),
+      env,
+    )
+    assert.equal(redirRes.status, 400)
+
+    // 补充：非白名单域 302 跳内网、[::1]、169.254.169.254、伪造 COS 后缀、非标端口、SVG data URL、chunked 超 10 MiB、多图超 20 MiB
+    globalThis.fetch = async (input) => {
+      const url = urlOf(input)
+      if (url.endsWith('/v2/images/edits')) {
+        upstreamCalls += 1
+        return Response.json({ code: 0, data: { created: 1, data: [{ url: 'https://a.myqcloud.com/ok.png' }] } })
+      }
+      if (url === 'https://public.example.com/hop.png') {
+        return new Response(null, { status: 302, headers: { location: 'http://169.254.169.254/latest/meta-data' } })
+      }
+      if (url === 'https://a.myqcloud.com/huge.png') {
+        // 无 content-length 的 chunked 流式响应超过 10 MiB
+        const chunk = new Uint8Array(2 * 1024 * 1024)
+        chunk[0] = 0x89; chunk[1] = 0x50; chunk[2] = 0x4e; chunk[3] = 0x47
+        let sent = 0
+        return new Response(
+          new ReadableStream<Uint8Array>({
+            pull(ctrl) {
+              if (sent >= 6) { ctrl.close(); return }
+              sent += 1
+              ctrl.enqueue(chunk)
+            },
+          }),
+          { status: 200, headers: { 'content-type': 'image/png' } },
+        )
+      }
+      if (url === 'https://a.myqcloud.com/8m.png') {
+        const buf = new Uint8Array(8 * 1024 * 1024)
+        buf[0] = 0x89; buf[1] = 0x50; buf[2] = 0x4e; buf[3] = 0x47
+        return new Response(buf, { status: 200, headers: { 'content-type': 'image/png' } })
+      }
+      return new Response('blocked', { status: 404 })
+    }
+
+    for (const [badUrl, expectedPattern] of [
+      ['http://[::1]/a.png', /安全策略拒绝/],
+      ['http://169.254.169.254/a.png', /安全策略拒绝/],
+      ['https://public.example.com/hop.png', /安全策略拒绝/],
+      ['https://evil.myqcloud.com.attacker.com/a.png', /HTTP 404|安全策略拒绝/],
+      ['https://a.myqcloud.com:8443/a.png', /HTTP 404|安全策略拒绝/],
+      ['data:image/svg+xml;base64,PHN2Zz48L3N2Zz4=', /仅支持/],
+      ['https://a.myqcloud.com/huge.png', /超过大小上限/],
+    ] as const) {
+      const r = await handleImageEdits(
+        new Request('https://gw/v1/images/edits', {
+          method: 'POST',
+          body: JSON.stringify({ prompt: '改色', image: badUrl }),
+        }),
+        env,
+      )
+      assert.equal(r.status, 400, `${badUrl} 必须返回 400`)
+      const errBody = await r.text()
+      assert.match(errBody, expectedPattern, `${badUrl} 错误原因不匹配：${errBody}`)
+    }
+
+    // 3 张 8 MiB（总 24 MiB > 20 MiB 总预算）必须拒绝
+    const overTotalRes = await handleImageEdits(
+      new Request('https://gw/v1/images/edits', {
+        method: 'POST',
+        body: JSON.stringify({
+          prompt: '融合',
+          image: [
+            'https://a.myqcloud.com/8m.png',
+            'https://a.myqcloud.com/8m.png',
+            'https://a.myqcloud.com/8m.png',
+          ],
+        }),
+      }),
+      env,
+    )
+    assert.equal(overTotalRes.status, 400)
+    assert.match(await overTotalRes.text(), /超过大小上限|总大小超过上限/)
+
+    assert.equal(upstreamCalls, 0, '非法输入绝不能打到上游')
+    assert.equal(buckets.global.failures.length, 0, '非法输入绝不能罚号')
+  } finally {
+    globalThis.fetch = origFetch
+  }
+})

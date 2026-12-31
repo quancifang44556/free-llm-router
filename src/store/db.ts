@@ -35,7 +35,7 @@ import {
 export type SqlStorage = DurableObjectStorage['sql']
 
 /** 创建表结构。幂等，可在构造时安全重复调用。 */
-export function migrate(sql: SqlStorage): void {
+export function migrate(sql: SqlStorage, storage?: Pick<DurableObjectStorage, 'transactionSync'>): void {
   // ── 账号表：主键必须是 **(uid, realm)**，不能只是 uid ──
   //
   // ## 🔴 真实缺陷（2026-10-22 探针实测）
@@ -124,13 +124,65 @@ export function migrate(sql: SqlStorage): void {
 
   // 凭据：**加密后**的密文（见 store/crypto.ts）。
   // ⚠️ 绝不存明文 —— Go 侧明文存盘是已知弱点，本项目不继承（AGENTS.md §7.1）。
-  sql.exec(`
-    CREATE TABLE IF NOT EXISTS credentials (
-      uid        TEXT PRIMARY KEY,
-      ciphertext TEXT NOT NULL,
-      updated_at INTEGER NOT NULL
-    )
-  `)
+  const createCredentials = `CREATE TABLE IF NOT EXISTS credentials (
+    uid TEXT NOT NULL, realm TEXT NOT NULL DEFAULT 'cn',
+    ciphertext TEXT NOT NULL, updated_at INTEGER NOT NULL, PRIMARY KEY (uid, realm)
+  )`
+  sql.exec(createCredentials)
+  if (!sql.exec<{ name: string }>('PRAGMA table_info(credentials)').toArray().some(c => c.name === 'realm')) {
+    // Node 共库。旧行没有分片信息，只有唯一归属时才能迁移，不能把同一份密文分给两侧。
+    const hasTable = (name: string): boolean =>
+      firstRow(sql.exec(`SELECT 1 FROM sqlite_master WHERE type='table' AND name=? LIMIT 1`, name)) !== undefined
+    const upgrade = () => {
+      let staging = 'credentials_unassigned'
+      if (hasTable(staging)) {
+        let suffix = 1
+        while (hasTable(`credentials_unassigned_${suffix}`)) suffix += 1
+        staging = `credentials_unassigned_${suffix}`
+      }
+      sql.exec(`ALTER TABLE credentials RENAME TO ${staging}`)
+      sql.exec(createCredentials)
+      sql.exec(`INSERT INTO credentials (uid, realm, ciphertext, updated_at)
+        SELECT c.uid, a.realm, c.ciphertext, c.updated_at FROM ${staging} c
+        JOIN accounts a ON a.uid=c.uid GROUP BY c.uid HAVING count(*)=1`)
+      sql.exec(`DELETE FROM ${staging} WHERE uid IN (SELECT uid FROM credentials)`)
+      if (firstRow(sql.exec(`SELECT 1 FROM ${staging} LIMIT 1`))) {
+        console.warn(`[migrate] 旧凭据归属不明，已隔离至 ${staging}，请重新导入相关账号`)
+      } else {
+        sql.exec(`DROP TABLE ${staging}`)
+      }
+    }
+    if (storage) {
+      storage.transactionSync(upgrade)
+    } else {
+      sql.exec('SAVEPOINT migrate_credentials_v2')
+      try {
+        upgrade()
+        sql.exec('RELEASE migrate_credentials_v2')
+      } catch (err) {
+        try {
+          sql.exec('ROLLBACK TO migrate_credentials_v2')
+          sql.exec('RELEASE migrate_credentials_v2')
+        } catch {
+          // 忽略回滚二次异常，优先抛出原始迁移错误
+        }
+        throw err
+      }
+    }
+  } else {
+    // 每次启动检查隔离表残留，防止静默丢失迁移提示（绝不打印密文）
+    const leftoverTables = sql
+      .exec<{ name: string }>(
+        "SELECT name FROM sqlite_master WHERE type='table' AND (name='credentials_unassigned' OR name LIKE 'credentials\\_unassigned\\_%' ESCAPE '\\')",
+      )
+      .toArray()
+    for (const t of leftoverTables) {
+      const cnt = firstRow<{ c: number }>(sql.exec(`SELECT count(*) AS c FROM "${t.name.replace(/"/g, '""')}"`))?.c ?? 0
+      if (cnt > 0) {
+        console.warn(`[migrate] 发现 ${t.name} 仍有 ${cnt} 条归属不明的旧凭据，请重新导入相关账号`)
+      }
+    }
+  }
 
   // 登录会话：设备码流程的中间状态。
   // ⚠️ 必须持久化（不能放 Worker 内存）：isolate 随时可能被回收，
@@ -289,8 +341,8 @@ export function migrate(sql: SqlStorage): void {
 // ─────────────────────────── 凭据 ───────────────────────────
 
 /** 读凭据密文。 */
-export function readCredential(sql: SqlStorage, uid: string): string | undefined {
-  return firstRow(sql.exec<{ ciphertext: string }>('SELECT ciphertext FROM credentials WHERE uid = ?', uid))
+export function readCredential(sql: SqlStorage, uid: string, realm: string): string | undefined {
+  return firstRow(sql.exec<{ ciphertext: string }>('SELECT ciphertext FROM credentials WHERE uid = ? AND realm = ?', uid, realm))
     ?.ciphertext
 }
 
@@ -301,31 +353,32 @@ export function readCredential(sql: SqlStorage, uid: string): string | undefined
  * 不能拿它当凭据有效性判据 —— 它只说明「我们最后一次写它是什么时候」，
  * 不说明上游是否仍然认它。
  */
-export function readCredentialUpdatedAt(sql: SqlStorage, uid: string): number | undefined {
-  const row = firstRow(sql.exec<{ updated_at: number }>('SELECT updated_at FROM credentials WHERE uid = ?', uid))
+export function readCredentialUpdatedAt(sql: SqlStorage, uid: string, realm: string): number | undefined {
+  const row = firstRow(sql.exec<{ updated_at: number }>('SELECT updated_at FROM credentials WHERE uid = ? AND realm = ?', uid, realm))
   const at = row?.updated_at
   return typeof at === 'number' && Number.isFinite(at) && at > 0 ? at : undefined
 }
 
 /** 写凭据密文（**入参必须是已加密的密文**，本层不做加密）。 */
-export function writeCredential(sql: SqlStorage, uid: string, ciphertext: string, now: number): void {  sql.exec(
-    `INSERT INTO credentials (uid, ciphertext, updated_at) VALUES (?, ?, ?)
-     ON CONFLICT(uid) DO UPDATE SET ciphertext = excluded.ciphertext, updated_at = excluded.updated_at`,
-    uid,
+export function writeCredential(sql: SqlStorage, uid: string, realm: string, ciphertext: string, now: number): void {
+  sql.exec(
+    `INSERT INTO credentials (uid, realm, ciphertext, updated_at) VALUES (?, ?, ?, ?)
+     ON CONFLICT(uid, realm) DO UPDATE SET ciphertext = excluded.ciphertext, updated_at = excluded.updated_at`,
+    uid, realm,
     ciphertext,
     now,
   )
 }
 
 /** 删凭据。 */
-export function deleteCredential(sql: SqlStorage, uid: string): void {
-  sql.exec('DELETE FROM credentials WHERE uid = ?', uid)
+export function deleteCredential(sql: SqlStorage, uid: string, realm: string): void {
+  sql.exec('DELETE FROM credentials WHERE uid = ? AND realm = ?', uid, realm)
 }
 
 /** 列出所有持有凭据的 uid（不返回密文本身 —— 调用方按需逐条解密）。 */
-export function listCredentialUids(sql: SqlStorage): string[] {
+export function listCredentialUids(sql: SqlStorage, realm: string): string[] {
   return sql
-    .exec<{ uid: string }>('SELECT uid FROM credentials')
+    .exec<{ uid: string }>('SELECT uid FROM credentials WHERE realm = ?', realm)
     .toArray()
     .map((r) => r.uid)
 }

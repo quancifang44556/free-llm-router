@@ -208,7 +208,7 @@ export interface Provider {
   parseCredential(input: unknown): ProviderCredential
 
   /** 列出模型目录。 */
-  listModels(credential: ProviderCredential, signal: AbortSignal): Promise<ProviderModel[]>
+  listModels(credential: ProviderCredential, signal: AbortSignal, storageUid?: string): Promise<ProviderModel[]>
 
   /**
    * 发起流式对话，返回**上游原始响应**。
@@ -240,7 +240,7 @@ export interface Provider {
    * 返回**新凭据**（调用方负责落盘）；无法续期时抛 `ProviderError`
    * 并说明原因（如「缺少 refresh_token，请重新登录」）。
    */
-  refresh?(credential: ProviderCredential, signal: AbortSignal): Promise<ProviderCredential>
+  refresh?(credential: ProviderCredential, signal: AbortSignal, storageUid?: string, storageRealm?: string): Promise<ProviderCredential>
 
   /**
    * 对象凭据的**判别式**（自动识别时用）。

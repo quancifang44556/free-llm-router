@@ -65,7 +65,7 @@ export class TaskRunnerDO extends DurableObject<Env> {
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env)
     ctx.blockConcurrencyWhile(async () => {
-      migrate(ctx.storage.sql)
+      migrate(ctx.storage.sql, ctx.storage)
     })
   }
 
@@ -356,6 +356,21 @@ export class TaskRunnerDO extends DurableObject<Env> {
       console.warn('[taskrunner] 账号预检失败，继续执行普通步骤', error instanceof Error ? error.name : '')
     }
     if (this.run !== snapshot) return
+
+    // 不消费队首，也不把预检异常记为业务失败。等待池返回期间可能已取消或替换运行。
+    if (context.realm === 'cn' && (accountState?.provider ?? 'buddy') === 'buddy') {
+      let until = await pool.buddyPausedUntil?.(now)
+      if (this.run !== snapshot) return
+      if (!until && context.triggeredBy === 'cron' && snapshot.done.length === 0) {
+        until = await pool.reserveBuddyTaskStart?.(now)
+        if (this.run !== snapshot) return
+      }
+      if (until) {
+        return this.mutate(async () => {
+          if (this.run === snapshot) await this.ctx.storage.setAlarm(until)
+        })
+      }
+    }
 
     let result: ActionResult
     try {

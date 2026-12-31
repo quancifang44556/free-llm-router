@@ -98,7 +98,7 @@ function upstreamErrorOf(path: string, httpStatus: number, raw: string): Upstrea
     httpStatus,
     code: c.code,
     message: `${path} 失败（${c.kind}）：${c.msg || raw.slice(0, 200)}${raw === '' ? '' : ` | ${raw.slice(0, 300)}`}`,
-    detail: raw.slice(0, 600),
+    detail: raw.slice(0, 600), raw,
   })
 }
 
@@ -220,7 +220,7 @@ async function collectTtsPcm(response: Response): Promise<Uint8Array> {
         httpStatus,
         ...(c.code === undefined ? {} : { code: c.code }),
         message: message || c.msg || 'TTS 上游返回错误',
-        detail: code,
+        detail: code, raw: JSON.stringify(record),
       })
     }
     if (record.type === 'speech.audio.done') {
@@ -571,7 +571,7 @@ export async function transcribeAudio(
       httpStatus,
       ...(c.code === undefined ? {} : { code: c.code }),
       message: message || c.msg || 'ASR 识别失败',
-      detail: raw.slice(0, 600),
+      detail: raw.slice(0, 600), raw,
     })
   }
   throw new AudioRequestError(status, codeText || 'asr_error', message || 'ASR 识别失败')

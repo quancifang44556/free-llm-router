@@ -82,7 +82,20 @@ export function dshSnippet(base: string, apiKey: string, models: GatewayModel[])
       for (const [k, v] of efforts) lines.push(`              ${k}: ${q(v)}`)
     }
   }
+  const mcpUrl = `${base.replace(/\/v1\/?$/i, '').replace(/\/+$/, '')}/mcp`
   lines.push(
+    '',
+    '# 可选：接入本网关 MCP（生图 / 改图 / 视频 / 3D / 联网检索抓取，共用下方凭据）',
+    '- id: mcp-manager',
+    '  config:',
+    '    servers:',
+    `      ${DSH_PROVIDER_KEY}:`,
+    '        transport: streamable-http',
+    `        url: ${q(mcpUrl)}`,
+    '        headers:',
+    `          Authorization: ${q(`Bearer \${credential:${DSH_CREDENTIAL_REF}}`)}`,
+    '        toolCallTimeoutMs: 120000',
+    '        enabled: true',
     '',
     '# ② ~/.dsh/.credentials.yaml（建议 chmod 600）—— 已有 refs: 时只加这一行。',
     'refs:',

@@ -15,13 +15,20 @@
 import type { Env } from '../env.js'
 import { WORKBUDDY_INTL } from '../providers/buddy.js'
 import { DEFAULT_PROVIDER } from '../providers/index.js'
-import { INTl_IMAGE_MODEL, INTl_VIDEO_MODEL } from '../upstream/media.js'
+import {
+  INTl_IMAGE_MODEL,
+  INTl_VIDEO_MODEL,
+  looksLikeLocalImagePath,
+  normalizeInlineImageBase64,
+} from '../upstream/media.js'
 import { UpstreamError } from '../upstream/client.js'
 import { redactThreeDSecrets, ThreeDNoCredentialError } from '../upstream/three-d.js'
 import { APP_VERSION } from '../version.js'
 import {
   buildDualRealmTargets,
+  fetchAllowedImageAsBase64,
   formatThreeDTaskPayload,
+  MCP_RETURN_IMAGE_MAX_BYTES,
   MediaModelForbiddenError,
   NoAvailableMediaAccountError,
   resolveImageTarget,
@@ -59,7 +66,81 @@ interface RpcRequest {
   params?: unknown
 }
 
-type ToolResult = { content: Array<{ type: 'text'; text: string }>; isError?: boolean }
+type ToolContentBlock =
+  | { type: 'text'; text: string }
+  | { type: 'image'; data: string; mimeType: string }
+
+type ToolResult = { content: ToolContentBlock[]; isError?: boolean }
+
+const MCP_INLINE_MIMES = new Set(['image/png', 'image/jpeg', 'image/webp', 'image/gif'])
+
+async function appendInlineImagesIfRequested(
+  content: ToolContentBlock[],
+  images: ReadonlyArray<{ url: string; b64_json?: string; size?: string }>,
+  returnImage: boolean,
+): Promise<boolean[]> {
+  if (!returnImage) return images.map(() => false)
+  const inlinedFlags: boolean[] = []
+  let skipped = 0
+  for (const img of images) {
+    if (img.b64_json !== undefined && img.b64_json !== '') {
+      const normalized = normalizeInlineImageBase64(img.b64_json, MCP_RETURN_IMAGE_MAX_BYTES, MCP_INLINE_MIMES)
+      if (normalized !== undefined) {
+        content.push({ type: 'image', data: normalized.data, mimeType: normalized.mimeType })
+        inlinedFlags.push(true)
+      } else {
+        skipped += 1
+        inlinedFlags.push(false)
+      }
+      continue
+    }
+    if (img.url !== '') {
+      const inline = await fetchAllowedImageAsBase64(img.url)
+      if (inline !== undefined) {
+        content.push({ type: 'image', data: inline.data, mimeType: inline.mimeType })
+        inlinedFlags.push(true)
+      } else {
+        skipped += 1
+        inlinedFlags.push(false)
+      }
+    } else {
+      inlinedFlags.push(false)
+    }
+  }
+  if (skipped > 0) {
+    const first = content[0]
+    if (first?.type === 'text') {
+      first.text += `\n（提示：有 ${skipped} 张图片的 return_image 内联预览已跳过——产物超过 4 MiB 上限、格式不支持、非受信任 COS 域或拉取失败，请直接使用上方签名直链。）`
+    }
+  }
+  return inlinedFlags
+}
+
+function formatImageSummaryLines(
+  images: ReadonlyArray<{ url: string; b64_json?: string; size?: string }>,
+  returnImage: boolean,
+  inlinedFlags?: readonly boolean[],
+): string {
+  return images
+    .map((x, i) => {
+      if (x.url !== '') return `${i + 1}. ${x.url}${x.size ? `（${x.size}）` : ''}`
+      if (x.b64_json !== undefined && x.b64_json !== '') {
+        if (returnImage) {
+          if (inlinedFlags?.[i] === true) {
+            return `${i + 1}. （上游直接返回内联图像，见下方 image 块）${x.size ? `（${x.size}）` : ''}`
+          }
+          return `${i + 1}. （上游直接返回 base64 图像但未通过内联校验，未展开）`
+        }
+        const normalized = normalizeInlineImageBase64(x.b64_json, MCP_RETURN_IMAGE_MAX_BYTES, MCP_INLINE_MIMES)
+        if (normalized !== undefined) {
+          return `${i + 1}. data:${normalized.mimeType};base64,${normalized.data}${x.size ? `（${x.size}）` : ''}`
+        }
+        return `${i + 1}. （上游直接返回 base64 图像但超过 4 MiB 内联上限或格式不受支持，未展开）`
+      }
+      return `${i + 1}. （无可用图片数据）`
+    })
+    .join('\n')
+}
 
 /**
  * 工具清单。
@@ -130,14 +211,24 @@ const TOOLS = [
     name: 'generate_image',
     description:
       '根据文字描述生成图片，返回可访问的图片 URL（签名直链，约 24 小时有效，需长期保存请自行下载）。'
-      + '当用户要求「画一张」「生成一张图」时使用。',
+      + '当用户要求「画一张」「生成一张图」时使用。'
+      + '高一致性建议：先用本工具定下母版图，后续系列图与局部修改优先调用 edit_image 并传入母版 URL + input_fidelity="high"；'
+      + '中文汉字排版可指定 realm="cn" + model="hunyuan-image-v3.0-art"；需直观看图自检时传 return_image=true。',
     inputSchema: {
       type: 'object',
       properties: {
         prompt: { type: 'string', description: '图片描述，越具体越好' },
-        size: { type: 'string', description: '尺寸如 1024x1024（默认）、1536x1024、2048x2048；总像素不超过约 4.19MP' },
+        size: { type: 'string', description: '尺寸如 1024x1024（默认）、1536x1024、1024x1536、2048x2048；总像素不超过约 4.19MP' },
         quality: { type: 'string', enum: ['low', 'medium', 'high'], description: '画质档位（国际版支持，默认由上游决定）' },
         model: { type: 'string', description: `模型名，默认 ${INTl_IMAGE_MODEL}；国内版可用 hunyuan-image-v3.0-art / hunyuan-image-alpha` },
+        negative_prompt: { type: 'string', description: '可选负面提示词（不希望出现的元素，如 blurry, watermark, misspelled text）' },
+        seed: { type: 'integer', description: '可选随机种子（用于同提示词复现或微调对照）' },
+        style: { type: 'string', description: '可选风格参数（国际版支持，透传上游）' },
+        background: { type: 'string', description: '可选背景控制（国际版支持，如 transparent / opaque，透传上游）' },
+        return_image: {
+          type: 'boolean',
+          description: '是否同时返回标准 MCP image 视觉块（默认 false；≤4 MiB 时启用，供支持看图的客户端直接质检一致性与文字）',
+        },
         realm: REALM_SCHEMA,
       },
       required: ['prompt'],
@@ -146,23 +237,38 @@ const TOOLS = [
   {
     name: 'edit_image',
     description:
-      '根据文字指令编辑/改图（图生图）。image 传公网 http(s) URL 或 data:image/...;base64,...（可多张）。'
+      '根据文字指令编辑/改图或融合多张参考图（图生图）。'
+      + '严禁传本机文件路径（如 C:\\... 或 /path/...），请传公网 http(s) URL（网关会自动安全拉取并按魔数转码，可直接复用上一轮 generate_image/edit_image 返回的 URL）'
+      + '或 data:image/jpeg;base64,...（可传 1~4 张数组做多图一致性融合）。'
+      + '保持原图构图、人脸、文字与版式高一致性时优先设 input_fidelity="high"。'
       + '返回可访问的图片 URL（签名直链，约 24 小时有效，需长期保存请自行下载）。',
     inputSchema: {
       type: 'object',
       properties: {
-        prompt: { type: 'string', description: '编辑指令，例如「把背景换成星空」' },
+        prompt: { type: 'string', description: '编辑指令，尽量明确「修改什么」并声明「保持其他文字/人物/构图/光线不变」' },
         image: {
           anyOf: [
             { type: 'string' },
             { type: 'array', items: { type: 'string' } },
           ],
-          description: '输入图：http(s) 公网 URL 或 data:image/...;base64,...（单张字符串或数组）',
+          description:
+            '输入图（严禁本机路径 C:\\... / /path/...）：支持 1~4 张公网 http(s) URL（网关自动安全拉取转码）或 data:image/<mime>;base64,... 数组做多图一致性融合',
         },
-        mask: { type: 'string', description: '可选蒙版（http(s) URL 或 data:image/...;base64,...）' },
-        size: { type: 'string', description: '输出尺寸如 1024x1024（默认）' },
+        mask: { type: 'string', description: '可选蒙版（公网 http(s) URL 或 data:image/...;base64,...，严禁本机路径）' },
+        input_fidelity: {
+          type: 'string',
+          enum: ['low', 'high'],
+          description: '参考图保真度：保持原图构图、人脸、文字与版式高一致性时优先设为 high',
+        },
+        size: { type: 'string', description: '输出尺寸如 1024x1024（默认）、1536x1024、1024x1536' },
         quality: { type: 'string', enum: ['low', 'medium', 'high'], description: '画质档位（国际版支持）' },
         model: { type: 'string', description: `模型名，默认 ${INTl_IMAGE_MODEL}；国内版可用 hunyuan-image-alpha-edit` },
+        negative_prompt: { type: 'string', description: '可选负面提示词（不希望出现的瑕疵或多余元素）' },
+        seed: { type: 'integer', description: '可选随机种子（用于保持微调稳定性）' },
+        return_image: {
+          type: 'boolean',
+          description: '是否同时返回标准 MCP image 视觉块（默认 false；≤4 MiB 时启用，供支持看图的客户端直接质检一致性与文字）',
+        },
         realm: REALM_SCHEMA,
       },
       required: ['prompt', 'image'],
@@ -398,6 +504,12 @@ async function callTool(
       if (routerHooks.modelGuard?.(target.realm, target.model) !== undefined) {
         return { result: text(`该 API Key 无权使用图像模型「${target.realm}:${target.model}」`, true), auditedByRouter: false }
       }
+      const negativePrompt = typeof args.negative_prompt === 'string' && args.negative_prompt.trim() !== ''
+        ? args.negative_prompt.trim()
+        : undefined
+      const seed = typeof args.seed === 'number' && Number.isFinite(args.seed) ? Math.trunc(args.seed) : undefined
+      const style = typeof args.style === 'string' && args.style.trim() !== '' ? args.style.trim() : undefined
+      const background = typeof args.background === 'string' && args.background.trim() !== '' ? args.background.trim() : undefined
       const { result: r } = await runMediaImageGeneration(
         env,
         {
@@ -407,28 +519,30 @@ async function callTool(
           providerId: target.providerId,
           ...(typeof args.size === 'string' && args.size !== '' ? { size: args.size } : {}),
           ...(typeof args.quality === 'string' && args.quality !== '' ? { quality: args.quality } : {}),
+          ...(negativePrompt === undefined ? {} : { negativePrompt }),
+          ...(seed === undefined ? {} : { seed }),
+          ...(style === undefined ? {} : { style }),
+          ...(background === undefined ? {} : { background }),
         },
         routerHooks,
       )
       if (r.images.length === 0) {
         return { result: text('上游返回成功但没有图片', true), auditedByRouter: true }
       }
-      const urls = r.images
-        .map((x, i) => {
-          const shown = x.url !== ''
-            ? x.url
-            : x.b64_json !== undefined
-              ? `data:image/png;base64,${x.b64_json}`
-              : ''
-          return `${i + 1}. ${shown}${x.size ? `（${x.size}）` : ''}`
-        })
-        .join('\n')
+      const returnImage = args.return_image === true
+      const content: ToolContentBlock[] = [{ type: 'text', text: '' }]
+      const inlinedFlags = await appendInlineImagesIfRequested(content, r.images, returnImage)
+      const hintLine = content[0]?.type === 'text' ? content[0].text : ''
+      const urls = formatImageSummaryLines(r.images, returnImage, inlinedFlags)
+      content[0] = {
+        type: 'text',
+        text: `已生成 ${r.images.length} 张图片：\n\n${urls}\n\n`
+          + '⚠️ 这些是签名直链（约 24 小时有效），需要长期保存请立即下载。'
+          + (r.credit === undefined ? '' : `\n本次消耗 ${r.credit} 积分。`)
+          + hintLine,
+      }
       return {
-        result: text(
-          `已生成 ${r.images.length} 张图片：\n\n${urls}\n\n`
-            + '⚠️ 这些是签名直链（约 24 小时有效），需要长期保存请立即下载。'
-            + (r.credit === undefined ? '' : `\n本次消耗 ${r.credit} 积分。`),
-        ),
+        result: { content },
         auditedByRouter: true,
       }
     } catch (error) {
@@ -447,22 +561,46 @@ async function callTool(
         ? [rawImage.trim()]
         : []
     if (images.length === 0) {
-      return { result: text('缺少 image（http(s) URL 或 data:image/...;base64,...）', true), auditedByRouter: false }
+      return { result: text('缺少 image（公网 http(s) URL 或 data:image/...;base64,...）', true), auditedByRouter: false }
+    }
+    if (images.length > 16) {
+      return { result: text('一次最多提交 16 张输入图', true), auditedByRouter: false }
+    }
+    if (images.some((x) => looksLikeLocalImagePath(x))) {
+      return {
+        result: text(
+          '远端 MCP 无法读取本机文件路径（检测到 C:\\... / /path/... / file://）。'
+            + '请先用脚本将本地图片压缩（建议长边 ≤ 1536px JPEG）编码为 data:image/jpeg;base64,... 再传，'
+            + '或直接传上一轮 generate_image/edit_image 返回的公网图片 URL（网关会自动安全拉取并转码）。',
+          true,
+        ),
+        auditedByRouter: false,
+      }
     }
     const bad = images.find((x) => !/^(https?:\/\/|data:image\/)/i.test(x))
     if (bad !== undefined) {
       return {
-        result: text('image 必须是 http(s) URL 或 data:image/...;base64,...', true),
+        result: text('image 必须是公网 http(s) URL（网关自动安全拉取转码）或 data:image/...;base64,...', true),
         auditedByRouter: false,
       }
     }
     const mask = typeof args.mask === 'string' && args.mask.trim() !== '' ? args.mask.trim() : undefined
+    if (mask !== undefined && looksLikeLocalImagePath(mask)) {
+      return {
+        result: text('远端 MCP 无法读取本机 mask 路径，请编码为 data:image/png;base64,... 或传公网图片 URL。', true),
+        auditedByRouter: false,
+      }
+    }
     if (mask !== undefined && !/^(https?:\/\/|data:image\/)/i.test(mask)) {
-      return { result: text('mask 必须是 http(s) URL 或 data:image/...;base64,...', true), auditedByRouter: false }
+      return { result: text('mask 必须是公网 http(s) URL 或 data:image/...;base64,...', true), auditedByRouter: false }
     }
     const inputFidelity = typeof args.input_fidelity === 'string' && args.input_fidelity.trim() !== ''
       ? args.input_fidelity.trim()
       : undefined
+    const negativePrompt = typeof args.negative_prompt === 'string' && args.negative_prompt.trim() !== ''
+      ? args.negative_prompt.trim()
+      : undefined
+    const seed = typeof args.seed === 'number' && Number.isFinite(args.seed) ? Math.trunc(args.seed) : undefined
     try {
       const target = await resolveImageTarget(
         env,
@@ -485,28 +623,28 @@ async function callTool(
           ...(typeof args.quality === 'string' && args.quality !== '' ? { quality: args.quality } : {}),
           ...(mask === undefined ? {} : { mask }),
           ...(inputFidelity === undefined ? {} : { inputFidelity }),
+          ...(negativePrompt === undefined ? {} : { negativePrompt }),
+          ...(seed === undefined ? {} : { seed }),
         },
         routerHooks,
       )
       if (r.images.length === 0) {
         return { result: text('上游返回成功但没有图片', true), auditedByRouter: true }
       }
-      const urls = r.images
-        .map((x, i) => {
-          const shown = x.url !== ''
-            ? x.url
-            : x.b64_json !== undefined
-              ? `data:image/png;base64,${x.b64_json}`
-              : ''
-          return `${i + 1}. ${shown}${x.size ? `（${x.size}）` : ''}`
-        })
-        .join('\n')
+      const returnImage = args.return_image === true
+      const content: ToolContentBlock[] = [{ type: 'text', text: '' }]
+      const inlinedFlags = await appendInlineImagesIfRequested(content, r.images, returnImage)
+      const hintLine = content[0]?.type === 'text' ? content[0].text : ''
+      const urls = formatImageSummaryLines(r.images, returnImage, inlinedFlags)
+      content[0] = {
+        type: 'text',
+        text: `已生成 ${r.images.length} 张改图：\n\n${urls}\n\n`
+          + '⚠️ 这些是签名直链（约 24 小时有效），需要长期保存请立即下载。'
+          + (r.credit === undefined ? '' : `\n本次消耗 ${r.credit} 积分。`)
+          + hintLine,
+      }
       return {
-        result: text(
-          `已生成 ${r.images.length} 张改图：\n\n${urls}\n\n`
-            + '⚠️ 这些是签名直链（约 24 小时有效），需要长期保存请立即下载。'
-            + (r.credit === undefined ? '' : `\n本次消耗 ${r.credit} 积分。`),
-        ),
+        result: { content },
         auditedByRouter: true,
       }
     } catch (error) {
@@ -767,7 +905,10 @@ async function handleOne(
       instructions:
         '本网关提供联网检索（web_search）、网页抓取（web_fetch）、文生图（generate_image）、图生图/改图（edit_image）、'
         + '异步视频生成（generate_video / get_video_task）与混元 3D 模型生成（generate_3d / get_3d_task）。'
-        + '所有工具均支持 realm=auto|cn|global；需要实时信息时优先用 web_search；视频与 3D 默认返回任务 ID，请按原 ID 轮询进度，勿重复提交。',
+        + '所有工具均支持 realm=auto|cn|global；需要实时信息时优先用 web_search；'
+        + '高一致性生图/改图最佳实践：先用 generate_image 定下母版图，后续局部修改或系列图调用 edit_image 传入母版 URL（网关自动安全拉取转码，严禁传本机路径）+ input_fidelity="high"；'
+        + '中文汉字排版可指定 realm="cn" + model="hunyuan-image-v3.0-art"；需要直接看图自检可传 return_image=true。'
+        + '视频与 3D 默认返回任务 ID，请按原 ID 轮询进度，勿重复提交。',
     })
   }
 
@@ -795,7 +936,8 @@ async function handleOne(
         signal,
       })
       if (!auditedByRouter && result.isError === true) {
-        const errText = result.content[0]?.text ?? '工具参数校验失败'
+        const first = result.content[0]
+        const errText = first?.type === 'text' ? first.text : '工具参数校验失败'
         logEarlyMcpValidationFailure(env, name, startedAt, errText)
       }
       return ok(id, result)

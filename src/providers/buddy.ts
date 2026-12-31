@@ -30,14 +30,17 @@
  * - 模型 id 是裸的（无 `provider/` 前缀），与既有用户兼容。
  */
 
+import type { AccountPoolDO } from '../pool/AccountPoolDO.js'
 import { type Env, parseString } from '../env.js'
+import { normalizeBuddyUid } from '../upstream/device-token.js'
 import { catalogHeaders, cliChatHeaders, deriveDeviceId, referenceChatHeaders } from '../upstream/headers.js'
 import { extractModels, type OpenAiModel } from '../gateway/models.js'
 import { prepareChatBody, sanitizeChatBody } from '../gateway/payload.js'
 import { parseAuthDocument, parseAuthPayload } from '../upstream/import.js'
 import { parseCreditsFactor } from './canonical-models.js'
 import { dailyCheckin, fetchBalance } from '../upstream/checkin.js'
-import { refreshCredential } from '../upstream/auth.js'
+import { cloneCredForCaller, isConfirmedBuddyRevocation, refreshCredential, refreshSnapshotKey, RefreshIdentityMismatchError } from '../upstream/auth.js'
+import { callUpstream, classify, UpstreamError } from '../upstream/client.js'
 import {
   ProviderError,
   type ChatRequest,
@@ -359,14 +362,55 @@ const BUDDY_RECENT_REFRESH_TTL_MS = 15_000
 const BUDDY_MAX_RECENT_REFRESH_CACHE = 128
 
 interface BuddyRecentRefreshEntry {
-  prevAccessToken: string
-  prevRefreshToken: string
   fresh: ProviderCredential
   at: number
 }
 
 const buddyRefreshInFlight = new Map<string, Promise<ProviderCredential>>()
 const buddyRecentRefreshCache = new Map<string, BuddyRecentRefreshEntry>()
+
+// 失败可能由多个单飞等待方接收。仅在本次调用链附带版本，不写入错误正文、日志或客户端响应。
+const failedRefreshVersions = new WeakMap<Error, string>()
+
+export function buddyRefreshVersion(error: unknown): string | undefined {
+  return error instanceof Error ? failedRefreshVersions.get(error) : undefined
+}
+
+type BuddySnapshot = Pick<ProviderCredential, 'accessToken' | 'refreshToken'> & { extras?: ProviderCredential['extras'] }
+
+/** 业务结果记账前核对本次使用的凭据。null 表示凭据已经被替换。 */
+export async function buddyRequestVersion(
+  pool: DurableObjectStub<AccountPoolDO>, providerId: string, uid: string,
+  credential: BuddySnapshot,
+): Promise<string | null | undefined> {
+  if (providerId !== 'buddy') return
+  return pool.buddyCredentialVersion?.(uid, credential.accessToken, credential.refreshToken, credential.extras?.enterpriseId)
+}
+
+// 旧请求的扩展字段也不能写进新会话。国内版按调用快照核验，写入端在加密后再次检查。
+export async function syncCredentialExtras(
+  pool: DurableObjectStub<AccountPoolDO>, uid: string, cred: ProviderCredential, now: number,
+  version?: string | null,
+): Promise<void> {
+  try {
+    if (version === undefined) version = await buddyRequestVersion(pool, cred.provider, uid, cred)
+    if (version === null) return
+    if (pool.patchCredentialExtras) await pool.patchCredentialExtras(uid, cred.extras ?? {}, now, version)
+    else await pool.putCredential(uid, cred, now)
+  } catch {
+    console.warn('[pool] 凭据扩展字段同步失败')
+  }
+}
+
+/** 普通与聚合目录共用鉴权判断。先排除明确吊销，再决定是否允许续期重试。 */
+export class BuddyCatalogError extends UpstreamError {
+  get authFailure(): boolean {
+    if (this.kind === 'auth_error') return true
+    // 上游也可能把鉴权错误包在 HTTP 200 的业务信封里。
+    if (this.httpStatus === 200) return this.code === 401 || this.code === 403 || this.code === 12153
+    return this.code === 12153 && (this.httpStatus === 401 || this.httpStatus === 403)
+  }
+}
 
 /** 测试辅助：清空 buddy/workbuddy 刷新并发去重表与短期缓存。 */
 export function resetBuddyRefreshStateForTest(): void {
@@ -398,7 +442,7 @@ function raceBuddyRefreshWithSignal<T>(promise: Promise<T>, signal?: AbortSignal
 }
 
 /** 构造一个变体的 Provider（绑定该变体的域名）。 */
-export function buildBuddyProvider(config: VariantConfig, env?: Env): Provider {
+export function buildBuddyProvider(config: VariantConfig, env?: Env, forRetry = false): Provider {
   /** 国内版允许被 env 覆盖（本地调试指向 mock）；国际版恒用官方域名。 */
   const bases =
     config.id === BUDDY_CN.id && env !== undefined
@@ -424,7 +468,18 @@ export function buildBuddyProvider(config: VariantConfig, env?: Env): Provider {
         }
       : { chat: config.chatBase, billing: config.billingBase, web: config.webBase }
 
-  async function listModels(credential: ProviderCredential): Promise<ProviderModel[]> {
+  /** 这些调用也来自管理接口、启动预热和定时任务，不能只在网关选号时检查。 */
+  async function requireOpenPool() {
+    if (config.id !== BUDDY_CN.id || !env?.ACCOUNT_POOL) return
+    const pool = env.ACCOUNT_POOL.get(env.ACCOUNT_POOL.idFromName('cn'))
+    if (await pool.buddyPausedUntil?.()) {
+      throw new Error('国内版会话吊销保护已生效，暂停请求，请稍后再试。')
+    }
+    return pool
+  }
+
+  async function listModels(credential: ProviderCredential, signal?: AbortSignal, storageUid = credential.uid): Promise<ProviderModel[]> {
+    const pool = await requireOpenPool()
     let headers: Record<string, string>
     if (config.id === BUDDY_CN.id) {
       headers = catalogHeaders({
@@ -448,51 +503,32 @@ export function buildBuddyProvider(config: VariantConfig, env?: Env): Provider {
       })
     }
 
-    const res = await fetch(`${bases.chat}/v3/config`, {
+    const catalogStartedAt = Date.now()
+    const res = await callUpstream({
+      url: `${bases.chat}/v3/config`,
       method: 'GET',
       headers,
-      signal: AbortSignal.timeout(20_000),
+      signal,
+      timeoutMs: 20_000,
     })
     if (!res.ok) {
-      let detail = ''
-      if (res.body !== null) {
-        const reader = res.body.getReader()
-        const decoder = new TextDecoder()
-        let bytes = 0
-        const MAX_ERR_BYTES = 512
-        try {
-          while (bytes < MAX_ERR_BYTES) {
-            const { done, value } = await reader.read()
-            if (done || value === undefined) break
-            const take = Math.min(value.byteLength, MAX_ERR_BYTES - bytes)
-            detail += decoder.decode(value.subarray(0, take), { stream: take < value.byteLength })
-            bytes += take
-            if (value.byteLength > take) break
-          }
-          detail += decoder.decode()
-        } catch {
-          // 忽略读错误体异常
-        } finally {
-          await reader.cancel().catch(() => {})
-          try {
-            reader.releaseLock()
-          } catch {
-            // 忽略
-          }
-        }
-      }
-      const trimmed = detail.trim()
-      throw new ProviderError({
-        provider: config.id,
-        httpStatus: res.status,
-        message: `模型目录拉取失败：http=${res.status}${trimmed === '' ? '' : `（${trimmed.slice(0, 200)}）`}`,
-        retryable: res.status === 429 || res.status === 402,
+      // 只把业务码与同层消息交给终态判据。data 中的历史错误既不参与判断，也不回显。
+      const { kind, code } = classify(res.httpStatus, res.raw)
+      const msg = res.envelope?.msg ?? ''
+      throw new BuddyCatalogError({
+        kind, code, httpStatus: res.httpStatus,
+        message: `模型目录拉取失败：http=${res.httpStatus}${code === undefined ? '' : ` code=${code}`}${msg ? `（${msg.slice(0, 200)}）` : ''}`,
+        detail: code === undefined ? '' : JSON.stringify({ code, msg }), raw: res.raw,
       })
     }
-    const payload = (await res.json()) as unknown
-    const models = toProviderModels(extractModels(payload))
+    // 部分目录只有 data.models，没有 code，仍沿用原来的解析方式。
+    const models = toProviderModels(extractModels(res.envelope ?? JSON.parse(res.raw)))
     if (models.length > 0) {
       updateCatalogSnapshot(config.id, models)
+      if (pool) {
+        const version = await buddyRequestVersion(pool, config.id, storageUid, credential)
+        if (version !== null) await pool.noteBuddyRefreshSuccess?.(storageUid, Date.now(), version, catalogStartedAt)
+      }
     }
     return models
   }
@@ -605,7 +641,8 @@ const FIRST_FRAME_TIMEOUT_MS = 120_000
     }
   }
 
-  async function balance(credential: ProviderCredential): Promise<ProviderBalance> {
+  async function balance(credential: ProviderCredential, signal?: AbortSignal): Promise<ProviderBalance> {
+    await requireOpenPool()
     // ⚠️ `fetchBalance` 内部按 `env` 决定域，国际版需临时覆盖。
     const effectiveEnv =
       config.id === BUDDY_CN.id
@@ -619,6 +656,7 @@ const FIRST_FRAME_TIMEOUT_MS = 120_000
       },
       effectiveEnv,
       Date.now(),
+      signal,
     )
     return {
       total: b.total,
@@ -641,6 +679,7 @@ const FIRST_FRAME_TIMEOUT_MS = 120_000
    * 故重复点击是安全的。
    */
   async function checkin(credential: ProviderCredential): Promise<CheckinResult> {
+    await requireOpenPool()
     const realm = config.id === BUDDY_CN.id ? 'cn' : 'global'
     const effectiveEnv =
       config.id === BUDDY_CN.id
@@ -665,13 +704,17 @@ const FIRST_FRAME_TIMEOUT_MS = 120_000
    * - 国际版 → `www.workbuddy.ai`
    *（见 upstream/auth.ts 的 `origin` 判定，按 `realm` 选）。
    */
-  async function refresh(credential: ProviderCredential, signal?: AbortSignal): Promise<ProviderCredential> {
+  async function refresh(credential: ProviderCredential, signal?: AbortSignal, storageUid = credential.uid, storageRealm?: string): Promise<ProviderCredential> {
     // 变体权威域优先，避免 buddy 错发 global Origin 或 workbuddy 空 realm 错发 cn Origin
     const realm: 'cn' | 'global' =
       config.id === WORKBUDDY_INTL.id ? 'global' : 'cn'
-    const normalizedUid = credential.uid.replace(/^workbuddy:/, '')
-    const refreshKey = `${config.id}:${normalizedUid}`
-    const cacheKey = `${config.id}:${normalizedUid}`
+    // 国内版历史导入会把 workbuddy: 前缀保留在存储键中。单飞、缓存和账号写入
+    // 都按实际记录隔离，只有上游请求和 JWT 主体比较使用裸 UID。
+    const upstreamUid = realm === 'cn' ? normalizeBuddyUid(credential.uid) : credential.uid.replace(/^workbuddy:/, '')
+    if (realm === 'cn' && normalizeBuddyUid(storageUid) !== upstreamUid) {
+      throw new Error('账号与凭据归属不一致，取消续期。')
+    }
+    const cacheKey = refreshSnapshotKey(config.id, storageUid, credential, storageRealm)
     const now = Date.now()
 
     for (const [k, entry] of buddyRecentRefreshCache) {
@@ -681,37 +724,52 @@ const FIRST_FRAME_TIMEOUT_MS = 120_000
     }
 
     const recent = buddyRecentRefreshCache.get(cacheKey)
-    if (
-      recent !== undefined &&
-      now - recent.at <= BUDDY_RECENT_REFRESH_TTL_MS &&
-      ((credential.accessToken !== '' && credential.accessToken === recent.prevAccessToken) ||
-        (credential.refreshToken !== '' && credential.refreshToken === recent.prevRefreshToken)) &&
-      recent.fresh.accessToken !== credential.accessToken
-    ) {
-      return recent.fresh
-    }
+    if (recent) return cloneCredForCaller(recent.fresh)
 
-    // 仅当 in-flight 针对的是同一份旧 refreshToken 时才合并；若用户刚重导了新凭据，则独立刷新避免覆盖新号
-    const flightKey = credential.refreshToken !== '' ? `${refreshKey}:${credential.refreshToken}` : refreshKey
-    let shared = buddyRefreshInFlight.get(flightKey)
+    let shared = buddyRefreshInFlight.get(cacheKey)
     if (shared === undefined) {
-      const prevAccessToken = credential.accessToken
-      const prevRefreshToken = credential.refreshToken
-      shared = refreshCredential({
-        chatBase: bases.chat,
-        realm,
-        refreshToken: credential.refreshToken,
-        accessToken: credential.accessToken,
-        uid: normalizedUid,
-        enterpriseId: credential.extras['enterpriseId'] ?? '',
-      })
+      const { accessToken, refreshToken } = credential
+      const enterpriseId = credential.extras?.enterpriseId ?? ''
+      // 门禁放在合并后的实际网络调用内。手动、定时和鉴权失败触发的续期共用这条路径。
+      shared = (async () => {
+        const pool = await requireOpenPool()
+        const version = await pool?.buddyCredentialVersion?.(storageUid, accessToken, refreshToken, enterpriseId)
+        if (version === null) throw new Error('账号凭据已更换或移除，取消旧版本续期。')
+        try {
+          const refreshStartedAt = Date.now()
+          const renewed = await refreshCredential({
+            chatBase: bases.chat,
+            realm,
+            refreshToken,
+            accessToken,
+            uid: upstreamUid,
+            enterpriseId,
+          })
+          // 重试链以最终业务结果为准。中间续期成功不能冲掉上一账号的吊销记录。
+          if (!forRetry) await pool?.noteBuddyRefreshSuccess?.(storageUid, Date.now(), version, refreshStartedAt).catch(() => {
+            console.warn('[buddy] 续期成功，但未能更新本账号的吊销记录')
+          })
+          return { ...renewed, version }
+        } catch (error) {
+          if (version && error instanceof Error) failedRefreshVersions.set(error, version)
+          if (pool && error instanceof RefreshIdentityMismatchError) {
+            await pool.markNeedsRelogin(storageUid, error.message, Date.now(), {
+              nonRenewable: true, refreshIdentityMismatch: true, version,
+            })
+          } else if (pool && confirmedBuddyFailure(error)) {
+            await pool.noteBuddyRevocation(storageUid, Date.now(), revokedReason, version)
+          }
+          throw error
+        }
+      })()
         .then((r) => {
           const prevDomain = credential.extras['domain'] ?? ''
           const fresh: ProviderCredential = {
             ...credential,
+            ...(r.version ? { refreshOfVersion: r.version } : {}),
             accessToken: r.accessToken,
             // ⚠️ 上游可能不返回新 refreshToken —— 此时保留旧的，避免下次续期因空串失败。
-            refreshToken: r.refreshToken === '' ? credential.refreshToken : r.refreshToken,
+            refreshToken: r.refreshToken === '' ? refreshToken : r.refreshToken,
             expiresAt: r.expiresAt,
             // ⚠️ 续期响应缺 domain 时保留原有 domain，绝不把 www.workbuddy.ai 清空（防误迁移成国内版）。
             extras: {
@@ -726,22 +784,20 @@ const FIRST_FRAME_TIMEOUT_MS = 120_000
             if (oldestKey !== undefined) buddyRecentRefreshCache.delete(oldestKey)
           }
           buddyRecentRefreshCache.set(cacheKey, {
-            prevAccessToken,
-            prevRefreshToken,
             fresh,
             at: Date.now(),
           })
-          buddyRefreshInFlight.delete(flightKey)
+          buddyRefreshInFlight.delete(cacheKey)
           return fresh
         })
         .catch((err) => {
-          buddyRefreshInFlight.delete(flightKey)
+          buddyRefreshInFlight.delete(cacheKey)
           throw err
         })
-      buddyRefreshInFlight.set(flightKey, shared)
+      buddyRefreshInFlight.set(cacheKey, shared)
     }
 
-    return await raceBuddyRefreshWithSignal(shared, signal)
+    return cloneCredForCaller(await raceBuddyRefreshWithSignal(shared, signal))
   }
 
   const provider: Provider = {
@@ -827,8 +883,8 @@ export const workbuddyProvider: Provider = buildBuddyProvider(WORKBUDDY_INTL)
  * 但国内版的上游 base 历史上来自 `env`（支持换域）。
  * 国际版恒用官方域名，故无需绑定。
  */
-export function bindBuddy(env: Env): Provider {
-  return buildBuddyProvider(BUDDY_CN, env)
+export function bindBuddy(env: Env, options?: { forRetry?: boolean }): Provider {
+  return buildBuddyProvider(BUDDY_CN, env, options?.forRetry)
 }
 
 /**
@@ -852,4 +908,42 @@ export function migrateBuddyProviderId(state: { provider?: string }, credentialD
   // domain 明确是国际版 → 确实是国际账号，不动
   if (credentialDomain !== undefined && credentialDomain.includes('workbuddy.ai')) return undefined
   return 'buddy'
+}
+
+const revokedReason = '上游明确吊销了国内版会话（12153），请重新登录。'
+
+export function confirmedBuddyFailure(error: unknown): boolean {
+  return error instanceof UpstreamError && isConfirmedBuddyRevocation(error.code, error)
+}
+
+/** 单号终态和多号熔断共用入口。续期已记过的只读状态，直接业务错误按本次所用凭据核对。 */
+export async function recordRevokedCredential(
+  pool: DurableObjectStub<AccountPoolDO>,
+  providerId: string,
+  uid: string,
+  error: unknown,
+  credential?: BuddySnapshot,
+): Promise<{ active: boolean; until: number; retryAfterSec: number } | undefined> {
+  const now = Date.now()
+  const reason = error instanceof Error ? error.message : String(error)
+  if (providerId === 'buddy') {
+    const refreshVersion = buddyRefreshVersion(error)
+    const version = refreshVersion ?? (credential && await buddyRequestVersion(pool, providerId, uid, credential))
+    if (version !== null) {
+      if (confirmedBuddyFailure(error)) {
+        // 绑定版续期在单飞内部已经原子提交。余额、媒体等直接业务失败则在这里提交。
+        if (!refreshVersion) return pool.noteSessionDeadRevoked('buddy', uid, now, revokedReason, version)
+      } else {
+        await pool.markNeedsRelogin(uid, reason, now, { nonRenewable: true, refreshRevoked: true, version })
+      }
+    }
+    return pool.sessionDeadCircuitStatus?.(providerId, now)
+  }
+  // 其他渠道保留原先的计数和标记顺序。
+  const gate = await pool.noteSessionDeadRevoked?.(providerId, uid, now).catch(() => {
+    console.warn('[session-dead-circuit] 无法记录会话吊销，将继续隔离已吊销的账号')
+    return undefined
+  })
+  await pool.markNeedsRelogin(uid, reason, now, { nonRenewable: true, refreshRevoked: true })
+  return gate
 }

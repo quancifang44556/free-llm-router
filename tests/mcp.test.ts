@@ -14,7 +14,7 @@ import type { Env } from '../src/env.ts'
 import { createAccountState } from '../src/pool/state.ts'
 import { handleMcp } from '../src/gateway/mcp.ts'
 import { mediaTaskLedger } from '../src/gateway/media-router.ts'
-import { mediaCapable } from '../src/upstream/media.ts'
+import { mediaCapable, normalizeInlineImageBase64 } from '../src/upstream/media.ts'
 import { ThreeDCredentialManager } from '../src/upstream/three-d.ts'
 import { APP_VERSION } from '../src/version.ts'
 
@@ -412,4 +412,273 @@ test('🔴 图生视频必须用 image_url（不是 image），且 extra_paramet
 
   assert.ok(/if \(!hasImage\) extra\.aspect_ratio/.test(body),
     '⚠️ 图生视频不应传 aspect_ratio')
+})
+
+test('MCP：generate_image / edit_image schema 暴露一致性参数与 return_image', async () => {
+  const res = await handleMcp(rpc({ jsonrpc: '2.0', id: 21, method: 'tools/list' }), emptyEnv)
+  const j = (await res!.json()) as { result: { tools: Array<Record<string, unknown>> } }
+  const gen = j.result.tools.find((t) => t.name === 'generate_image')
+  const edit = j.result.tools.find((t) => t.name === 'edit_image')
+  const genProps = (gen?.inputSchema as { properties: Record<string, Record<string, unknown>> }).properties
+  const editProps = (edit?.inputSchema as { properties: Record<string, Record<string, unknown>> }).properties
+
+  for (const field of ['negative_prompt', 'seed', 'style', 'background', 'return_image']) {
+    assert.ok(field in genProps, `generate_image schema 缺少 ${field}`)
+  }
+  for (const field of ['input_fidelity', 'negative_prompt', 'seed', 'return_image']) {
+    assert.ok(field in editProps, `edit_image schema 缺少 ${field}`)
+  }
+  assert.deepEqual(editProps.input_fidelity?.enum, ['low', 'high'])
+  assert.match(String(editProps.image?.description ?? ''), /严禁本机路径/)
+})
+
+test('MCP：edit_image 传本机路径直接拒绝并给出可执行替代指引（不触碰账号池）', async () => {
+  let poolTouched = false
+  const spyEnv = {
+    ACCOUNT_POOL: {
+      idFromName: (n: string) => n,
+      get: () => ({
+        listAccounts: async () => {
+          poolTouched = true
+          return []
+        },
+        getCredential: async () => {
+          poolTouched = true
+          return undefined
+        },
+      }),
+    },
+  } as unknown as Env
+
+  for (const badPath of ['C:\\Users\\demo\\002.jpg', '/tmp/002.jpg', '~/pic.png', 'file:///C:/a.png']) {
+    const res = await handleMcp(
+      rpc({
+        jsonrpc: '2.0',
+        id: 22,
+        method: 'tools/call',
+        params: { name: 'edit_image', arguments: { prompt: '换背景', image: badPath } },
+      }),
+      spyEnv,
+    )
+    const j = (await res!.json()) as { result: { isError?: boolean; content: Array<{ text: string }> } }
+    assert.equal(j.result.isError, true, `${badPath} 必须返回 isError=true`)
+    assert.match(j.result.content[0]?.text ?? '', /data:image\/jpeg;base64/)
+    assert.equal(poolTouched, false, `${badPath} 必须在触碰账号池前拦截`)
+  }
+})
+
+test('MCP：edit_image 自动拉取 COS URL 按魔数转码并透传一致性参数；return_image 返回 image 块', async () => {
+  const now = Date.now()
+  const jpegBytes = new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46])
+  const pngBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00])
+  const srcCosUrl = 'https://aigc-output-image-hk-1.cos.ap-hongkong.myqcloud.com/src.png'
+  const outCosUrl = 'https://aigc-output-image-hk-1.cos.ap-hongkong.myqcloud.com/out.png'
+
+  const env = {
+    ACCOUNT_POOL: {
+      idFromName: (n: string) => n,
+      get: (id: unknown) => {
+        if (String(id) !== 'global') {
+          return { listAccounts: async () => [], getCredential: async () => undefined }
+        }
+        return {
+          listAccounts: async () => [
+            Object.assign(
+              createAccountState({ uid: 'u-img', nickname: 'img', realm: 'global', provider: 'workbuddy' }),
+              { credits: 100 },
+            ),
+          ],
+          getCredential: async (uid: string) => ({
+            provider: 'workbuddy',
+            uid,
+            accessToken: 'tok_img',
+            refreshToken: '',
+            expiresAt: now + 3_600_000,
+            nickname: uid,
+            extras: { realm: 'global', domain: 'www.workbuddy.ai' },
+          }),
+          appendLog: async () => {},
+          recordUsage: async () => {},
+          applyFailure: async () => ({ disabled: false }),
+          noteSuccess: async () => {},
+        }
+      },
+    },
+  } as unknown as Env
+
+  let capturedBody: Record<string, unknown> | undefined
+  let fetchOutMode: 'ok' | 'fail' = 'ok'
+  const origFetch = globalThis.fetch
+  globalThis.fetch = async (input, init) => {
+    const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+    if (url === srcCosUrl) {
+      // 故意让扩展名是 .png 但真实魔数是 JPEG
+      return new Response(jpegBytes, { status: 200, headers: { 'content-type': 'image/png' } })
+    }
+    if (url === outCosUrl) {
+      if (fetchOutMode === 'fail') throw new Error('download error')
+      return new Response(pngBytes, { status: 200, headers: { 'content-type': 'image/png' } })
+    }
+    if (url.endsWith('/v2/images/edits')) {
+      capturedBody = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>
+      return Response.json({
+        code: 0,
+        data: { created: 1700000000, data: [{ url: outCosUrl, size: '1024x1024' }], usage: { credit: 3.05 } },
+      })
+    }
+    return new Response('unexpected', { status: 404 })
+  }
+
+  try {
+    const okRes = await handleMcp(
+      rpc({
+        jsonrpc: '2.0',
+        id: 23,
+        method: 'tools/call',
+        params: {
+          name: 'edit_image',
+          arguments: {
+            prompt: '保持人物不变',
+            image: srcCosUrl,
+            input_fidelity: 'high',
+            negative_prompt: 'blurry',
+            seed: 42,
+            return_image: true,
+          },
+        },
+      }),
+      env,
+    )
+    const okJson = (await okRes!.json()) as {
+      result: { isError?: boolean; content: Array<{ type: string; text?: string; data?: string; mimeType?: string }> }
+    }
+    assert.notEqual(okJson.result.isError, true)
+    assert.equal(capturedBody?.input_fidelity, 'high')
+    assert.equal(capturedBody?.negative_prompt, 'blurry')
+    assert.equal(capturedBody?.seed, 42)
+    assert.deepEqual(capturedBody?.image, ['data:image/jpeg;base64,/9j/4AAQSkZJRg=='])
+    const imgBlock = okJson.result.content.find((c) => c.type === 'image')
+    assert.ok(imgBlock, 'return_image=true 应返回 image 块')
+    assert.equal(imgBlock.mimeType, 'image/png')
+    assert.equal(imgBlock.data, 'iVBORw0KGgoAAA==')
+
+    // 拉取输出图失败时，优雅降级仅返回文本直链
+    fetchOutMode = 'fail'
+    const fallbackRes = await handleMcp(
+      rpc({
+        jsonrpc: '2.0',
+        id: 24,
+        method: 'tools/call',
+        params: { name: 'edit_image', arguments: { prompt: '再改一次', image: srcCosUrl, return_image: true } },
+      }),
+      env,
+    )
+    const fbJson = (await fallbackRes!.json()) as {
+      result: { isError?: boolean; content: Array<{ type: string; text?: string }> }
+    }
+    assert.notEqual(fbJson.result.isError, true)
+    assert.equal(fbJson.result.content.some((c) => c.type === 'image'), false)
+    assert.match(fbJson.result.content[0]?.text ?? '', /return_image 内联预览已跳过/)
+  } finally {
+    globalThis.fetch = origFetch
+  }
+})
+
+test('MCP：generate_image 直出 b64_json 时按真实魔数归一化 canonical base64，非法/超 4 MiB 安全跳过不双写', async () => {
+  const now = Date.now()
+  const jpegWithWhitespace = '  /9j/4AAQ\n  SkZJRg==  '
+  const fakeSvgB64 = btoa('<svg xmlns="http://www.w3.org/2000/svg"></svg>')
+  const hugeB64 = 'A'.repeat(Math.ceil((4.5 * 1024 * 1024 * 4) / 3))
+  // 直接断言 normalizeInlineImageBase64 对 > 4 MiB 的硬拒绝（callUpstream 本身限制 2 MiB JSON）
+  assert.equal(
+    normalizeInlineImageBase64(hugeB64, 4 * 1024 * 1024, new Set(['image/png', 'image/jpeg', 'image/webp', 'image/gif'])),
+    undefined,
+  )
+  const env = {
+    ACCOUNT_POOL: {
+      idFromName: (n: string) => n,
+      get: (id: unknown) => {
+        if (String(id) !== 'global') {
+          return { listAccounts: async () => [], getCredential: async () => undefined }
+        }
+        return {
+          listAccounts: async () => [
+            Object.assign(
+              createAccountState({ uid: 'u-b64', nickname: 'b64', realm: 'global', provider: 'workbuddy' }),
+              { credits: 100 },
+            ),
+          ],
+          getCredential: async (uid: string) => ({
+            provider: 'workbuddy',
+            uid,
+            accessToken: 'tok_b64',
+            refreshToken: '',
+            expiresAt: now + 3_600_000,
+            nickname: uid,
+            extras: { realm: 'global', domain: 'www.workbuddy.ai' },
+          }),
+          appendLog: async () => {},
+          recordUsage: async () => {},
+          applyFailure: async () => ({ disabled: false }),
+          noteSuccess: async () => {},
+        }
+      },
+    },
+  } as unknown as Env
+
+  let mode: 'jpeg' | 'invalid' = 'jpeg'
+  const origFetch = globalThis.fetch
+  globalThis.fetch = async (input) => {
+    const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+    if (url.endsWith('/v2/images/generations')) {
+      const b64 = mode === 'jpeg' ? jpegWithWhitespace : fakeSvgB64
+      return Response.json({
+        code: 0,
+        data: { created: 1700000000, data: [{ b64_json: b64, size: '1024x1024' }], usage: { credit: 3.05 } },
+      })
+    }
+    return new Response('unexpected', { status: 404 })
+  }
+
+  try {
+    mode = 'jpeg'
+    const res1 = await handleMcp(
+      rpc({
+        jsonrpc: '2.0',
+        id: 25,
+        method: 'tools/call',
+        params: { name: 'generate_image', arguments: { prompt: '测试', return_image: true } },
+      }),
+      env,
+    )
+    const j1 = (await res1!.json()) as {
+      result: { isError?: boolean; content: Array<{ type: string; text?: string; data?: string; mimeType?: string }> }
+    }
+    assert.notEqual(j1.result.isError, true)
+    const img1 = j1.result.content.find((c) => c.type === 'image')
+    assert.ok(img1)
+    assert.equal(img1.mimeType, 'image/jpeg', '必须按真实魔数标为 image/jpeg 而非硬编码 png')
+    assert.equal(img1.data, '/9j/4AAQSkZJRg==', '必须剥离空白输出 canonical base64')
+    assert.doesNotMatch(j1.result.content[0]?.text ?? '', /\/9j\/4AAQ/, 'text 块不应重复塞入 base64')
+
+    mode = 'invalid'
+    const res2 = await handleMcp(
+      rpc({
+        jsonrpc: '2.0',
+        id: 26,
+        method: 'tools/call',
+        params: { name: 'generate_image', arguments: { prompt: '非法魔数测试', return_image: true } },
+      }),
+      env,
+    )
+    const j2 = (await res2!.json()) as {
+      result: { isError?: boolean; content: Array<{ type: string; text?: string }> }
+    }
+    assert.notEqual(j2.result.isError, true)
+    assert.equal(j2.result.content.some((c) => c.type === 'image'), false)
+    assert.match(j2.result.content[0]?.text ?? '', /return_image 内联预览已跳过/)
+    assert.doesNotMatch(j2.result.content[0]?.text ?? '', /见下方 image 块/, '跳过时不得再提示见下方 image 块')
+  } finally {
+    globalThis.fetch = origFetch
+  }
 })

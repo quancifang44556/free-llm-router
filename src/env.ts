@@ -36,6 +36,8 @@ export interface Env {
   UPSTREAM_CHAT_BASE?: string
   UPSTREAM_BILLING_BASE?: string
   UPSTREAM_WEB_BASE?: string
+  /** 国内代理出口的匿名标识，Node 启动时计算。Workers 默认使用一个逻辑出口。 */
+  BUDDY_CN_EGRESS_ID?: string
 
   /** 国际版每日活跃打卡用的模型（默认 `deepseek-v4.1-flash`，见 `upstream/webagent.ts`）。 */
   WORKBUDDY_DAILY_CHAT_MODEL?: string
@@ -404,11 +406,11 @@ export function resolveWarmStartBalance(env: Pick<Env, 'WARM_START_BALANCE'>): b
 
 /** 解析 `DEVICE_TOKEN_MAX_AGE_SECONDS`（合法范围 `0..86400`，未设或非法返回 `0` = 关闭硬作废）。 */
 export function parseDeviceTokenMaxAgeSeconds(raw: string | undefined): number {
-  const value = parseInteger(raw, 0, 86_400)
-  return value === undefined ? 0 : value
+  return resolveDeviceTokenMaxAgeSeconds({ DEVICE_TOKEN_MAX_AGE_SECONDS: raw }) ?? 0
 }
 
-/** 从 `Env` 解析动态设备令牌硬过期秒数上限。 */
-export function resolveDeviceTokenMaxAgeSeconds(env: Pick<Env, 'DEVICE_TOKEN_MAX_AGE_SECONDS'>): number {
-  return parseDeviceTokenMaxAgeSeconds(env.DEVICE_TOKEN_MAX_AGE_SECONDS)
+/** 运行时区分未设置与显式误配。后者应停发动态记录并在面板提示。 */
+export function resolveDeviceTokenMaxAgeSeconds(env: Pick<Env, 'DEVICE_TOKEN_MAX_AGE_SECONDS'>): number | null {
+  const raw = env.DEVICE_TOKEN_MAX_AGE_SECONDS?.trim()
+  return raw ? parseInteger(raw, 0, 86_400) ?? null : 0
 }

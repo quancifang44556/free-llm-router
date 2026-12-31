@@ -59,7 +59,7 @@ import {
   type AggregatedCompletion,
 } from './stream.js'
 import { cancelAfterError, SseParser, StreamReader, type ChatFrame } from './sse-core.js'
-import { handleChatCompletions } from './server.js'
+import { handleChatCompletions, type GatewayResult } from './server.js'
 import { buildWebToolContext, detectServerWebTools, lastUserTextFromResponses } from './web-tools.js'
 import { subkeyOf } from './authz.js'
 import { checkMediaSubkeyModel } from './media-router.js'
@@ -1670,7 +1670,7 @@ export async function handleResponses(
   env: Env,
   realm = 'cn',
   ctx?: ExecutionContext,
-): Promise<{ response: Response }> {
+): Promise<GatewayResult> {
   let body: ResponsesRequest
   try {
     const parsed = await readJsonCapped(request)
@@ -1753,6 +1753,8 @@ export async function handleResponses(
     body: JSON.stringify(chatBody),
   })
   const inner = await handleChatCompletions(chatRequest, env, realm, ctx)
+  // 本地限额已是 OpenAI 错误格式，原样保留错误码和 Retry-After。
+  if (inner.buddyLimitUntil) return inner
 
   if (!inner.response.ok || inner.response.body === null) {
     const text = await inner.response.text().catch(() => '')
@@ -1763,9 +1765,10 @@ export async function handleResponses(
     } catch {
       // 非 JSON：保留原文
     }
-    return {
-      response: errorJson(message || `上游返回 HTTP ${inner.response.status}`, inner.response.status),
-    }
+    const response = errorJson(message || `上游返回 HTTP ${inner.response.status}`, inner.response.status)
+    const retryAfter = inner.response.headers.get('retry-after')
+    if (retryAfter) response.headers.set('retry-after', retryAfter)
+    return { response }
   }
 
   if (wantsStream) {

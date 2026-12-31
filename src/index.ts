@@ -22,6 +22,7 @@ import { TaskRunnerDO, type RunContext, type TaskStep } from './taskrunner/TaskR
 import { classify, UpstreamError } from './upstream/client.js'
 import { diagnoseAccount, extractPaidStatusFromSummary, healthy } from './pool/state.js'
 import { AccountPoolDO, type PersistedCorsConfig } from './pool/AccountPoolDO.js'
+import { validBuddyUid, type LoginWarning } from './pool/buddy-guard.js'
 import { shouldSkipScheduledRun } from './taskrunner/dedup.js'
 import {
   decideCnTaskDispatch,
@@ -34,6 +35,7 @@ import {
   clearDeviceToken,
   configureDeviceTokenEnv,
   getDeviceTokenStatus,
+  normalizeBuddyUid,
   pushDeviceToken,
   triggerDeviceTokenRefresh,
 } from './upstream/device-token.js'
@@ -105,25 +107,18 @@ import {
 import { normalizeBalanceUnit, resolveEffectiveCredits } from './pool/expiry.js'
 import { shouldRefreshRaccoonCredential } from './providers/raccoon.js'
 
-/** 安全回写凭据 extras：优先走 patchCredentialExtras 合并到库内最新令牌，防慢请求覆写刚刷新的 refreshToken。 */
-async function syncCredentialExtras(
-  pool: DurableObjectStub<AccountPoolDO>,
-  uid: string,
-  cred: ProviderCredential,
-  now: number,
-): Promise<void> {
-  const maybePatch = (pool as { patchCredentialExtras?: (u: string, p: Record<string, string>, n: number) => Promise<boolean> }).patchCredentialExtras
-  if (typeof maybePatch === 'function') {
-    await maybePatch.call(pool, uid, cred.extras ?? {}, now).catch(() => undefined)
-    return
-  }
-  await pool.putCredential(uid, cred, now).catch(() => undefined)
-}
-
 /** 判定刷新失败是否属于终态需重登（覆盖 Buddy/WorkBuddy/Raccoon 的 refresh_revoked 与 CodeArts）。 */
 function shouldMarkNeedsReloginForRefresh(providerId: string, error: unknown): boolean {
   if (isRefreshRevokedError(error)) return true
   return providerId === 'codearts' && isCodeArtsNeedsReloginError(error)
+}
+
+async function checkinCredentialVersion(
+  pool: DurableObjectStub<AccountPoolDO>, providerId: string, uid: string, credential: ProviderCredential,
+) {
+  const version = await buddyRequestVersion(pool, providerId, uid, credential)
+  if (version === null) throw new Error('凭据已更换，停止本次签到。')
+  return version
 }
 
 /** 判断签到调用失败是否属于可自动续期重签的鉴权错误（同时兼容 UpstreamError 与 ProviderError 及 200003/200009；排除安全风控拒签）。 */
@@ -144,6 +139,7 @@ import { anthropicErrorJson, handleMessages, handleMessagesCountTokens } from '.
 import { handleResponses } from './gateway/responses.js'
 import {
   handleChatCompletions,
+  type GatewayResult,
   isAutoContinuationEnabled,
   loadAggregateOverview,
   readUnifiedModelsConfig,
@@ -301,8 +297,8 @@ async function fetchProviderModelsWithFallback(input: {
       try {
         const credential = (await cand.pool.getCredential(cand.uid)) as ProviderCredential | undefined
         if (credential === undefined) continue
-        const got = await withRefreshRetry(env, cand.pool, providerId, credential, (c) =>
-          bound.listModels(c, AbortSignal.timeout(20_000)),
+        const got = await withRefreshRetry(env, cand.pool, providerId, cand.uid, cand.realm, credential, (c) =>
+          bound.listModels(c, AbortSignal.timeout(20_000), cand.uid),
         )
         const models = got.value
         // 防止较早发起的普通请求晚于 forceRefresh 完成、把更新的结果覆盖回旧值
@@ -319,6 +315,7 @@ async function fetchProviderModelsWithFallback(input: {
         return models
       } catch (error) {
         lastError = error
+        if (providerId === DEFAULT_PROVIDER && await cand.pool.buddyPausedUntil?.()) break
       }
     }
 
@@ -363,7 +360,9 @@ import {
   rollbackSelfUpdate,
   saveSelfUpdateConfig,
 } from './gateway/self-update.js'
-import { bindBuddy, WORKBUDDY_INTL } from './providers/buddy.js'
+import {
+  bindBuddy, BuddyCatalogError, buddyRefreshVersion, buddyRequestVersion, syncCredentialExtras, confirmedBuddyFailure, recordRevokedCredential, WORKBUDDY_INTL,
+} from './providers/buddy.js'
 import {
   DEFAULT_PROVIDER,
   findProvider,
@@ -550,13 +549,11 @@ async function withRefreshRetry<T>(
   env: Env,
   pool: DurableObjectStub<AccountPoolDO>,
   providerId: string,
+  writeUid: string,
+  storageRealm: string | undefined,
   credential: ProviderCredential,
   call: (credential: ProviderCredential) => Promise<T>,
 ): Promise<{ credential: ProviderCredential; value: T }> {
-  const writeUid =
-    providerId === DEFAULT_PROVIDER || credential.uid.startsWith(`${providerId}:`)
-      ? credential.uid
-      : `${providerId}:${credential.uid}`
   const beforeExtras = snapshotCredentialExtras(credential)
   try {
     try {
@@ -580,17 +577,21 @@ async function withRefreshRetry<T>(
     //
     // 宁可偶尔多试一次续期（续期失败会走 catch 落回原错误），
     // 也不要漏掉真正的鉴权失败。
-    const isAuth =
-      providerId === 'codearts'
+    const isAuth = error instanceof BuddyCatalogError ? error.authFailure
+      : providerId === 'codearts'
         ? isCodeArtsAuthFailure(0, message)
         : providerId === 'lobsterai' && /lobsterai_account_restricted|\[40302\]|账号受限/i.test(message)
           ? false
           : /auth_error|unauthor|forbidden|invalid.?token|token.?expir|expired|200003|200009|登录态已失效|凭证已失效|APIG\.0602|\b401\b|\b403\b/i.test(
               message,
             )
+    if (providerId === DEFAULT_PROVIDER && isRefreshRevokedError(error)) {
+      await recordRevokedCredential(pool, providerId, writeUid, error, credential)
+      throw error
+    }
     if (!isAuth) throw error
 
-    const provider = providerId === DEFAULT_PROVIDER ? bindBuddy(env) : findProvider(providerId)
+    const provider = providerId === DEFAULT_PROVIDER ? bindBuddy(env, { forRetry: true }) : findProvider(providerId)
     if (provider?.refresh === undefined) throw error
 
     const isWbFamily = providerId === DEFAULT_PROVIDER || providerId === 'workbuddy'
@@ -603,24 +604,18 @@ async function withRefreshRetry<T>(
 
     let fresh: ProviderCredential
     try {
-      fresh = await refreshWithSingleflight(provider, writeUid, credential, AbortSignal.timeout(30_000))
+      fresh = await refreshWithSingleflight(provider, writeUid, credential, AbortSignal.timeout(30_000), storageRealm)
     } catch (refreshErr) {
       const reason = refreshErr instanceof Error ? refreshErr.message : String(refreshErr)
       if (shouldMarkNeedsReloginForRefresh(providerId, refreshErr)) {
-        const storageUid =
-          credential.uid.startsWith(`${providerId}:`) ? credential.uid : `${providerId}:${credential.uid}`
-        const revoked = isRefreshRevokedError(refreshErr)
-        if (revoked) {
-          await noteSessionDeadBeforeRelogin(pool, providerId, writeUid, Date.now())
-        }
-        const opts = revoked ? { nonRenewable: true, refreshRevoked: true } : { nonRenewable: true }
-        const marked = await pool.markNeedsRelogin(storageUid, reason, Date.now(), opts).catch(() => false)
-        if (!marked && storageUid !== credential.uid) {
-          await pool.markNeedsRelogin(credential.uid, reason, Date.now(), opts).catch(() => false)
+        if (isRefreshRevokedError(refreshErr)) {
+          await recordRevokedCredential(pool, providerId, writeUid, refreshErr, credential)
+        } else {
+          await pool.markNeedsRelogin(writeUid, reason, Date.now(), { nonRenewable: true })
         }
       } else if (isWbFamily && isRefreshUnsureError(refreshErr)) {
         await pool
-          .noteRefreshTransientFailure?.(writeUid, Date.now(), { kind: 'unsure_refresh', reason })
+          .noteRefreshTransientFailure?.(writeUid, Date.now(), { kind: 'unsure_refresh', reason, version: buddyRefreshVersion(refreshErr) })
           ?.catch(() => undefined)
       }
       throw refreshErr
@@ -632,13 +627,17 @@ async function withRefreshRetry<T>(
       return { credential: fresh, value: await call(fresh) }
     } catch (retryErr) {
       const retryMsg = retryErr instanceof Error ? retryErr.message : String(retryErr)
-      const isRetryAuth =
+      const isRetryAuth = retryErr instanceof BuddyCatalogError ? retryErr.authFailure :
         /auth_error|unauthor|forbidden|invalid.?token|token.?expir|expired|登录态已失效|凭证已失效|\b401\b|\b403\b/i.test(
           retryMsg,
         )
-      if (isWbFamily && isRetryAuth) {
+      if (providerId === DEFAULT_PROVIDER && isRefreshRevokedError(retryErr)) {
+        await recordRevokedCredential(pool, providerId, writeUid, retryErr, fresh)
+      } else if (isWbFamily && isRetryAuth) {
         await pool
-          .noteRefreshTransientFailure?.(writeUid, Date.now(), { kind: 'post_refresh_401', reason: retryMsg })
+          .noteRefreshTransientFailure?.(writeUid, Date.now(), {
+            kind: 'post_refresh_401', reason: retryMsg, version: await buddyRequestVersion(pool, providerId, writeUid, fresh),
+          })
           ?.catch(() => undefined)
       }
       throw retryErr
@@ -648,22 +647,6 @@ async function withRefreshRetry<T>(
       }
     }
   }
-}
-
-/** 标记 `markNeedsRelogin` 之前记录 `12153` 吊销事件（确保健康号计数准确）。 */
-async function noteSessionDeadBeforeRelogin(
-  pool: DurableObjectStub<AccountPoolDO>,
-  providerId: string,
-  uid: string,
-  now: number,
-): Promise<{ active: boolean; retryAfterSec: number } | undefined> {
-  const noteProbe = pool as {
-    noteSessionDeadRevoked?: (p: string, u: string, n: number) => Promise<{ active: boolean; retryAfterSec: number }>
-  }
-  if (typeof noteProbe.noteSessionDeadRevoked !== 'function') return undefined
-  return await noteProbe
-    .noteSessionDeadRevoked(providerId || DEFAULT_PROVIDER, uid, now)
-    .catch(() => undefined)
 }
 
 /**
@@ -678,7 +661,7 @@ async function noteSessionDeadBeforeRelogin(
  * - `enterpriseId`：续期请求的必填头 `X-Enterprise-Id`，漏了企业账号**永远续期失败**
  *   （`src/providers/buddy.ts:194-196` 明确记了这条）。
  *
- * `domain` 也必须落实：`AccountPoolDO.migrateBuddyIds` 用
+ * `domain` 也必须落实：`migrateBuddyProviderId` 用
  * 「`provider === 'workbuddy'` **且** domain 不含 `workbuddy.ai`」判定为
  * 「本项目早期把国内版叫 workbuddy 时存下的账号」并迁到 `buddy`
  * （`src/pool/AccountPoolDO.ts:178-181`）。国际版登录若 domain 为空串，
@@ -738,7 +721,14 @@ async function persistProviderCredential(
   )
   await pool.revive(storageUid, now)
   await pool.putCredential(storageUid, credential, now)
+  return loginResultWithBalance(env, pool, storageUid, credential, now)
+}
 
+async function loginResultWithBalance(
+  env: Env, pool: DurableObjectStub<AccountPoolDO>, storageUid: string, credential: ProviderCredential, now: number,
+): Promise<Record<string, unknown>> {
+  const providerId = credential.provider
+  const realm = credential.extras['realm'] ?? 'cn'
   // 登录成功后立刻尝试拉一次余额（只读、有界超时，失败不影响登录结果），
   // 避免用户刚登录看到「0 积分」误以为登录没成功或账号没额度。
   let credits: number | undefined
@@ -762,7 +752,8 @@ async function persistProviderCredential(
       await pool.clearHardIfRecovered(storageUid, bal.total, now).catch(() => undefined)
     }
   } catch (error) {
-    balanceError = (error instanceof Error ? error.message : String(error)).slice(0, 160)
+    balanceError = providerId === 'buddy' ? '登录已完成，余额查询暂时失败，请稍后刷新。'
+      : (error instanceof Error ? error.message : String(error)).slice(0, 160)
   }
 
   return {
@@ -891,6 +882,110 @@ async function findLoginSession(
 function sessionString(payload: Record<string, unknown>, key: string): string {
   const value = payload[key]
   return typeof value === 'string' ? value : ''
+}
+
+interface BuddyLoginInput {
+  provider?: string
+  uid?: unknown
+  force?: unknown
+}
+
+/** 兼容十进制整数串，不让 null、布尔值或空串被转换成永久有效的 0。 */
+function deviceTtlSeconds(body: Record<string, unknown> | null): number {
+  const value = body?.ttl_seconds === undefined ? body?.ttlSeconds : body.ttl_seconds
+  if (body?.ttl_seconds !== undefined && body.ttlSeconds !== undefined && body.ttl_seconds !== body.ttlSeconds) return NaN
+  if (value === undefined) return 0
+  if (typeof value === 'number') return value
+  return typeof value === 'string' && /^\d+$/.test(value) ? Number(value) : NaN
+}
+
+function loginWarningResponse(warning: LoginWarning): Response {
+  const res = json({ error: warning }, warning.retryAt ? 429 : 409)
+  if (warning.retryAt) {
+    res.headers.set('Retry-After', String(Math.max(1, Math.ceil((warning.retryAt - Date.now()) / 1000))))
+  }
+  return res
+}
+
+async function startBuddyLogin(env: Env, body: BuddyLoginInput): Promise<Response> {
+  const provider = body.provider ?? DEFAULT_PROVIDER
+  if (provider !== 'buddy' && provider !== WORKBUDDY_INTL.id) {
+    return json({ error: { type: 'invalid_provider', message: '该入口仅支持 WorkBuddy 国内版或国际版。' } }, 400)
+  }
+  // 分片只由供应商决定。不能通过客户端的 realm 绕开同一账号池的限频。
+  const realm = provider === WORKBUDDY_INTL.id ? 'global' : 'cn'
+  const chatBase = realm === 'global' ? WORKBUDDY_INTL.chatBase : resolveUpstream(env).chat
+  const pool = env.ACCOUNT_POOL.get(env.ACCOUNT_POOL.idFromName(realm))
+  let attemptId: string | undefined
+  let uid: string | undefined
+  if (realm === 'cn') {
+    if (body.uid !== undefined && !validBuddyUid(body.uid)) {
+      return json({ error: { type: 'invalid_uid', message: '国内版账号 UID 格式不正确。' } }, 400)
+    }
+    uid = body.uid
+    const attempt = await pool.beginBuddyLogin(uid, body.force === true)
+    if ('type' in attempt) return loginWarningResponse(attempt)
+    attemptId = attempt.id
+  }
+  try {
+    const { state, authUrl } = await startLogin({ chatBase, realm, uid })
+    const createdAt = Date.now()
+    await pool.saveLoginSession(state, { kind: 'buddy', realm, provider, createdAt, attemptId, uid }, createdAt + LOGIN_STATE_TTL_MS)
+    return json({ ok: true, state, authUrl, realm, provider, expiresInMs: LOGIN_STATE_TTL_MS })
+  } catch (error) {
+    return json({ error: { message: error instanceof Error ? error.message : String(error), type: 'login_start_failed' } }, 502)
+  }
+}
+
+async function pollBuddyLogin(
+  env: Env, state: string, saved: NonNullable<Awaited<ReturnType<typeof findLoginSession>>>,
+): Promise<Response> {
+  const { pool, payload } = saved
+  const provider = payload.provider === WORKBUDDY_INTL.id ? WORKBUDDY_INTL.id : 'buddy'
+  const realm = provider === WORKBUDDY_INTL.id ? 'global' : 'cn'
+  const chatBase = realm === 'global' ? WORKBUDDY_INTL.chatBase : resolveUpstream(env).chat
+  const receipt = (uid: string) => json({ done: true, encrypted: true, uid, provider, realm })
+  if (realm === 'cn' && validBuddyUid(payload.completedUid)) return receipt(payload.completedUid)
+  const id = typeof payload.attemptId === 'string' ? payload.attemptId : undefined
+  if (realm === 'cn' && !id) {
+    return json({ error: { type: 'expired_login', message: '旧授权会话已失效，请重新发起登录。' } }, 409)
+  }
+  const claim = id ? await pool.claimBuddyPoll(state, id) : undefined
+  if (claim === 'busy') return json({ done: false, message: '正在确认授权，请稍候。' })
+  if (claim === 'expired') {
+    // 查找会话至抢租约之间，另一轮询可能刚提交。
+    const latest = await pool.getLoginSession(state, Date.now()) as { completedUid?: unknown } | undefined
+    if (validBuddyUid(latest?.completedUid)) return receipt(latest.completedUid)
+    return json({ error: { type: 'unknown_state', message: '授权会话不存在或已过期。' } }, 404)
+  }
+  const lease = claim?.lease
+  try {
+    let cred: LoginCredential | undefined
+    try {
+      const uid = realm === 'cn' && validBuddyUid(payload.uid) ? payload.uid : undefined
+      cred = await pollLogin({ chatBase, realm, state, uid })
+    } catch (error) {
+      return json({ error: { message: error instanceof Error ? error.message : String(error), type: 'login_poll_failed' } }, 502)
+    }
+    if (!cred) return json({ done: false, message: '等待授权中' })
+    if (realm === 'cn' ? !validBuddyUid(cred.uid) : !isValidUid(cred.uid)) {
+      return json({ error: { type: 'invalid_uid', message: '上游返回的 UID 含非法字符，已拒绝入库。' } }, 502)
+    }
+    const credential = toProviderCredential(provider, { ...cred, realm })
+    if (realm === 'cn') {
+      if (!id || !lease) return json({ done: false }, 409)
+      const result = await pool.commitBuddyLogin(state, id, lease, credential)
+      if ('type' in result) return loginWarningResponse(result)
+      if (!result.committed) return receipt(result.uid)
+      const summary = await loginResultWithBalance(env, pool, result.uid, credential, Date.now())
+      return json({ ...summary, encrypted: true })
+    }
+    const result = await persistProviderCredential(env, credential, Date.now())
+    await pool.removeLoginSession(state)
+    return json({ ...result, encrypted: true })
+  } finally {
+    if (id && lease) await pool.releaseBuddyPoll(id, lease)
+  }
 }
 
 /** 从会话载荷里安全读数值（缺失/类型不符返回 `undefined`）。 */
@@ -1695,7 +1790,7 @@ async function handle(request: Request, env: Env, ctx: ExecutionContext): Promis
 async function handleInner(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
   if (env && typeof env === 'object') {
     configureDeviceTokenEnv({
-      staticToken: env.DEVICE_TOKEN,
+      staticToken: env.DEVICE_TOKEN ?? '',
       intlEnabled: parseEnabled(env.DEVICE_TOKEN_INTL, false),
       maxAgeSeconds: resolveDeviceTokenMaxAgeSeconds(env),
     })
@@ -1815,7 +1910,10 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
   // ⚠️ 不能落进下面的鉴权分支：那会对一个静态路径返回 401 JSON，让人误以为是密钥问题。
   // 只拦带尾斜杠的子路径；`/panel` 本身在下面 302 到 `/panel/`。
   if (path.startsWith('/panel/')) {
-    return new Response('Not Found', { status: 404, headers: { ...securityHeaders(), 'x-robots-tag': 'noindex, nofollow', 'content-type': 'text/plain; charset=utf-8' } })
+    return new Response('Not Found', {
+      status: 404,
+      headers: { ...securityHeaders(), 'x-robots-tag': 'noindex, nofollow', 'content-type': 'text/plain; charset=utf-8' },
+    })
   }
 
   // ── /favicon.ico：返回站点图标（回落 204） ──
@@ -1968,100 +2066,18 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
 
   // ── 登录：发起（返回授权 URL 给前端/用户） ──
   if (path === '/admin/login/start' && request.method === 'POST') {
-    const body = (await request.json().catch(() => ({}))) as { realm?: string; provider?: string }
-    // ⚠️ 按供应商选登录域：
-    // - `buddy`（国内版）→ `copilot.tencent.com`
-    // - `workbuddy`（国际版）→ `www.workbuddy.ai`
-    // 两家的 `/v2/plugin/auth/state` 协议完全相同，只是域名不同
-    // （实测国际版返回 `https://www.workbuddy.ai/login?platform=CLI&state=...`）。
-    const loginProvider = body.provider ?? DEFAULT_PROVIDER
-    // ⚠️ **realm 由供应商决定，不由客户端决定**。
-    // 国际版账号必须落 `global` 分片，且会话也必须存在同一个分片里，
-    // 否则轮询时找不到会话（轮询按 realm 分片逐个查）。
-    // 面板历史上对所有供应商都传 `realm: 'cn'` —— 一律照收的话，
-    // 国际版账号会被存进 `cn` 分片，表现为「登录成功但账号列表里没有它」。
-    const realm = loginProvider === WORKBUDDY_INTL.id ? 'global' : (body.realm ?? 'cn')
-    const bases = resolveUpstream(env)
-    const chatBase = loginProvider === WORKBUDDY_INTL.id ? WORKBUDDY_INTL.chatBase : bases.chat
-    try {
-      const { state, authUrl } = await startLogin({ chatBase, realm })
-      const pool = env.ACCOUNT_POOL.get(env.ACCOUNT_POOL.idFromName(realm))
-      await pool.saveLoginSession(
-        state,
-        { realm, provider: loginProvider, createdAt: Date.now() },
-        Date.now() + LOGIN_STATE_TTL_MS,
-      )
-      return json({ ok: true, state, authUrl, realm, provider: loginProvider, expiresInMs: LOGIN_STATE_TTL_MS })
-    } catch (error) {
-      return json(
-        { error: { message: error instanceof Error ? error.message : String(error), type: 'login_start_failed' } },
-        502,
-      )
-    }
+    const body = await request.json().catch(() => undefined) as BuddyLoginInput | undefined
+    return startBuddyLogin(env, body ?? {})
   }
 
-  // ── 登录：轮询（用户完成授权后返回凭据并落盘加密） ──
   if (path === '/admin/login/poll' && request.method === 'GET') {
     const state = url.searchParams.get('state')
-    if (state === null || state === '') return json({ error: { message: 'state 必填' } }, 400)
-
-    const now = Date.now()
-    // 会话存在哪个 realm 的分片里：先试 cn，再试 global。
-    // ⚠️ 这是刻意的简化：两个 realm 各查一次比维护一张全局索引表便宜，
-    // 且账号数少（1–3 个）时开销可忽略。
-    for (const realm of ['cn', 'global']) {
-      const pool = env.ACCOUNT_POOL.get(env.ACCOUNT_POOL.idFromName(realm))
-      const session = (await pool.getLoginSession(state, now)) as
-        | { realm: string; provider?: string; createdAt: number }
-        | undefined
-      if (session === undefined) continue
-
-      // ⚠️ 按**会话里记的供应商**选登录域与 realm：
-      // 会话是发起时写下的，比客户端在轮询阶段的任何输入都可信。
-      const providerId = session.provider ?? DEFAULT_PROVIDER
-      const bases = resolveUpstream(env)
-      const chatBase = providerId === WORKBUDDY_INTL.id ? WORKBUDDY_INTL.chatBase : bases.chat
-      const sessionRealm = providerId === WORKBUDDY_INTL.id ? 'global' : session.realm
-
-      let credential
-      try {
-        credential = await pollLogin({ chatBase, realm: sessionRealm, state })
-      } catch (error) {
-        return json(
-          { error: { message: error instanceof Error ? error.message : String(error), type: 'login_poll_failed' } },
-          502,
-        )
-      }
-
-      // 还没完成授权：不是错误，继续轮询
-      if (credential === undefined) return json({ done: false, message: '等待授权中' })
-
-      // 安全边界：uid 会被用作 storage key，必须校验
-      if (!isValidUid(credential.uid)) {
-        return json(
-          { error: { message: '上游返回的 uid 含非法字符，已拒绝入库', type: 'invalid_uid' } },
-          502,
-        )
-      }
-
-      // ⚠️ 落盘走与其它供应商**同一条路**（`persistProviderCredential`）。
-      //
-      // 之前这里直接存 `pollLogin` 的原始结果（`LoginCredential`），
-      // 它**没有 `provider` 与 `extras`** —— 于是：
-      // 1. `buddy.refresh()` 读 `credential.extras['realm']` 会抛 TypeError，
-      //    表现为「登录进来的账号一到期就废」；
-      // 2. 国际版凭据的 `extras.realm` 丢失，账号落不到 `global` 分片。
-      // 转换一次即两个问题同时消掉，且与 `/admin/import` 的落盘形状一致。
-      const providerCredential = toProviderCredential(providerId, { ...credential, realm: sessionRealm })
-      const result = await persistProviderCredential(env, providerCredential, now)
-      // 只有在**落盘成功之后**才清会话 —— 失败时保留，用户可继续轮询重试
-      await pool.removeLoginSession(state)
-
-      // ⚠️ 只回非敏感字段：**绝不回 token**
-      return json({ ...result, encrypted: true })
+    if (!state) return json({ error: { message: 'state 必填' } }, 400)
+    const saved = await findLoginSession(env, state)
+    if (!saved || (saved.payload.kind !== undefined && saved.payload.kind !== 'buddy')) {
+      return json({ error: { message: '授权会话不存在或已过期，请重新发起登录', type: 'unknown_state' } }, 404)
     }
-
-    return json({ error: { message: 'unknown or expired state（请重新发起登录）', type: 'unknown_state' } }, 404)
+    return pollBuddyLogin(env, state, saved)
   }
 
   // ── 删除账号（连带凭据；不可逆，故要求显式确认字段） ──
@@ -2220,6 +2236,8 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
             env,
             pool,
             providerId,
+            account.uid,
+            account.realm,
             credential,
             (c) => provider.balance!(c, AbortSignal.timeout(20_000)),
           )
@@ -2244,7 +2262,7 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
           results.push({ uid: account.uid, provider: providerId, ok: true, credits: b.total })
         } catch (error) {
           const errMsg = error instanceof Error ? error.message : String(error)
-          if (shouldMarkNeedsReloginForRefresh(providerId, error)) {
+          if (providerId !== DEFAULT_PROVIDER && shouldMarkNeedsReloginForRefresh(providerId, error)) {
             await pool
               .markNeedsRelogin(
                 account.uid,
@@ -2282,9 +2300,10 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
     }
     const realm = body.realm ?? 'cn'
     const pool = env.ACCOUNT_POOL.get(env.ACCOUNT_POOL.idFromName(realm))
+    const local = realm === 'cn' && (await pool.getAccount(body.uid))?.provider === 'buddy'
     await pool.removeCredential(body.uid)
     await pool.removeAccount(body.uid)
-    clearDeviceToken({ uid: body.uid })
+    if (local) clearDeviceToken({ uid: body.uid })
     return json({ ok: true, removed: body.uid, realm })
   }
 
@@ -2308,6 +2327,7 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
       authProvider?: string
       channel?: string
     }
+    if (body.provider === 'buddy') return startBuddyLogin(env, body)
     const providerId = body.provider ?? ''
     // ⚠️ 能力声明为 login:false 的家（codearts/trae/lobsterai/minimax 等）不得从 API
     // 发起登录：面板已按 capabilities.login 隐藏入口，但直接调端点仍会走进历史遗留分支，
@@ -3052,28 +3072,7 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
 
     const now = Date.now()
     try {
-      if (saved.payload['kind'] === 'buddy') {
-        // ── 设备码登录（buddy 国内版 / workbuddy 国际版），与 `/admin/login/poll` 同口径 ──
-        const realm = typeof saved.payload['realm'] === 'string' ? saved.payload['realm'] : saved.realm
-        const providerId = typeof saved.payload['provider'] === 'string' ? saved.payload['provider'] : DEFAULT_PROVIDER
-        const chatBase = providerId === WORKBUDDY_INTL.id ? WORKBUDDY_INTL.chatBase : resolveUpstream(env).chat
-        const cred = await pollLogin({ chatBase, realm, state })
-        // 还没完成授权：不是错误，继续轮询
-        if (cred === undefined) return json({ done: false, message: '等待授权中…' })
-        // 安全边界：uid 会被用作 storage key，必须校验
-        if (!isValidUid(cred.uid)) {
-          return json(
-            { error: { message: '上游返回的 uid 含非法字符，已拒绝入库', type: 'invalid_uid' } },
-            502,
-          )
-        }
-        const credential = toProviderCredential(providerId, cred)
-        const result = await persistProviderCredential(env, credential, now)
-        // 只有**落盘成功**后才清会话：失败时保留，让用户能继续轮询重试
-        const bound = env.ACCOUNT_POOL.get(env.ACCOUNT_POOL.idFromName(realm))
-        await bound.removeLoginSession(state)
-        return json(result)
-      }
+      if (saved.payload['kind'] === 'buddy') return pollBuddyLogin(env, state, saved)
       if (saved.payload['kind'] === 'qoder') {
         const { pollQoderLogin, fetchQoderUserNickname } = await import('./providers/qoder.js')
         try {
@@ -3679,7 +3678,9 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
         continue
       }
       try {
-        const status = await fetchCompensationStatus({ uid: account.uid, accessToken }, env)
+        const status = await fetchCompensationStatus({
+          uid: account.uid, accessToken, realm: account.realm === 'global' ? 'global' : 'cn',
+        }, env)
         results.push({
           uid: account.uid,
           nickname: account.nickname,
@@ -3738,7 +3739,8 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
       try {
         // ⚠️ 领之前先查一次：已经领过的**不要**白打上游（一次性写操作尤其要克制），
         // 也避免把「已领取」误报成「领取失败」。
-        const status = await fetchCompensationStatus({ uid: account.uid, accessToken }, env)
+        const billing = { uid: account.uid, accessToken, realm: account.realm === 'global' ? 'global' : 'cn' } as const
+        const status = await fetchCompensationStatus(billing, env)
         if (status === undefined) {
           results.push({ uid: account.uid, ok: false, detail: '查不到补偿状态（上游无此活动或形态已变）' })
           continue
@@ -3751,7 +3753,7 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
           results.push({ uid: account.uid, ok: false, detail: '补偿活动已结束' })
           continue
         }
-        const r = await claimCompensation({ uid: account.uid, accessToken }, env)
+        const r = await claimCompensation(billing, env)
         results.push({
           uid: account.uid,
           nickname: account.nickname,
@@ -3824,11 +3826,13 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
             } catch (err) {
               if (isCheckinAuthFailure(err) && boundIntl.refresh !== undefined && credential.refreshToken !== '') {
                 try {
-                  credential = await refreshWithSingleflight(boundIntl, account.uid, credential, AbortSignal.timeout(20_000))
+                  credential = await refreshWithSingleflight(boundIntl, account.uid, credential, AbortSignal.timeout(20_000), account.realm)
                   await pool.putCredential(account.uid, credential, Date.now()).catch(() => {})
                 } catch (refreshErr) {
                   const msg = refreshErr instanceof Error ? refreshErr.message : String(refreshErr)
-                  if (shouldMarkNeedsReloginForRefresh(providerId, refreshErr)) {
+                  if (providerId === DEFAULT_PROVIDER && isRefreshRevokedError(refreshErr)) {
+                    await recordRevokedCredential(pool, providerId, account.uid, refreshErr, credential)
+                  } else if (shouldMarkNeedsReloginForRefresh(providerId, refreshErr)) {
                     await pool.markNeedsRelogin(
                       account.uid,
                       msg,
@@ -3836,7 +3840,7 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
                       isRefreshRevokedError(refreshErr) ? { nonRenewable: true, refreshRevoked: true } : { nonRenewable: true },
                     ).catch(() => false)
                   } else if ((providerId === DEFAULT_PROVIDER || providerId === 'workbuddy') && isRefreshUnsureError(refreshErr)) {
-                    await pool.noteRefreshTransientFailure?.(account.uid, Date.now(), { kind: 'unsure_refresh', reason: msg })?.catch(() => undefined)
+                    await pool.noteRefreshTransientFailure?.(account.uid, Date.now(), { kind: 'unsure_refresh', reason: msg, version: buddyRefreshVersion(refreshErr) })?.catch(() => undefined)
                   }
                   throw refreshErr
                 }
@@ -3936,9 +3940,11 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
         continue
       }
       const bound = providerId === DEFAULT_PROVIDER ? bindBuddy(env) : provider
-      const beforeExtras = snapshotCredentialExtras(credential)
+      let beforeExtras = snapshotCredentialExtras(credential)
+      let checkinVersion: string | null | undefined = null
       const checkinStartedAt = Date.now()
       try {
+        checkinVersion = await checkinCredentialVersion(pool, providerId, account.uid, credential)
         let r: Awaited<ReturnType<NonNullable<Provider['checkin']>>>
         try {
           r = await bound.checkin!(credential, AbortSignal.timeout(30_000))
@@ -3946,10 +3952,16 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
           // 与 cron 同口径：凭据刚好过期时 401/403（含 UpstreamError 与 Raccoon 业务码）自动续期后重签一次
           if (isCheckinAuthFailure(err) && bound.refresh !== undefined && credential.refreshToken !== '') {
             try {
-              credential = await refreshWithSingleflight(bound, account.uid, credential, AbortSignal.timeout(20_000))
-              await pool.putCredential(account.uid, credential, Date.now()).catch(() => {})
+              checkinVersion = null
+              const fresh = await refreshWithSingleflight(bound, account.uid, credential, AbortSignal.timeout(20_000), account.realm)
+              await pool.putCredential(account.uid, fresh, Date.now())
+              credential = fresh
+              beforeExtras = snapshotCredentialExtras(fresh)
+              checkinVersion = await checkinCredentialVersion(pool, providerId, account.uid, fresh)
             } catch (refreshErr) {
-              if (shouldMarkNeedsReloginForRefresh(providerId, refreshErr)) {
+              if (providerId === DEFAULT_PROVIDER && isRefreshRevokedError(refreshErr)) {
+                await recordRevokedCredential(pool, providerId, account.uid, refreshErr, credential)
+              } else if (shouldMarkNeedsReloginForRefresh(providerId, refreshErr)) {
                 const msg = refreshErr instanceof Error ? refreshErr.message : String(refreshErr)
                 await pool.markNeedsRelogin(
                   account.uid,
@@ -4017,8 +4029,8 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
           ok: false, detail: errMsg,
         })
       } finally {
-        if (snapshotCredentialExtras(credential) !== beforeExtras) {
-          await syncCredentialExtras(pool, account.uid, credential, Date.now())
+        if (checkinVersion !== null && snapshotCredentialExtras(credential) !== beforeExtras) {
+          await syncCredentialExtras(pool, account.uid, credential, Date.now(), checkinVersion)
         }
       }
     }
@@ -4310,10 +4322,50 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
 
   // ── 国内版 Buddy 设备令牌（X-Device-Token）管理与脱敏状态（仅限主密钥 Bearer 鉴权） ──
   // 推送的令牌仅驻留内存、永不落盘，GET 接口绝不回显令牌正文。
-  if (path === '/admin/device-token' && request.method === 'GET') {
-    return json({ ok: true, status: getDeviceTokenStatus() })
+  if (path === '/admin/device-token/refresh' && request.method === 'POST') {
+    const res = await triggerDeviceTokenRefresh()
+    return json({ ok: true, refreshed: res.refreshed, status: res.status })
   }
-  if (path === '/admin/device-token' && request.method === 'PUT') {
+  const acctDtMatch = /^\/admin\/accounts\/([^/]+)\/device-token$/.exec(path)
+  if (path === '/admin/device-token' || acctDtMatch) {
+    const encodedUid = acctDtMatch?.[1]
+    let uid: string | undefined
+    if (encodedUid !== undefined) {
+      try {
+        uid = decodeURIComponent(encodedUid)
+      } catch {
+        return json({ error: { message: 'uid 编码非法' } }, 400)
+      }
+      if ((url.searchParams.get('realm') ?? 'cn') !== 'cn') return json({ error: { message: '仅支持国内版' } }, 400)
+      if (/^(?:work)?buddy:/.test(uid)) {
+        // 历史国内版别名与现行国际版存储键同形，仅在能确认国内版归属时折叠。
+        const bare = normalizeBuddyUid(uid)
+        if (!validBuddyUid(bare) || uid !== uid.trim()) {
+          return json({ error: { message: '国内版账号标识或分片非法' } }, 400)
+        }
+        const cn = env.ACCOUNT_POOL.get(env.ACCOUNT_POOL.idFromName('cn'))
+        const intl = env.ACCOUNT_POOL.get(env.ACCOUNT_POOL.idFromName('global'))
+        const keys = [bare, 'buddy:' + bare, 'workbuddy:' + bare]
+        const lookup = (pool: typeof cn) => Promise.all(keys.map(key => pool.getAccount(key)))
+        const [local, foreign] = await Promise.all([lookup(cn), lookup(intl)])
+        const owners = local.filter(Boolean)
+        if (foreign.some(Boolean) || owners.length !== 1 || owners[0]?.provider !== 'buddy' || owners[0].realm !== 'cn') {
+          return json({ error: { message: '无法确认历史标识对应的国内版账号，请使用国内版原始 UID。' } }, 400)
+        }
+        uid = bare
+      }
+      if (!validBuddyUid(uid)) return json({ error: { message: 'uid 非法' } }, 400)
+    }
+    const statusResponse = () => json({ ok: true, status: getDeviceTokenStatus(Date.now(), uid) })
+    if (request.method === 'GET') return statusResponse()
+    if (request.method === 'DELETE') {
+      const all = !uid && ['1', 'true'].includes(url.searchParams.get('all') ?? '')
+      clearDeviceToken({ uid, all })
+      return statusResponse()
+    }
+    if (request.method !== 'PUT') {
+      return json({ error: { message: '该路径不支持此操作。' } }, 405, { allow: 'GET, PUT, DELETE' })
+    }
     let body: Record<string, unknown>
     try {
       body = (await readJsonCapped(request, 128 * 1024)) as Record<string, unknown>
@@ -4323,56 +4375,12 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
       }
       return json({ error: { message: '请求体必须是合法 JSON' } }, 400)
     }
-    const rawTtl = body?.ttl_seconds
-    const ttlSeconds = rawTtl === undefined ? 0 : Number(rawTtl)
-    const saved = pushDeviceToken(body?.token, { ttlSeconds, source: 'push' })
-    if (!saved.ok) {
-      return json({ error: { message: saved.error } }, 400)
-    }
-    return json({ ok: true, status: getDeviceTokenStatus() })
-  }
-  if (path === '/admin/device-token' && request.method === 'DELETE') {
-    const all = url.searchParams.get('all') === '1' || url.searchParams.get('all') === 'true'
-    clearDeviceToken({ all })
-    return json({ ok: true, status: getDeviceTokenStatus() })
-  }
-  if (path === '/admin/device-token/refresh' && request.method === 'POST') {
-    const res = await triggerDeviceTokenRefresh()
-    return json({ ok: true, refreshed: res.refreshed, status: res.status })
-  }
-  const acctDtMatch = /^\/admin\/accounts\/([^/]+)\/device-token$/.exec(path)
-  if (acctDtMatch) {
-    let targetUid = ''
-    try {
-      targetUid = decodeURIComponent(acctDtMatch[1] ?? '').trim()
-    } catch {
-      return json({ error: { message: 'uid 编码非法' } }, 400)
-    }
-    if (!targetUid || !isValidUid(targetUid)) {
-      return json({ error: { message: 'uid 非法' } }, 400)
-    }
-    if (request.method === 'PUT') {
-      let body: Record<string, unknown>
-      try {
-        body = (await readJsonCapped(request, 128 * 1024)) as Record<string, unknown>
-      } catch (err) {
-        if (err instanceof BodyTooLargeError) {
-          return json({ error: { message: '请求体过大（上限 128 KiB）' } }, 413)
-        }
-        return json({ error: { message: '请求体必须是合法 JSON' } }, 400)
-      }
-      const rawTtl = body?.ttl_seconds
-      const ttlSeconds = rawTtl === undefined ? 0 : Number(rawTtl)
-      const saved = pushDeviceToken(body?.token, { uid: targetUid, ttlSeconds, source: 'push' })
-      if (!saved.ok) {
-        return json({ error: { message: saved.error } }, 400)
-      }
-      return json({ ok: true, status: getDeviceTokenStatus() })
-    }
-    if (request.method === 'DELETE') {
-      clearDeviceToken({ uid: targetUid })
-      return json({ ok: true, status: getDeviceTokenStatus() })
-    }
+    const saved = pushDeviceToken(body?.token, {
+      uid, source: 'push', ttlSeconds: deviceTtlSeconds(body),
+      platform: body?.platform ?? request.headers.get('X-Device-Platform'),
+    })
+    if (!saved.ok) return json({ error: { message: saved.error } }, 400)
+    return statusResponse()
   }
 
   // ── 系统自带更新管理（仅限主密钥 Bearer 鉴权，子密钥已被上方鉴权拦截） ──
@@ -4453,7 +4461,11 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
     return json({ ok: true, config })
   }
   if (path === '/admin/config/safety' && request.method === 'POST') {
-    const body = (await request.json().catch(() => ({}))) as Record<string, unknown>
+    const body = await request.json().catch(() => null) as Record<string, unknown> | null
+    if (!body || typeof body !== 'object' || Array.isArray(body)) return jsonError(400, '配置必须是 JSON 对象', 'invalid_config')
+    if (body.limitChat !== undefined && typeof body.limitChat !== 'boolean') {
+      return jsonError(400, 'limitChat 必须是布尔值。', 'invalid_config')
+    }
     const cnPool = env.ACCOUNT_POOL.get(env.ACCOUNT_POOL.idFromName('cn'))
     const config = await cnPool.setSafetyConfig(body)
     const globalPool = env.ACCOUNT_POOL.get(env.ACCOUNT_POOL.idFromName('global'))
@@ -5334,7 +5346,7 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
         const claimed = tasks.filter((t) => t.claimed)
         const sumCredit = (list: typeof tasks): number => list.reduce((acc, t) => acc + t.credit, 0)
         const checkin = realm === 'cn'
-          ? await checkinActivity({ uid: a.uid, accessToken: credential.accessToken }, env).catch(() => undefined)
+          ? await checkinActivity({ uid: a.uid, accessToken: credential.accessToken, realm }, env).catch(() => undefined)
           : undefined
         out.push({
           uid: a.uid,
@@ -5735,14 +5747,28 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
       // ⚠️ 存储 key 加供应商前缀。
       // 不同供应商的 uid 空间互相独立，可能出现同 uid 不同家的情况；
       // 不加前缀会互相覆盖凭据（表现为「导入 B 家后 A 家坏了」）。
-      const storageUid = providerId === DEFAULT_PROVIDER ? credential.uid : `${providerId}:${credential.uid}`
+      const legacy = realmOf === 'cn' && providerId === WORKBUDDY_INTL.id
+      const storageUid = providerId === DEFAULT_PROVIDER || (legacy && credential.uid.startsWith('workbuddy:'))
+        ? credential.uid : `${providerId}:${credential.uid}`
 
       const pool = env.ACCOUNT_POOL.get(env.ACCOUNT_POOL.idFromName(realmOf))
       try {
-        await pool.createAccount(
+        if (legacy) {
+          const domain = credential.extras.domain
+          if (domain?.includes('workbuddy.ai')) throw new Error('国际版域名与国内分片冲突')
+          // 两侧已有同键账号时，无域名的旧声明不能用来覆盖任一侧。
+          if (!domain && await pool.getAccount(storageUid) &&
+              await env.ACCOUNT_POOL.get(env.ACCOUNT_POOL.idFromName('global')).getAccount(storageUid)) {
+            throw new Error('跨分片同名账号请显式声明 buddy 或提供国内域名')
+          }
+          credential.provider = providerId = DEFAULT_PROVIDER
+        }
+        if (providerId === 'buddy' && realmOf !== 'cn') throw new Error('国内版凭据分片错误')
+        const account = await pool.createAccount(
           { uid: storageUid, nickname: credential.nickname, realm: realmOf, provider: providerId },
           now,
         )
+        if (account.provider !== providerId) throw new Error('账号已属于其他供应商，拒绝覆盖凭据')
         await pool.revive(storageUid, now)
         await pool.putCredential(storageUid, credential, now)
       } catch (error) {
@@ -5882,7 +5908,10 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
       realm?: unknown
     }
     const explicitRealm = typeof body.realm === 'string' && body.realm !== '' ? body.realm : undefined
-    const onlyUid = typeof body.uid === 'string' && body.uid !== '' ? body.uid : undefined
+    if (body.uid !== undefined && (typeof body.uid !== 'string' || !body.uid.trim() || body.uid !== body.uid.trim())) {
+      return jsonError(400, '探测账号 UID 非法', 'invalid_request')
+    }
+    const onlyUid = body.uid
     const wantedModel = typeof body.model === 'string' && body.model !== '' ? body.model : undefined
 
     /**
@@ -5910,18 +5939,20 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
      * 这与本文件既有的 `otherRealm = realm === 'cn' ? 'global' : 'cn'` 模式一致
      *（见 `src/index.ts:440` 附近的同类处理）。
      */
+    if (explicitRealm && explicitRealm !== 'cn' && explicitRealm !== 'global') return jsonError(400, '分片非法', 'invalid_request')
     let realm = explicitRealm ?? 'cn'
     let stub = env.ACCOUNT_POOL.get(env.ACCOUNT_POOL.idFromName(realm))
     const now = Date.now()
     let all = await stub.listAccounts(realm, now)
     let targets = onlyUid === undefined ? all : all.filter((a) => a.uid === onlyUid)
 
-    if (onlyUid !== undefined && targets.length === 0 && explicitRealm === undefined) {
+    if (onlyUid !== undefined && explicitRealm === undefined) {
       const other = realm === 'cn' ? 'global' : 'cn'
       const otherStub = env.ACCOUNT_POOL.get(env.ACCOUNT_POOL.idFromName(other))
       const otherAll = await otherStub.listAccounts(other, now)
       const otherTargets = otherAll.filter((a) => a.uid === onlyUid)
       if (otherTargets.length > 0) {
+        if (targets.length) return jsonError(400, '两个分片存在同名账号，请指定 realm', 'invalid_request')
         realm = other
         stub = otherStub
         all = otherAll
@@ -5962,7 +5993,7 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
     const results: Array<Record<string, unknown>> = []
     for (const acct of targets) {
       const providerId = acct.provider ?? DEFAULT_PROVIDER
-      const model = wantedModel ?? `${providerId}/auto`
+      const model = wantedModel?.includes('/') ? wantedModel : `${providerId}/${wantedModel ?? 'auto'}`
       const stateBefore = diagnoseAccount(acct, Date.now())
       const startedAt = Date.now()
 
@@ -5970,7 +6001,7 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
       // 用内部 Request 走真实网关链路，等价于一次真实调用但拿到结构化结果。
       const probeReq = new Request('https://internal/v1/chat/completions', {
         method: 'POST',
-        headers: { 'content-type': 'application/json', authorization: `Bearer ${env.API_KEY ?? ''}` },
+        headers: { 'content-type': 'application/json', 'x-flr-account': acct.uid },
         // ⚠️ 超时：见上方 `PROBE_TIMEOUT_MS` 的说明。缺了它，串行探测最坏 N×60 秒。
         signal: AbortSignal.timeout(PROBE_TIMEOUT_MS),
         body: JSON.stringify({
@@ -5991,7 +6022,7 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
       let detail = ''
       let verdict = 'healthy'
       try {
-        const gatewayResult = await handleChatCompletions(probeReq, env, realm, ctx)
+        const gatewayResult = await handleChatCompletions(probeReq, env, realm, ctx, 1, { providerId, single: !!onlyUid })
         if (gatewayResult.response.ok) {
           ok = true
         } else {
@@ -7423,7 +7454,7 @@ async function runWithModelFallback(input: {
   realm: string
   ctx?: ExecutionContext
   allowedModels?: string[]
-  call: (req: Request) => Promise<{ response: Response }>
+  call: (req: Request) => Promise<GatewayResult>
 }): Promise<Response> {
   const { request, env, realm, allowedModels, call } = input
   let fallbackCfg: { enabled: boolean; map: Record<string, string[]> } | undefined
@@ -7454,8 +7485,9 @@ async function runWithModelFallback(input: {
   }
 
   let hops = 0
-  let lastRes = (await call(currentReq)).response
-  while (!lastRes.ok && [429, 502, 503].includes(lastRes.status) && parsedBody !== undefined && currentModel !== '') {
+  let result = await call(currentReq)
+  let lastRes = result.response
+  while (!result.buddyLimitUntil && !lastRes.ok && [429, 502, 503].includes(lastRes.status) && parsedBody !== undefined && currentModel !== '') {
     const errPreview = await lastRes.clone().text().catch(() => '')
     // 仅对模型限流（6004 / 14003 / rate_limit / 整池冷却）触发降级，绝不对参数错/鉴权错/余额不足降级
     const isRateOrCool = /6004|14003|rate_limit|cooling|cooldown|no_available_account|全部不可用|限流|冷却/i.test(errPreview)
@@ -7484,7 +7516,8 @@ async function runWithModelFallback(input: {
       body: nextBody,
       signal: request.signal,
     })
-    lastRes = (await call(currentReq)).response
+    result = await call(currentReq)
+    lastRes = result.response
   }
 
   if (lastRes.ok && currentModel !== '' && currentModel !== origModel) {
@@ -7867,9 +7900,10 @@ export async function refreshExpiringCredentials(
 
   // 同站点短窗门控（防短时间重复触发整批保活）+ 单次保活上限截断，超出的顺延下轮自然消化
   const selectedKeepalive: RefreshTask[] = []
+  let buddyKeepaliveFull = false
   let deferred = 0
   for (const task of keepaliveQueue) {
-    if (selectedKeepalive.length >= maxKeepalive) {
+    if (selectedKeepalive.length >= maxKeepalive || (task.providerId === DEFAULT_PROVIDER && buddyKeepaliveFull)) {
       deferred += 1
       continue
     }
@@ -7880,6 +7914,8 @@ export async function refreshExpiringCredentials(
         continue
       }
     }
+    // 保守模式每轮只处理最久没有续期的一个国内版账号，临期凭据仍走紧急队列。
+    if (task.providerId === DEFAULT_PROVIDER) buddyKeepaliveFull = await task.pool.buddyConservativeMode?.() === true
     selectedKeepalive.push(task)
   }
 
@@ -7917,7 +7953,7 @@ export async function refreshExpiringCredentials(
       continue
     }
 
-    if (i > 0) {
+    if (summary.executedUids.length > 0) {
       const waitMs =
         task.tier === 'keepalive'
           ? Math.max(
@@ -7928,6 +7964,11 @@ export async function refreshExpiringCredentials(
       if (waitMs > 0) {
         summary.waitsMs.push(waitMs)
         await doSleep(waitMs)
+        if (providerId === DEFAULT_PROVIDER && await pool.buddyPausedUntil?.()) {
+          circuitOpenByShardProvider.set(circuitKey, true)
+          summary.skippedBackoff += 1
+          continue
+        }
       }
     }
 
@@ -7935,7 +7976,7 @@ export async function refreshExpiringCredentials(
     if (task.tier === 'keepalive') touchedKeepaliveSites.add(providerId)
 
     try {
-      const fresh = await refreshWithSingleflight(provider, account.uid, credential, AbortSignal.timeout(30_000))
+      const fresh = await refreshWithSingleflight(provider, account.uid, credential, AbortSignal.timeout(30_000), account.realm)
       await pool.putCredential(account.uid, fresh, Date.now())
       summary.refreshed += 1
       console.log(
@@ -7948,16 +7989,13 @@ export async function refreshExpiringCredentials(
       if (providerId === 'codearts' && isCodeArtsNeedsReloginError(error)) {
         await pool.markNeedsRelogin(account.uid, message, now, { nonRenewable: true }).catch(() => false)
       } else if (isRefreshRevokedError(error)) {
-        const circuitRes = await noteSessionDeadBeforeRelogin(pool, providerId, account.uid, Date.now())
-        await pool
-          .markNeedsRelogin(account.uid, message, now, { nonRenewable: true, refreshRevoked: true })
-          .catch(() => false)
+        const circuitRes = await recordRevokedCredential(pool, providerId, account.uid, error, credential)
         if (circuitRes?.active) {
           circuitOpenByShardProvider.set(circuitKey, true)
         }
       } else if ((providerId === DEFAULT_PROVIDER || providerId === 'workbuddy') && isRefreshUnsureError(error)) {
         await pool
-          .noteRefreshTransientFailure?.(account.uid, Date.now(), { kind: 'unsure_refresh', reason: message })
+          .noteRefreshTransientFailure?.(account.uid, Date.now(), { kind: 'unsure_refresh', reason: message, version: buddyRefreshVersion(error) })
           ?.catch(() => undefined)
       }
       // 🔴 同时写进面板日志（否则用户只能去 `docker logs` 里找）。
@@ -8025,8 +8063,9 @@ export async function checkWarmBalanceEligibility(
 ): Promise<WarmBalanceCandidate | undefined> {
   if (account.disabled || account.needsRelogin === true) return undefined
   const providerId = account.provider ?? DEFAULT_PROVIDER
+  if (providerId === 'buddy' && await pool.buddyPausedUntil?.()) return undefined
   const template = findProvider(providerId)
-  const provider = providerId === DEFAULT_PROVIDER ? bindBuddy(env) : template
+  const provider = providerId === DEFAULT_PROVIDER ? bindBuddy(env, { forRetry: true }) : template
   if (provider === undefined || provider.balance === undefined) return undefined
 
   let credential: ProviderCredential | undefined
@@ -8068,7 +8107,7 @@ async function refreshAccountBalances(env: Env, now: number): Promise<void> {
       }
       const providerId = account.provider ?? DEFAULT_PROVIDER
       const template = findProvider(providerId)
-      const provider = providerId === DEFAULT_PROVIDER ? bindBuddy(env) : template
+      const provider = providerId === DEFAULT_PROVIDER ? bindBuddy(env, { forRetry: true }) : template
       if (provider?.balance === undefined) {
         skipped += 1
         continue
@@ -8103,8 +8142,17 @@ async function refreshAccountBalances(env: Env, now: number): Promise<void> {
     Array.from({ length: workerCount }, async () => {
       while (nextIdx < queues.length) {
         const list = queues[nextIdx++]!
+        const first = list[0]
+        if (list.length > 1 && first?.providerId === DEFAULT_PROVIDER && await first.pool.buddyConservativeMode?.()) {
+          // 优先补最久未采样的余额。其他账号留待下轮，避免启动一批无需等待的后台请求。
+          const sampledAt = (c: WarmBalanceCandidate) => c.account.samples.at(-1)?.at ?? 0
+          list.sort((a, b) => sampledAt(a) - sampledAt(b))
+          skipped += list.length - 1
+          list.length = 1
+        }
         for (const candidate of list) {
-          if (Date.now() - startedAt >= SOFT_BUDGET_MS) {
+          if (Date.now() - startedAt >= SOFT_BUDGET_MS ||
+              (candidate.providerId === 'buddy' && await candidate.pool.buddyPausedUntil?.())) {
             skipped += 1
             continue
           }
@@ -8143,7 +8191,7 @@ export async function executeAccountBalanceRefresh(
       : t
   }
 
-  let refreshedInBalance = false
+  let balanceRetryStartedAt: number | undefined
   const isWbFamily = providerId === DEFAULT_PROVIDER || providerId === 'workbuddy'
   try {
     let b: Awaited<ReturnType<typeof provider.balance>>
@@ -8165,6 +8213,7 @@ export async function executeAccountBalanceRefresh(
           : /auth_error|unauthor|forbidden|invalid.?token|token.?expir|expired|200003|200009|登录态已失效|凭证已失效|APIG\.0602|APIG\.0301|\b401\b|\b403\b/i.test(
               message,
             )
+      if (providerId === DEFAULT_PROVIDER && confirmedBuddyFailure(error)) throw error
       if (!isAuth || provider.refresh === undefined) throw error
       if (isWbFamily && typeof account.refreshBackoffUntil === 'number' && account.refreshBackoffUntil > now) {
         throw error
@@ -8175,13 +8224,14 @@ export async function executeAccountBalanceRefresh(
         account.uid,
         credential,
         options.signal === undefined ? AbortSignal.timeout(30_000) : makeSignal(30_000),
+        account.realm,
       )
       await pool.putCredential(account.uid, fresh, now)
-      refreshedInBalance = true
       console.log(`[${tag}] ${providerId} ${account.uid} 续期成功，重试余额查询`)
       credential = fresh
       const beforeFreshExtras = snapshotCredentialExtras(fresh)
       try {
+        balanceRetryStartedAt = Date.now()
         b = await provider.balance(fresh, makeSignal(20_000))
       } finally {
         if (snapshotCredentialExtras(fresh) !== beforeFreshExtras) {
@@ -8190,6 +8240,11 @@ export async function executeAccountBalanceRefresh(
       }
     }
 
+    if (balanceRetryStartedAt !== undefined && providerId === DEFAULT_PROVIDER) {
+      const version = await buddyRequestVersion(pool, providerId, account.uid, credential)
+      if (version === null) return { ok: false, error: '账号已更新，已忽略旧版本的余额响应。' }
+      await pool.noteBuddyRefreshSuccess?.(account.uid, Date.now(), version, balanceRetryStartedAt)
+    }
     await pool.noteAuthSuccess(account.uid).catch(() => undefined)
     const paid = extractPaidStatusFromSummary(b) ?? extractPaidStatusFromSummary(credential)
     await pool.updateBalance(account.uid, now, {
@@ -8217,16 +8272,14 @@ export async function executeAccountBalanceRefresh(
     if (providerId === 'codearts' && isCodeArtsNeedsReloginError(error)) {
       await pool.markNeedsRelogin(account.uid, message, now, { nonRenewable: true }).catch(() => false)
     } else if (isRefreshRevokedError(error)) {
-      // refresh token 明确被吊销（invalid_grant / revoked）：先计入 12153 止损熔断，再标记需重登 + 不可续期，
-      // 阻止后续整点 cron 继续无效撞墙刷 401/12153 风控日志。
-      await noteSessionDeadBeforeRelogin(pool, providerId, account.uid, Date.now())
-      await pool
-        .markNeedsRelogin(account.uid, message, now, { nonRenewable: true, refreshRevoked: true })
-        .catch(() => false)
+      await recordRevokedCredential(pool, providerId, account.uid, error, credential)
     } else if (isWbFamily && isRefreshUnsureError(error)) {
       // WorkBuddy 非吊销 12153/瞬时拒收：走 1/2/4/8/16 分钟指数退避，连续多次才标待重登
       await pool
-        .noteRefreshTransientFailure?.(account.uid, now, { kind: 'unsure_refresh', reason: message })
+        .noteRefreshTransientFailure?.(account.uid, now, {
+          kind: 'unsure_refresh', reason: message,
+          version: buddyRefreshVersion(error) ?? await buddyRequestVersion(pool, providerId, account.uid, credential),
+        })
         ?.catch(() => undefined)
     } else {
       const isAuth =
@@ -8236,10 +8289,12 @@ export async function executeAccountBalanceRefresh(
               message,
             )
       if (isAuth && provider.refresh !== undefined) {
-        if (isWbFamily && refreshedInBalance) {
+        if (isWbFamily && balanceRetryStartedAt !== undefined) {
           // 刚续期成功后紧接着的余额查询偶发 401（对齐 Magpie 0.2.90）：走 1/2/4/8/16 分钟退避，不立即停用
           await pool
-            .noteRefreshTransientFailure?.(account.uid, now, { kind: 'post_refresh_401', reason: message })
+            .noteRefreshTransientFailure?.(account.uid, now, {
+              kind: 'post_refresh_401', reason: message, version: await buddyRequestVersion(pool, providerId, account.uid, credential),
+            })
             ?.catch(() => undefined)
         } else {
           const verdict = await pool
@@ -8554,7 +8609,8 @@ export async function runScheduledProviderCheckins(
           if (credential === undefined) continue
 
           try {
-            const beforeCheckinExtras = snapshotCredentialExtras(credential)
+            let beforeCheckinExtras = snapshotCredentialExtras(credential)
+            let checkinVersion: string | null | undefined = await checkinCredentialVersion(pool, providerId, account.uid, credential)
             const checkinStartedAt = Date.now()
             let result: Awaited<ReturnType<NonNullable<Provider['checkin']>>>
             try {
@@ -8562,23 +8618,23 @@ export async function runScheduledProviderCheckins(
             } catch (err) {
               if (isCheckinAuthFailure(err) && provider.refresh !== undefined && credential.refreshToken !== '') {
                 try {
-                  credential = await refreshWithSingleflight(provider, account.uid, credential, AbortSignal.timeout(20_000))
-                  await pool.putCredential(account.uid, credential, Date.now()).catch(() => {})
+                  checkinVersion = null
+                  const fresh = await refreshWithSingleflight(provider, account.uid, credential, AbortSignal.timeout(20_000), account.realm)
+                  await pool.putCredential(account.uid, fresh, Date.now())
+                  credential = fresh
+                  beforeCheckinExtras = snapshotCredentialExtras(fresh)
+                  checkinVersion = await checkinCredentialVersion(pool, providerId, account.uid, fresh)
                 } catch (refreshErr) {
                   const msg = refreshErr instanceof Error ? refreshErr.message : String(refreshErr)
                   if (shouldMarkNeedsReloginForRefresh(providerId, refreshErr)) {
                     if (isRefreshRevokedError(refreshErr)) {
-                      const circuitRes = await noteSessionDeadBeforeRelogin(pool, providerId, account.uid, Date.now())
+                      const circuitRes = await recordRevokedCredential(pool, providerId, account.uid, refreshErr, credential)
                       if (circuitRes?.active) queueCircuitTripped = true
+                    } else {
+                      await pool.markNeedsRelogin(account.uid, msg, Date.now(), { nonRenewable: true })
                     }
-                    await pool.markNeedsRelogin(
-                      account.uid,
-                      msg,
-                      Date.now(),
-                      isRefreshRevokedError(refreshErr) ? { nonRenewable: true, refreshRevoked: true } : { nonRenewable: true },
-                    ).catch(() => false)
                   } else if ((providerId === DEFAULT_PROVIDER || providerId === 'workbuddy') && isRefreshUnsureError(refreshErr)) {
-                    await pool.noteRefreshTransientFailure?.(account.uid, Date.now(), { kind: 'unsure_refresh', reason: msg })?.catch(() => undefined)
+                    await pool.noteRefreshTransientFailure?.(account.uid, Date.now(), { kind: 'unsure_refresh', reason: msg, version: buddyRefreshVersion(refreshErr) })?.catch(() => undefined)
                   }
                   throw refreshErr
                 }
@@ -8587,8 +8643,8 @@ export async function runScheduledProviderCheckins(
                 throw err
               }
             } finally {
-              if (snapshotCredentialExtras(credential) !== beforeCheckinExtras) {
-                await syncCredentialExtras(pool, account.uid, credential, Date.now())
+              if (checkinVersion !== null && snapshotCredentialExtras(credential) !== beforeCheckinExtras) {
+                await syncCredentialExtras(pool, account.uid, credential, Date.now(), checkinVersion)
               }
             }
 

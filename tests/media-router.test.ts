@@ -396,6 +396,12 @@ test('🔴 HTTP Handlers：直调图像/视频/3D/搜索/抓取全链路记录 a
   const origFetch = globalThis.fetch
   globalThis.fetch = async (input, init) => {
     const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+    if (url === 'https://a.myqcloud.com/1.png') {
+      return new Response(new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), {
+        status: 200,
+        headers: { 'content-type': 'image/png' },
+      })
+    }
     if (url.endsWith('/v2/images/generations') || url.endsWith('/v2/images/edits')) {
       return new Response(
         JSON.stringify({

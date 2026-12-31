@@ -389,7 +389,7 @@ async function mediaCall<T = unknown>(
       httpStatus: res.httpStatus,
       code: c.code,
       message: `${path} 失败（${c.kind}）：${c.msg || res.raw.slice(0, 200)}`,
-      detail: res.raw.slice(0, 600),
+      detail: res.raw.slice(0, 600), raw: res.raw,
     })
   }
 
@@ -405,7 +405,7 @@ async function mediaCall<T = unknown>(
       httpStatus: res.httpStatus,
       code: c.code ?? (typeof code === 'number' ? code : undefined),
       message: `${path} 业务码 ${String(code)}：${msg}`,
-      detail: res.raw.slice(0, 600),
+      detail: res.raw.slice(0, 600), raw: res.raw,
     })
   }
 
@@ -541,7 +541,7 @@ function buildImageBody(
   return body
 }
 
-function parseImageItems(raw: unknown): GeneratedImageItem[] {
+function parseImageItems(raw: unknown, fallbackSize?: string): GeneratedImageItem[] {
   const images: GeneratedImageItem[] = []
   if (!Array.isArray(raw)) return images
   for (const item of raw) {
@@ -550,10 +550,13 @@ function parseImageItems(raw: unknown): GeneratedImageItem[] {
     const url = typeof rec.url === 'string' ? rec.url : ''
     const b64 = typeof rec.b64_json === 'string' ? rec.b64_json : ''
     if (url === '' && b64 === '') continue
+    const size = typeof rec.size === 'string' && rec.size.trim() !== ''
+      ? rec.size
+      : fallbackSize
     images.push({
       url,
       ...(b64 !== '' ? { b64_json: b64 } : {}),
-      ...(typeof rec.size === 'string' ? { size: rec.size } : {}),
+      ...(size !== undefined && size !== '' ? { size } : {}),
       ...(typeof rec.revised_prompt === 'string' ? { revised_prompt: rec.revised_prompt } : {}),
     })
   }
@@ -582,22 +585,290 @@ export async function generateImage(
 
   return {
     created: typeof data.created === 'number' ? data.created : Math.floor(Date.now() / 1000),
-    images: parseImageItems(data.data),
+    images: parseImageItems(data.data, typeof body.size === 'string' ? body.size : undefined),
     credit: creditFromImageData(data, credit),
   }
 }
 
-/** 改图（`POST /v2/images/edits`）。`image` 传公网 URL 或 `data:` URL。 */
+/** 改图输入图单张字节上限（10 MiB）与单请求总解码字节上限（20 MiB，防 Workers 128 MiB OOM）。 */
+export const EDIT_MAX_IMAGE_BYTES = 10 * 1024 * 1024
+export const EDIT_MAX_TOTAL_IMAGE_BYTES = 20 * 1024 * 1024
+
+/** 识别常见本机文件路径（Windows 盘符、POSIX 绝对路径、家目录、file://）。 */
+export function looksLikeLocalImagePath(raw: string): boolean {
+  const s = raw.trim()
+  return /^(?:[a-zA-Z]:[\\/]|\\\\|\/|~\/|file:\/\/)/i.test(s)
+}
+
+export const TRUSTED_COS_SUFFIXES = ['.myqcloud.com', '.tencentcos.cn'] as const
+
+/** 校验 URL 是否属于受信任的腾讯云 COS 产物域名（仅允许 https 默认 443 端口、无 userinfo）。 */
+export function isTrustedCosHttpsUrl(rawOrParsed: string | URL): boolean {
+  try {
+    const parsed = typeof rawOrParsed === 'string' ? new URL(rawOrParsed) : rawOrParsed
+    if (parsed.protocol !== 'https:' || parsed.username !== '' || parsed.password !== '') return false
+    if (parsed.port !== '' && parsed.port !== '443') return false
+    const host = parsed.hostname.toLowerCase()
+    return host !== '' && TRUSTED_COS_SUFFIXES.some((suffix) => host.endsWith(suffix))
+  } catch {
+    return false
+  }
+}
+
+export function estimateBase64DecodedBytes(b64: string): number {
+  const clean = b64.replace(/\s+/g, '')
+  const pad = clean.endsWith('==') ? 2 : clean.endsWith('=') ? 1 : 0
+  return Math.max(0, Math.floor((clean.length * 3) / 4) - pad)
+}
+
+/** 严格解码 base64（可选剥离空白）为字节数组，拒绝非法字符。 */
+export function decodeBase64Strict(raw: string): Uint8Array | undefined {
+  const clean = raw.replace(/\s+/g, '')
+  if (clean === '' || clean.length % 4 !== 0 || !/^[A-Za-z0-9+/]*={0,2}$/.test(clean)) {
+    return undefined
+  }
+  let bin: string
+  try {
+    bin = atob(clean)
+  } catch {
+    return undefined
+  }
+  const out = new Uint8Array(bin.length)
+  for (let i = 0; i < bin.length; i += 1) {
+    out[i] = bin.charCodeAt(i)
+  }
+  return out
+}
+
+/** 校验并归一化内联图片 base64（供 MCP `return_image: true` 复用，防超限/错标 MIME/非 canonical）。 */
+export function normalizeInlineImageBase64(
+  raw: string,
+  maxBytes: number,
+  allowedMimes: ReadonlySet<string>,
+): { data: string; mimeType: string } | undefined {
+  let payload = raw.trim()
+  if (/^data:/i.test(payload)) {
+    const comma = payload.indexOf(',')
+    if (comma === -1 || !/^data:image\/[a-z0-9.+-]+;base64$/i.test(payload.slice(0, comma))) {
+      return undefined
+    }
+    payload = payload.slice(comma + 1)
+  }
+  const cleanLen = payload.length
+  // 快速预拒极大字符串（宽松估算，避免把巨型 payload 全量解码进内存）
+  if (cleanLen === 0 || cleanLen > Math.ceil((maxBytes * 4) / 3) + 1024) {
+    // 仍可能是带大量换行的合法串，仅当去空白后仍超限才拒
+    const stripped = payload.replace(/\s+/g, '')
+    if (stripped.length === 0 || estimateBase64DecodedBytes(stripped) > maxBytes) return undefined
+    payload = stripped
+  } else if (estimateBase64DecodedBytes(payload) > maxBytes) {
+    return undefined
+  }
+  const bytes = decodeBase64Strict(payload)
+  if (bytes === undefined || bytes.byteLength === 0 || bytes.byteLength > maxBytes) return undefined
+  const mimeType = sniffImageMime(bytes)
+  if (mimeType === undefined || !allowedMimes.has(mimeType)) return undefined
+  return { data: bytesToBase64(bytes), mimeType }
+}
+
+async function readBytesWithCap(res: Response, maxBytes: number, label: string): Promise<Uint8Array> {
+  const lenHeader = res.headers.get('content-length')
+  if (lenHeader !== null && Number.isFinite(Number(lenHeader)) && Number(lenHeader) > maxBytes) {
+    await res.body?.cancel().catch(() => {})
+    throw new ImageRequestError(`${label}超过大小上限（最大 ${Math.round(maxBytes / (1024 * 1024))} MiB）`)
+  }
+  if (res.body === null) {
+    const buf = new Uint8Array(await res.arrayBuffer())
+    if (buf.byteLength > maxBytes) {
+      throw new ImageRequestError(`${label}超过大小上限（最大 ${Math.round(maxBytes / (1024 * 1024))} MiB）`)
+    }
+    return buf
+  }
+  const reader = res.body.getReader()
+  const chunks: Uint8Array[] = []
+  let total = 0
+  for (;;) {
+    const { done, value } = await reader.read()
+    if (done) break
+    if (value !== undefined) {
+      total += value.byteLength
+      if (total > maxBytes) {
+        await reader.cancel().catch(() => {})
+        throw new ImageRequestError(`${label}超过大小上限（最大 ${Math.round(maxBytes / (1024 * 1024))} MiB）`)
+      }
+      chunks.push(value)
+    }
+  }
+  const out = new Uint8Array(total)
+  let offset = 0
+  for (const chunk of chunks) {
+    out.set(chunk, offset)
+    offset += chunk.byteLength
+  }
+  return out
+}
+
+/**
+ * 将改图输入的 `image` / `mask` 归一化为上游 `HY-Image-3.5` / `TokenHub` 稳定接受的 `data:image/<真实MIME>;base64,...`。
+ *
+ * 根因（2026-12-31 实测确认）：直接把 COS 签名 URL 传给 `/v2/images/edits` 会触发上游 visual adapter
+ * `cannot identify image file <_io.BytesIO object>` HTTP 500（包装为 400），转为带真实魔数 MIME 的 data URL 后 100% 通过。
+ */
+export async function normalizeEditImageSource(
+  raw: string,
+  signal?: AbortSignal,
+  label = 'image',
+  remainingTotalBytes = EDIT_MAX_TOTAL_IMAGE_BYTES,
+): Promise<{ dataUrl: string; decodedBytes: number }> {
+  const src = raw.trim()
+  const maxForThis = Math.min(EDIT_MAX_IMAGE_BYTES, Math.max(0, remainingTotalBytes))
+  if (maxForThis <= 0) {
+    throw new ImageRequestError(`改图输入图片总大小超过上限（最大 ${Math.round(EDIT_MAX_TOTAL_IMAGE_BYTES / (1024 * 1024))} MiB）`)
+  }
+  if (src === '') throw new ImageRequestError(`${label} 不能为空`)
+  if (looksLikeLocalImagePath(src)) {
+    throw new ImageRequestError(
+      `${label} 不能是本机文件路径（远端网关无法读取本地盘）。请先压缩（建议长边 ≤ 1536px JPEG）并编码为 data:image/jpeg;base64,... 再传，或直接传上一轮 generate_image/edit_image 返回的公网图片 URL。`,
+    )
+  }
+  if (/^data:image\//i.test(src)) {
+    const comma = src.indexOf(',')
+    const header = comma === -1 ? '' : src.slice(0, comma)
+    if (comma === -1 || !/^data:image\/(png|jpeg|jpg|webp|gif|bmp);base64$/i.test(header)) {
+      throw new ImageRequestError(`${label} 的 data URL 仅支持 png/jpeg/webp/gif/bmp 的 base64 格式`)
+    }
+    const payload = src.slice(comma + 1)
+    if (payload.trim() === '') throw new ImageRequestError(`${label} 的 base64 内容不能为空`)
+    const decodedBytes = estimateBase64DecodedBytes(payload)
+    if (decodedBytes > EDIT_MAX_IMAGE_BYTES) {
+      throw new ImageRequestError(`${label} 解码后超过大小上限（最大 10 MiB）`)
+    }
+    if (decodedBytes > maxForThis) {
+      throw new ImageRequestError(`改图输入图片总大小超过上限（最大 ${Math.round(EDIT_MAX_TOTAL_IMAGE_BYTES / (1024 * 1024))} MiB）`)
+    }
+    // 已通过 10 MiB 解码上限预检，内存有界；剥离空白后校验合法 base64 字母表与 4 字节对齐
+    const compact = payload.replace(/\s+/g, '')
+    if (!/^[A-Za-z0-9+/]*={0,2}$/.test(compact) || compact.length % 4 !== 0) {
+      throw new ImageRequestError(`${label} 的 base64 编码格式不合法`)
+    }
+    return { dataUrl: src, decodedBytes }
+  }
+  if (!/^https?:\/\//i.test(src)) {
+    throw new ImageRequestError(
+      `${label} 必须是公网 http(s) URL（网关自动安全拉取转码）或 data:image/...;base64,...`,
+    )
+  }
+
+  let currentUrl = src
+  let res: Response | undefined
+  const MAX_REDIRECTS = 3
+  const timeoutSignal = AbortSignal.timeout(25_000)
+  const combinedSignal = signal ? AbortSignal.any([signal, timeoutSignal]) : timeoutSignal
+
+  for (let hop = 0; hop <= MAX_REDIRECTS; hop += 1) {
+    let parsed: URL
+    try {
+      parsed = new URL(currentUrl)
+    } catch {
+      throw new ImageRequestError(`${label} URL 格式不合法`)
+    }
+    // 受信任 COS 产物域（仅 https 默认 443 端口、拒绝 3xx）跳过 assertSafeFetchTarget 以兼容本地 fake-ip 代理，
+    // 其 DNS 由腾讯云托管；其余公网域必须经过 assertSafeFetchTarget 校验。
+    const trustedCos = isTrustedCosHttpsUrl(parsed)
+    if (!trustedCos) {
+      try {
+        parsed = await assertSafeFetchTarget(currentUrl)
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err)
+        throw new ImageRequestError(`${label} URL 被安全策略拒绝：${msg}`)
+      }
+    }
+    currentUrl = parsed.toString()
+    try {
+      res = await fetch(currentUrl, {
+        method: 'GET',
+        redirect: 'manual',
+        signal: combinedSignal,
+      })
+    } catch (err) {
+      if (signal?.aborted) throw err
+      const msg = err instanceof Error ? err.message : String(err)
+      throw new ImageRequestError(`拉取 ${label} 图片失败：${msg}`)
+    }
+
+    if (res.status >= 300 && res.status < 400) {
+      const location = res.headers.get('location')
+      await res.body?.cancel().catch(() => {})
+      if (trustedCos) {
+        throw new ImageRequestError(`${label} 拒绝跟随受信任 COS 域名的重定向（HTTP ${res.status}）`)
+      }
+      if (location === null || location.trim() === '') {
+        throw new ImageRequestError(`拉取 ${label} 图片失败：重定向缺少 Location（HTTP ${res.status}）`)
+      }
+      if (hop === MAX_REDIRECTS) {
+        throw new ImageRequestError(`拉取 ${label} 图片失败：重定向次数超过上限（${MAX_REDIRECTS} 次）`)
+      }
+      try {
+        currentUrl = new URL(location, currentUrl).toString()
+      } catch {
+        throw new ImageRequestError(`拉取 ${label} 图片失败：重定向 Location 格式不合法`)
+      }
+      continue
+    }
+    break
+  }
+
+  if (res === undefined) {
+    throw new ImageRequestError(`拉取 ${label} 图片失败：未收到响应`)
+  }
+  if (!res.ok) {
+    await res.body?.cancel().catch(() => {})
+    throw new ImageRequestError(`拉取 ${label} 图片失败：HTTP ${res.status}`)
+  }
+
+  const bytes = await readBytesWithCap(res, maxForThis, `${label} 图片`)
+  const mime = sniffImageMime(bytes)
+  if (mime === undefined) {
+    throw new ImageRequestError(
+      `拉取的 ${label} 不是有效图片（仅支持 PNG/JPEG/WebP/GIF/BMP，可能返回了网页、鉴权错误页或签名已过期）`,
+    )
+  }
+  return { dataUrl: `data:${mime};base64,${bytesToBase64(bytes)}`, decodedBytes: bytes.byteLength }
+}
+
+/** 串行归一化改图输入（image[] + 可选 mask），强制单请求总解码字节上限（20 MiB），防止并发 OOM。 */
+export async function normalizeEditImageInputs(
+  rawImages: readonly string[],
+  rawMask?: string,
+  signal?: AbortSignal,
+): Promise<{ images: string[]; mask?: string }> {
+  let remaining = EDIT_MAX_TOTAL_IMAGE_BYTES
+  const images: string[] = []
+  for (const img of rawImages) {
+    const { dataUrl, decodedBytes } = await normalizeEditImageSource(img, signal, 'image', remaining)
+    remaining -= decodedBytes
+    images.push(dataUrl)
+  }
+  let mask: string | undefined
+  if (rawMask !== undefined && rawMask !== '') {
+    const res = await normalizeEditImageSource(rawMask, signal, 'mask', remaining)
+    mask = res.dataUrl
+  }
+  return { images, ...(mask === undefined ? {} : { mask }) }
+}
+
+/** 改图（`POST /v2/images/edits`）。自动将公网 http(s) URL 安全拉取并按魔数嗅探转码为 data URL。 */
 export async function editImage(
   ctx: ImageCallCtx,
   env: Env,
   input: ImageEditInput,
 ): Promise<ImageGenResult> {
   const model = parseImageModelPrefix(input.model ?? '').model || INTl_IMAGE_MODEL
-  const images = Array.isArray(input.image) ? input.image : [input.image]
+  const rawImages = Array.isArray(input.image) ? input.image : [input.image]
+  const normalized = await normalizeEditImageInputs(rawImages, input.mask, ctx.signal)
   const body = buildImageBody(model, input, {
-    image: images,
-    mask: input.mask,
+    image: normalized.images,
+    mask: normalized.mask,
     inputFidelity: input.inputFidelity,
   })
 
@@ -609,7 +880,7 @@ export async function editImage(
 
   return {
     created: typeof data.created === 'number' ? data.created : Math.floor(Date.now() / 1000),
-    images: parseImageItems(data.data),
+    images: parseImageItems(data.data, typeof body.size === 'string' ? body.size : undefined),
     credit: creditFromImageData(data, credit),
   }
 }
@@ -650,7 +921,7 @@ function indexOfBytes(haystack: Uint8Array, needle: Uint8Array, from: number): n
   return -1
 }
 
-function sniffImageMime(data: Uint8Array): string | undefined {
+export function sniffImageMime(data: Uint8Array): string | undefined {
   if (data.length >= 4 && data[0] === 0x89 && data[1] === 0x50 && data[2] === 0x4e && data[3] === 0x47) return 'image/png'
   if (data.length >= 3 && data[0] === 0xff && data[1] === 0xd8 && data[2] === 0xff) return 'image/jpeg'
   if (data.length >= 4 && data[0] === 0x47 && data[1] === 0x49 && data[2] === 0x46 && data[3] === 0x38) return 'image/gif'

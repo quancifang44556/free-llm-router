@@ -8,7 +8,6 @@ import { cn, fmtInt } from '@/lib/utils'
 interface DeviceTokenAutoStatus {
   enabled: boolean
   mode: 'win-local' | 'wine' | 'custom-node' | 'off'
-  sdkDir?: string
   lastAttemptAt: number
   lastSuccessAt: number
   nextAttemptAt: number
@@ -18,8 +17,11 @@ interface DeviceTokenAutoStatus {
 interface DeviceTokenStatus {
   ready: boolean
   stale: boolean
+  platform?: string
+  issuedAt?: number
+  downgraded?: boolean
   expired?: boolean
-  maxAgeSeconds?: number
+  maxAgeSeconds?: number | null
   mode: 'account_push' | 'file' | 'auto' | 'push' | 'static' | 'none'
   source: 'account_push' | 'file' | 'push' | 'auto' | 'credential' | 'static' | 'none'
   tokenPrefix: string
@@ -66,6 +68,14 @@ export function DeviceTokenSection() {
     queryKey: ['device-token-status'],
     queryFn: () => api<{ ok: boolean; status: DeviceTokenStatus }>('/admin/device-token'),
     staleTime: 10_000,
+    refetchInterval: (q) => {
+      const current = q.state.data?.status
+      if (!current) return false
+      if (!current.ready || !current.expiresAt) {
+        return current.updatedAt || current.issuedAt || current.pushedAccountCount || current.fileConfigured || current.auto.enabled ? 60_000 : false
+      }
+      return Math.max(1000, Math.min(60_000, current.expiresAt - Date.now()))
+    },
   })
   const refresh = useMutation({
     mutationFn: () =>
@@ -81,25 +91,12 @@ export function DeviceTokenSection() {
   })
 
   const status = q.data?.status
-  const dotClass = !status
-    ? 'bg-zinc-400'
-    : status.expired
-      ? 'bg-[#FF453A]'
-      : status.ready && !status.stale
-        ? 'bg-[#30D158]'
-        : status.ready && status.stale
-          ? 'bg-[#FF9F0A]'
-          : 'bg-zinc-400'
-
-  const stateLabel = !status
-    ? '检测中…'
-    : status.expired
-      ? '已超期停发'
-      : status.ready && !status.stale
-        ? '已就绪'
-        : status.ready && status.stale
-          ? '已陈旧'
-          : '未就绪'
+  const [dotClass, stateLabel] = q.isError ? ['bg-zinc-400', '读取失败']
+    : !status ? ['bg-zinc-400', '检测中…']
+    : status.expired ? ['bg-[#FF453A]', '已超期停发']
+    : !status.ready ? ['bg-zinc-400', '未就绪']
+    : status.stale ? ['bg-[#FF9F0A]', '已陈旧']
+    : ['bg-[#30D158]', '已就绪']
 
   return (
     <div className="min-w-0 px-4 pt-4 sm:px-6">
@@ -136,39 +133,44 @@ export function DeviceTokenSection() {
                 {fmtInt(status.tokenLen)} B
               </span>
             )}
+            {status.platform && <span>来源平台 {status.platform}</span>}
+            {status.issuedAt && (
+              <span className="font-sans tabular-nums">签发于 {fmtRelativeTime(status.issuedAt)}</span>
+            )}
+            {status.downgraded && <span className="text-amber-600 dark:text-amber-400">离线降级</span>}
             {status.updatedAt > 0 && (
               <span className="font-sans tabular-nums">更新：{fmtRelativeTime(status.updatedAt)}</span>
             )}
             {status.pushedAccountCount > 0 && (
-              <span className="font-sans tabular-nums">按号推送：{status.pushedAccountCount}</span>
+              <span className="font-sans tabular-nums">按号推送有效数 {status.pushedAccountCount}</span>
             )}
-            {status.maxAgeSeconds !== undefined && status.maxAgeSeconds > 0 && (
+            {status.maxAgeSeconds != null && status.maxAgeSeconds > 0 && (
               <span className="font-sans tabular-nums">硬过期上限：{status.maxAgeSeconds}s</span>
             )}
           </div>
         )}
 
-        {status?.expired && (
+        {status?.maxAgeSeconds === null && (
+          <p role="alert" className="text-danger mt-2 text-xs">
+            DEVICE_TOKEN_MAX_AGE_SECONDS 配置无效，已停用动态记录。请填写 0 到 86400 的整数。
+          </p>
+        )}
+        {status?.expired && status.maxAgeSeconds !== null && (
           <div className="mt-2 rounded-lg border border-[#FF453A]/30 bg-[#FF453A]/[0.08] px-2.5 py-1.5 text-[11.5px] text-[#C92A2A] break-words [overflow-wrap:anywhere] dark:text-[#FF6961]">
-            设备令牌已超过 DEVICE_TOKEN_MAX_AGE_SECONDS 硬过期阈值，网关已停发该头（宁缺毋滥，绝不回退旧票）。请检查刷票器是否在线。
+            令牌已达到推送有效期或 DEVICE_TOKEN_MAX_AGE_SECONDS 上限，已停发。
           </div>
         )}
-        {status?.fileError && (
-          <div className="mt-2 rounded-lg border border-[#FF9F0A]/30 bg-[#FF9F0A]/[0.08] px-2.5 py-1.5 text-[11.5px] text-[#B25000] break-words [overflow-wrap:anywhere] dark:text-[#FFD60A]">
-            文件读取异常：{status.fileError}
+        {status && [
+          status.fileError && `文件读取异常：${status.fileError}`,
+          status.auto.lastError && `自动供给异常：${status.auto.lastError}`,
+          status.ready && status.stale && '距签发或更新已超过 15 分钟，请检查刷新来源。',
+        ].map((message) => message && (
+          <div key={message} className="mt-2 rounded-lg border border-[#FF9F0A]/30 bg-[#FF9F0A]/[0.08] px-2.5 py-1.5 text-[11.5px] text-[#B25000] break-words [overflow-wrap:anywhere] dark:text-[#FFD60A]">
+            {message}
           </div>
-        )}
-        {!status?.ready && status?.auto?.lastError && (
-          <div className="mt-2 rounded-lg border border-[#FF9F0A]/30 bg-[#FF9F0A]/[0.08] px-2.5 py-1.5 text-[11.5px] text-[#B25000] break-words [overflow-wrap:anywhere] dark:text-[#FFD60A]">
-            自动供给异常：{status.auto.lastError}
-          </div>
-        )}
-        {status?.ready && status.stale && (
-          <div className="mt-2 rounded-lg border border-[#FF9F0A]/30 bg-[#FF9F0A]/[0.08] px-2.5 py-1.5 text-[11.5px] text-[#B25000] break-words [overflow-wrap:anywhere] dark:text-[#FFD60A]">
-            令牌已超过 15 分钟未刷新。请检查刷票来源是否在线（官方 WorkBuddy 是否已安装、定时推送脚本或 systemd timer 是否每 3–4 分钟正常运行）。
-          </div>
-        )}
+        ))}
         <p className="text-muted-foreground mt-2 text-[11.5px] leading-relaxed break-words">
+          未配置时不发送设备头。按号记录过期后仅该号停发，删除记录即可恢复文件或全局来源。
           {status?.ready
             ? '仅对国内版 Buddy 生效（登录 / 续期 / 对话 / 计费全链路注入，支持最高 64 KiB 完整真机令牌）。设备令牌需每 3–4 分钟定时刷新（非一次即可）；首次启用后请重新微信扫码登录一次。'
             : '国内版 Buddy 需持续刷新的官方设备令牌（官方无 Linux 原生 SDK，支持最高 64 KiB 完整真机令牌）。Windows 安装官方 WorkBuddy 客户端可本机零配置自动探测；Linux / Docker / ARM 部署可在任意装有官方 WorkBuddy 的 Windows 电脑用本地包 scripts/device-token/generate.cjs 加 --push 与 --ttl 900 每 3–4 分钟定时远程推送（或用 wine 写 DEVICE_TOKEN_FILE）。国际版与其他渠道无需安装。'}

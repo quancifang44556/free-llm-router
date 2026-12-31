@@ -469,6 +469,7 @@ export async function dailyCheckin(
         kind,
         httpStatus: res.httpStatus,
         code: effectiveCode,
+        raw: res.raw,
         message: `签到失败（${kind}）：${c.msg || res.raw.slice(0, 120)}`,
         detail: res.raw.slice(0, 400),
       })
@@ -500,6 +501,7 @@ export async function fetchBalance(
   ctx: { uid: string; accessToken: string; realm?: UpstreamRealm },
   env: Env,
   now: number,
+  signal?: AbortSignal,
 ): Promise<{ packages: BalancePackage[]; total: number; expiring: number; earliestExpiry: number }> {
   const bases = resolveUpstream(env)
   const effectiveRealm: UpstreamRealm | undefined =
@@ -507,6 +509,7 @@ export async function fetchBalance(
   const res = await callUpstream({
     method: 'POST',
     url: `${bases.billing}/v2/billing/meter/get-user-resource`,
+    signal,
     headers: billingHeaders({
       uid: ctx.uid,
       accessToken: ctx.accessToken,
@@ -522,7 +525,9 @@ export async function fetchBalance(
       kind: c.kind,
       httpStatus: res.httpStatus,
       code: c.code,
-      message: `余额查询失败（${c.kind}）：${c.msg || res.raw.slice(0, 120)}`,
+      raw: res.raw,
+      // 12153 的诊断字段可能包含历史错误，不能在业务消息缺失时拼进终态判据。
+      message: `余额查询失败（${c.kind}）：${c.msg || (c.code === 12153 ? '未说明吊销原因' : res.raw.slice(0, 120))}`,
       detail: res.raw.slice(0, 400),
     })
   }

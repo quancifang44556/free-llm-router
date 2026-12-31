@@ -17,6 +17,7 @@
  */
 
 import http from 'node:http'
+import { createHash } from 'node:crypto'
 import { Readable } from 'node:stream'
 import { gzipSync } from 'node:zlib'
 import {
@@ -138,11 +139,12 @@ export async function runWarmBalanceSweep(
       accounts[j] = tmp
     }
     const circuitOpenCache = new Map<string, boolean>()
+    let buddyWarmFull = false
 
     for (const account of accounts) {
       if (isStopped()) return { refreshed, failed, skipped, aborted: true }
       const providerId = account.provider ?? 'buddy'
-      if (disabledProviders.has(providerId)) {
+      if (disabledProviders.has(providerId) || (providerId === 'buddy' && buddyWarmFull)) {
         skipped += 1
         continue
       }
@@ -186,6 +188,13 @@ export async function runWarmBalanceSweep(
       }
       if (isStopped()) return { refreshed, failed, skipped, aborted: true }
 
+      if (providerId === 'buddy') {
+        if (await pool.buddyPausedUntil?.(nowFn())) {
+          skipped += 1
+          continue
+        }
+        buddyWarmFull = await pool.buddyConservativeMode?.() === true
+      }
       attempted += 1
       const outcome = await executeAccountBalanceRefresh(eligible, nowFn(), {
         signal: options.signal,
@@ -762,6 +771,10 @@ export function startServer(options: ServerOptions = {}) {
         ...(globalPoolRaw !== '' ? { globalPoolRaw } : {}),
         ...(globalPinnedRaw !== '' ? { globalPinnedRaw } : {}),
       })
+      // 只在实际启用了国内代理时分隔熔断状态。地址、用户名和密码不进入存储键。
+      if (installedProxies.cnProxyLabel) {
+        env.BUDDY_CN_EGRESS_ID = createHash('sha256').update(new URL(cnProxyRaw).origin).digest('hex')
+      }
     } catch (error) {
       console.error(
         `⚠️ [Egress Proxy] 代理配置无效，已回退直连：`,

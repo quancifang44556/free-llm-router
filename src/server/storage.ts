@@ -206,10 +206,9 @@ export function createNodeDurableObjectState(options: NodeDurableObjectStateOpti
     .all(instanceId) as Array<{ scheduled_time: number }>
   if (pendingAlarmRow.length > 0) armTimer(pendingAlarmRow[0].scheduled_time)
 
-  const storage = {
-    sql,
-
-    async get<T = unknown>(key: string): Promise<T | undefined> {
+  // 与 SQLite 后端 DO 的 storage.kv 共用同一套数据。同步事务内不能跨 await。
+  const kv = {
+    get<T = unknown>(key: string): T | undefined {
       const rows = db
         .prepare('SELECT value FROM system_kv WHERE prefix = ? AND key = ?')
         .all(instanceId, key) as Array<{ value: string }>
@@ -227,7 +226,7 @@ export function createNodeDurableObjectState(options: NodeDurableObjectStateOpti
       }
     },
 
-    async put<T = unknown>(key: string, value: T): Promise<void> {
+    put<T = unknown>(key: string, value: T): void {
       // ⚠️ `JSON.stringify(undefined)` 返回的是 `undefined`（不是字符串），
       // 而 node:sqlite 会把它绑定为 SQL NULL 或字符串 "undefined"，
       // 之后 get 时 JSON.parse 失败被 catch 成 undefined —— 行为侥幸正确，
@@ -248,11 +247,37 @@ export function createNodeDurableObjectState(options: NodeDurableObjectStateOpti
       ).run(instanceId, key, serialized)
     },
 
-    async delete(key: string): Promise<boolean> {
+    delete(key: string): boolean {
       const result = db
         .prepare('DELETE FROM system_kv WHERE prefix = ? AND key = ?')
         .run(instanceId, key)
       return (result.changes ?? 0) > 0
+    },
+  }
+  let txSeq = 0
+  const storage = {
+    sql,
+    kv,
+    async get<T = unknown>(key: string): Promise<T | undefined> { return kv.get<T>(key) },
+    async put<T = unknown>(key: string, value: T): Promise<void> { kv.put(key, value) },
+    async delete(key: string): Promise<boolean> { return kv.delete(key) },
+
+    transactionSync<T>(write: () => T): T {
+      const sp = `do_tx_${++txSeq}`
+      db.exec(`SAVEPOINT ${sp}`)
+      try {
+        const result = write()
+        db.exec(`RELEASE ${sp}`)
+        return result
+      } catch (error) {
+        try {
+          db.exec(`ROLLBACK TO ${sp}`)
+          db.exec(`RELEASE ${sp}`)
+        } catch {
+          // 忽略回滚二次异常，避免掩盖原始业务错误
+        }
+        throw error
+      }
     },
 
     async setAlarm(scheduledTime: number | Date): Promise<void> {

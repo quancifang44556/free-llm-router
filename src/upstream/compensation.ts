@@ -64,7 +64,7 @@
  */
 
 import { callUpstream } from './client.js'
-import { billingHeaders } from './headers.js'
+import { billingHeaders, type UpstreamRealm } from './headers.js'
 import { resolveUpstream, type Env } from '../env.js'
 
 /** 状态查询路径。⚠️ 无 `/v2` 前缀。 */
@@ -115,7 +115,7 @@ function str(value: unknown): string {
  *           那是正常业务语义，不是故障）。
  */
 export async function fetchCompensationStatus(
-  ctx: { uid: string; accessToken: string },
+  ctx: { uid: string; accessToken: string; realm?: UpstreamRealm },
   env: Env,
 ): Promise<CompensationStatus | undefined> {
   const bases = resolveUpstream(env)
@@ -126,7 +126,7 @@ export async function fetchCompensationStatus(
   const res = await callUpstream<Record<string, unknown>>({
     method: 'POST',
     url: `${bases.web}${COMPENSATION_STATUS_PATH}`,
-    headers: billingHeaders({ uid: ctx.uid, accessToken: ctx.accessToken }),
+    headers: billingHeaders(ctx),
     body: '{}',
   })
   if (!res.ok) return undefined
@@ -159,14 +159,14 @@ export async function fetchCompensationStatus(
  * 故这里把它映射成 `{claimed:false, alreadyClaimed:true}` —— **不算失败**。
  */
 export async function claimCompensation(
-  ctx: { uid: string; accessToken: string },
+  ctx: { uid: string; accessToken: string; realm?: UpstreamRealm },
   env: Env,
 ): Promise<CompensationClaimResult> {
   const bases = resolveUpstream(env)
   const res = await callUpstream<Record<string, unknown>>({
     method: 'POST',
     url: `${bases.web}${COMPENSATION_CLAIM_PATH}`,
-    headers: billingHeaders({ uid: ctx.uid, accessToken: ctx.accessToken }),
+    headers: billingHeaders(ctx),
     body: '{}',
   })
 

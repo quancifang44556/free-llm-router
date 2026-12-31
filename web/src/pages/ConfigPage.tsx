@@ -46,6 +46,7 @@ import {
   type Strategy,
   type UnifiedModelRule,
   type UnifiedModelsConfig,
+  useBuddyCircuit,
   useClearCooldowns,
   useClearWaf,
   useCorsConfig,
@@ -166,7 +167,7 @@ export function ConfigPage() {
       {
         id: 'safety-antiban',
         group: 'automation',
-        keywords: '防封 风控规避 会话链 sessionTrace b3 x-conversation 模型级冷却 modelCooldownEnabled 单请求消息数上限 上下文裁剪 maxContextMessages 消耗熔断 burnRate qps 限速 随机抖动 rateJitterMs',
+        keywords: '防封 风控规避 国内版保守模式 账号限额 RPM 会话链 sessionTrace b3 x-conversation 模型级冷却 modelCooldownEnabled 单请求消息数上限 上下文裁剪 maxContextMessages 消耗熔断 burnRate qps 限速 随机抖动 rateJitterMs',
         content: <SafetyCard />,
       },
       {
@@ -190,7 +191,7 @@ export function ConfigPage() {
       {
         id: 'runtime-status',
         group: 'status',
-        keywords: '运行状态 维护 waf 出口 ip 拦截 解除 冷却 清空 解冻 凭据 加密 备份 迁移 CREDENTIAL_KEY',
+        keywords: '运行状态 维护 waf 出口 ip 拦截 解除 冷却 清空 解冻 凭据 加密 备份 迁移 CREDENTIAL_KEY WorkBuddy 国内版 12153 熔断 会话吊销',
         content: <StatusCard />,
       },
     ],
@@ -1541,6 +1542,12 @@ function SafetyCard() {
               onChange={(v) => set('sessionTrace', v)}
             />
             <ToggleRow
+              title="国内版保守模式（单号硬上限）"
+              desc="单账号每分钟最多派发 6 次对话，含重试。超额时直调返回 429，聚合与统一模型继续尝试其他渠道。每轮保活和预热各限一个账号，每分钟最多启动一个定时计划。"
+              checked={form.limitChat}
+              onChange={(v) => set('limitChat', v)}
+            />
+            <ToggleRow
               title="模型级冷却（某个模型失败后暂时拉黑它）"
               desc="关掉后失败的请求照样报错、照样换号，但不再把「这个账号 + 这个模型」的组合锁上几分钟到几小时。实测上游的 429 / 排队多为瞬时，锁起来经常变成「明明还能用却选不到号」。账号级冷却（熔断、余额耗尽、上游封号）不受此开关影响。"
               checked={form.modelCooldownEnabled}
@@ -1788,7 +1795,13 @@ function StatusCard() {
   const creds = useCredentialCount()
   const clearWaf = useClearWaf()
   const clearCd = useClearCooldowns()
-  const [confirm, setConfirm] = useState(false)
+  const { query, clear: clearCircuit } = useBuddyCircuit()
+  const gate = query.isError || query.data?.unsupported ? undefined : query.data
+  // 记录正在确认的这次熔断。自动恢复或新一轮熔断后，旧确认不再生效。
+  const [confirm, setConfirm] = useState<'cooldowns' | number | null>(null)
+  const circuit = typeof confirm === 'number'
+  const close = () => setConfirm(null)
+  const clear = circuit ? clearCircuit : clearCd
   const blocked = waf.data?.filter((w) => w.active) ?? []
   const c = pool.data
   const cooling = (c?.cooling ?? 0) + (c?.modelExempt ?? 0)
@@ -1817,6 +1830,16 @@ function StatusCard() {
             有 {fmtInt(c.total - creds.data)} 个账号没有存下凭据，网关用不了它们，需要重新登录或导入。
           </div>
         )}
+        <Row
+          icon={!gate ? <ShieldCog className="text-muted-foreground" />
+            : gate.active ? <ShieldAlert className="text-danger" /> : <ShieldCheck className="text-success" />}
+          title={gate?.active ? 'WorkBuddy 国内版已暂停派发（12153）' : 'WorkBuddy 国内版会话保护（12153）'}
+          desc={!gate ? (query.isLoading ? '正在读取保护状态…' : '暂时无法读取保护状态。')
+            : gate.active ? `多个账号的会话被吊销，预计 ${fmtDateTime(gate.until)} 自动恢复。`
+            : `近 ${gate.windowMs / MS_PER_MINUTE} 分钟内有 ${gate.recentUids} 个账号被吊销。达到 ${gate.threshold} 个时暂停选号和续期 2 分钟。`}
+          action={gate?.active ? <Button variant="outline" size="sm" onClick={() => setConfirm(gate.until)}>解除熔断</Button>
+            : !gate && !query.isLoading && <Button variant="outline" size="sm" onClick={() => query.refetch()}>重试</Button>}
+        />
         {blocked.length ? (
           <div className="border-danger/30 bg-danger/[0.06] rounded-xl border px-3.5 py-3">
             <div className="text-danger flex items-center gap-2 text-[13px] font-medium">
@@ -1849,7 +1872,7 @@ function StatusCard() {
           title={cooling ? `${fmtInt(cooling)} 个账号在冷却 / 限流` : '没有账号在冷却'}
           desc="冷却到期会自动恢复；确认上游已恢复可以手动全部清空。"
           action={
-            <Button size="sm" variant="outline" disabled={!cooling || clearCd.isPending} onClick={() => setConfirm(true)}>
+            <Button size="sm" variant="outline" disabled={!cooling || clearCd.isPending} onClick={() => setConfirm('cooldowns')}>
               全部清空
             </Button>
           }
@@ -1866,24 +1889,23 @@ function StatusCard() {
         />
       </div>
       <Dialog
-        open={confirm}
-        onOpenChange={setConfirm}
-        title="清空全部冷却？"
-        description="所有账号立刻回到可选状态。如果上游仍在限流，它们会很快再次进入冷却。"
+        open={confirm === 'cooldowns' || (circuit && !!gate?.active && gate.until === confirm)}
+        onOpenChange={close}
+        title={circuit ? '提前恢复国内版派发？' : '清空全部冷却？'}
+        description={circuit ? '恢复选号和续期。已吊销的账号仍需重新登录，其他冷却保持不变。'
+          : '所有账号立刻回到可选状态。如果上游仍在限流，它们会很快再次进入冷却。'}
         footer={
           <>
-            <Button variant="outline" onClick={() => setConfirm(false)}>
-              取消
-            </Button>
-            <Button
-              onClick={() =>
-                clearCd.mutate(undefined, {
-                  onSuccess: () => setConfirm(false),
-                })
+            <Button variant="outline" onClick={close}>取消</Button>
+            <Button disabled={clear.isPending} onClick={() => {
+              if (circuit && confirm <= Date.now()) {
+                close()
+                void query.refetch()
+              } else {
+                clear.mutate(undefined, { onSuccess: close })
               }
-              disabled={clearCd.isPending}
-            >
-              清空
+            }}>
+              {circuit ? '解除熔断' : '清空'}
             </Button>
           </>
         }
