@@ -28,10 +28,13 @@ import {
   pushDeviceToken,
   registerDeviceTokenAutoController,
   registerDeviceTokenFileReader,
+  registerDeviceTokenHostInfo,
   type DeviceTokenAutoStatus,
   type DeviceTokenFileReadResult,
+  type DeviceTokenHostRuntime,
 } from '../upstream/device-token.js'
 import { CLIENT_VERSION } from '../upstream/headers.js'
+import { isRunningInDocker } from './self-update-node.js'
 
 const FILE_CACHE_TTL_MS = 5_000
 const FILE_CACHE_MAX_ENTRIES = 256
@@ -274,6 +277,19 @@ export interface NodeDeviceTokenRuntime {
   dispose: () => void
 }
 
+/** 识别当前 Node 网关宿主机运行形态，供管理面板按平台适配设备令牌引导与状态展示。 */
+export function detectDeviceTokenHostRuntime(): DeviceTokenHostRuntime {
+  const hint = process.env.FLR_RUNTIME_HINT?.trim().toLowerCase()
+  if (hint === 'android-chroot') return 'android-chroot'
+  if (process.platform === 'win32') return 'windows'
+  if (process.platform === 'darwin') return 'macos'
+  if (isRunningInDocker()) return 'docker'
+  if (Boolean(process.env.ANDROID_ROOT) || fs.existsSync('/system/build.prop')) {
+    return 'android-chroot'
+  }
+  return 'linux'
+}
+
 /** 启动 Node.js 侧设备令牌运行时（文件热读 + Windows/Wine 自动刷票器）。 */
 export function installNodeDeviceTokenRuntime(env: Env): NodeDeviceTokenRuntime {
   configureDeviceTokenEnv({
@@ -292,7 +308,7 @@ export function installNodeDeviceTokenRuntime(env: Env): NodeDeviceTokenRuntime 
   const autoFlag = parseEnabled(env.DEVICE_TOKEN_AUTO, true)
   const explicitSdkDir = env.DEVICE_TOKEN_SDK_DIR?.trim() || ''
   const customNode = env.DEVICE_TOKEN_NODE?.trim() || ''
-  const autoSdkDir =
+  let autoSdkDir: string | undefined =
     !autoFlag
       ? undefined
       : explicitSdkDir
@@ -300,6 +316,7 @@ export function installNodeDeviceTokenRuntime(env: Env): NodeDeviceTokenRuntime 
         : !filePath
           ? detectWindowsWorkBuddySdkDir()
           : undefined
+  const canWinAutoDetect = process.platform === 'win32' && autoFlag && !explicitSdkDir && !filePath
 
   let timer: ReturnType<typeof setTimeout> | undefined
   let activeChild: ChildProcess | undefined
@@ -335,19 +352,41 @@ export function installNodeDeviceTokenRuntime(env: Env): NodeDeviceTokenRuntime 
   }
 
   const runOnce = async (): Promise<boolean> => {
-    if (disposed || !autoSdkDir) return false
+    if (disposed) return false
+    if (canWinAutoDetect) {
+      if (!autoSdkDir || !findTuringSdkEntry(autoSdkDir)) {
+        const detected = detectWindowsWorkBuddySdkDir()
+        if (!detected) {
+          autoSdkDir = undefined
+          autoStatus.enabled = false
+          autoStatus.mode = 'off'
+          autoStatus.nextAttemptAt = 0
+          autoStatus.lastError = ''
+          if (timer) {
+            clearTimeout(timer)
+            timer = undefined
+          }
+          return false
+        }
+        autoSdkDir = detected
+        autoStatus.enabled = true
+        autoStatus.mode = 'win-local'
+      }
+    }
+    if (!autoSdkDir) return false
     if (inflight) return inflight
 
+    const sdkDir = autoSdkDir
     inflight = (async () => {
       autoStatus.lastAttemptAt = Date.now()
       let tempDir = ''
       let tempScript = ''
       let tempOut = ''
       try {
-        if (!findTuringSdkEntry(autoSdkDir)) {
+        if (!findTuringSdkEntry(sdkDir)) {
           throw new Error('SDK 目录缺少入口文件')
         }
-        const variantCheck = validateTuringSdkVariant(autoSdkDir, DEFAULT_TURING_CHANNEL)
+        const variantCheck = validateTuringSdkVariant(sdkDir, DEFAULT_TURING_CHANNEL)
         if (!variantCheck.ok) {
           throw new Error(variantCheck.error)
         }
@@ -378,7 +417,7 @@ export function installNodeDeviceTokenRuntime(env: Env): NodeDeviceTokenRuntime 
             args = [
               customNode,
               toWinePath(tempScript),
-              toWinePath(autoSdkDir),
+              toWinePath(sdkDir),
               String(DEFAULT_TURING_CHANNEL),
               DEFAULT_TURING_PRODUCT,
               CLIENT_VERSION,
@@ -392,7 +431,7 @@ export function installNodeDeviceTokenRuntime(env: Env): NodeDeviceTokenRuntime 
             args = [
               '-e',
               buildFetchScript(),
-              autoSdkDir,
+              sdkDir,
               String(DEFAULT_TURING_CHANNEL),
               DEFAULT_TURING_PRODUCT,
               CLIENT_VERSION,
@@ -474,6 +513,27 @@ export function installNodeDeviceTokenRuntime(env: Env): NodeDeviceTokenRuntime 
         return true
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err)
+        // Windows 自动探测模式下若原目录失效，允许重新探测或回落未就绪状态，避免永久锁死旧路径
+        if (canWinAutoDetect) {
+          const redetected = detectWindowsWorkBuddySdkDir()
+          if (!redetected) {
+            autoSdkDir = undefined
+            autoStatus.enabled = false
+            autoStatus.mode = 'off'
+            autoStatus.nextAttemptAt = 0
+            autoStatus.lastError = ''
+            if (timer) {
+              clearTimeout(timer)
+              timer = undefined
+            }
+            return false
+          }
+          if (redetected !== autoSdkDir) {
+            autoSdkDir = redetected
+            autoStatus.enabled = true
+            autoStatus.mode = 'win-local'
+          }
+        }
         // 不在定时器的长期状态中保存子进程的异常原文。
         autoStatus.lastError = classifyDeviceTokenAutoError(msg)
         scheduleNext(AUTO_RETRY_INTERVAL_MS)
@@ -493,26 +553,37 @@ export function installNodeDeviceTokenRuntime(env: Env): NodeDeviceTokenRuntime 
     return inflight
   }
 
-  if (autoSdkDir) {
+  if (autoSdkDir || canWinAutoDetect) {
     registerDeviceTokenAutoController({
       getStatus: () => ({ ...autoStatus }),
       triggerRefresh: runOnce,
     })
-    // 启动立即后台取第一枚令牌（不阻塞 HTTP 监听）
-    void runOnce()
+    if (autoSdkDir) {
+      // 启动立即后台取第一枚令牌（不阻塞 HTTP 监听）
+      void runOnce()
+    }
   } else {
     registerDeviceTokenAutoController(undefined)
   }
+
+  const hostRuntime = detectDeviceTokenHostRuntime()
+  registerDeviceTokenHostInfo(() => ({
+    runtime: hostRuntime,
+    canAutoDetectWin: canWinAutoDetect,
+    sdkDetected: Boolean(autoSdkDir),
+  }))
 
   const label = filePath
     ? `文件热读${autoSdkDir ? ` + 自动供给 (${mode})` : ''}`
     : autoSdkDir
       ? mode === 'win-local'
-        ? '本机 WorkBuddy 自动探测'
+        ? '本机国服 WorkBuddy 自动探测'
         : `内置自动供给 (${mode})`
       : env.DEVICE_TOKEN?.trim()
         ? '静态环境变量'
-        : '未配置（可在面板推送或配置 DEVICE_TOKEN_FILE）'
+        : canWinAutoDetect
+          ? '未检测到国服 WorkBuddy（安装 www.workbuddy.cn 客户端即可免配置自动刷票，无需打开/登录）'
+          : '未配置（可在面板推送或配置 DEVICE_TOKEN_FILE）'
 
   return {
     label,
@@ -534,6 +605,7 @@ export function installNodeDeviceTokenRuntime(env: Env): NodeDeviceTokenRuntime 
       }
       registerDeviceTokenFileReader(undefined)
       registerDeviceTokenAutoController(undefined)
+      registerDeviceTokenHostInfo(undefined)
       clearDeviceToken({ all: true })
     },
   }

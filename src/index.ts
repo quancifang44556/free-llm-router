@@ -104,7 +104,7 @@ import {
   refreshWithSingleflight,
   type LoginCredential,
 } from './upstream/auth.js'
-import { normalizeBalanceUnit, resolveEffectiveCredits } from './pool/expiry.js'
+import { normalizeBalanceUnit, resolveEffectiveCredits, round6 } from './pool/expiry.js'
 import { shouldRefreshRaccoonCredential } from './providers/raccoon.js'
 
 /** 判定刷新失败是否属于终态需重登（覆盖 Buddy/WorkBuddy/Raccoon 的 refresh_revoked 与 CodeArts）。 */
@@ -5121,6 +5121,122 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
     })
   }
 
+  // 按天过期积分日历（主密钥保护）：GET /admin/credits/expiry-schedule?days=7|30|all&realm=all|cn|global
+  if (path === '/admin/credits/expiry-schedule' && request.method === 'GET') {
+    const rawDays = (url.searchParams.get('days') ?? '30').trim().toLowerCase()
+    if (rawDays !== '7' && rawDays !== '30' && rawDays !== 'all') {
+      return json({ ok: false, error: 'invalid days, expected 7|30|all' }, 400)
+    }
+    const rawRealm = (url.searchParams.get('realm') ?? 'all').trim().toLowerCase()
+    if (rawRealm !== 'all' && rawRealm !== 'cn' && rawRealm !== 'global') {
+      return json({ ok: false, error: 'invalid realm, expected all|cn|global' }, 400)
+    }
+    const windowDays = rawDays === 'all' ? Number.POSITIVE_INFINITY : Number(rawDays)
+    const CST_OFFSET = 8 * 60 * 60 * 1000
+    const DAY_MS = 86_400_000
+    const now = Date.now()
+    const fmtUtc8Day = (ms: number): string => new Date(ms + CST_OFFSET).toISOString().slice(0, 10)
+    const today = fmtUtc8Day(now)
+    const todayStartMs = Date.parse(`${today}T00:00:00+08:00`)
+
+    const realms: Array<'cn' | 'global'> = rawRealm === 'all' ? ['cn', 'global'] : [rawRealm]
+    const allDays = new Map<
+      string,
+      {
+        day: string
+        daysLeft: number
+        total: number
+        accounts: Array<{ uid: string; provider: string; realm: 'cn' | 'global'; nickname: string; amount: number }>
+      }
+    >()
+    const accountSet = new Set<string>()
+    let totalTimed = 0
+    let within7d = 0
+    let within30d = 0
+    let windowTotal = 0
+
+    for (const r of realms) {
+      const stub = env.ACCOUNT_POOL.get(env.ACCOUNT_POOL.idFromName(r))
+      const rows = await stub.listAccounts(r, now)
+      for (const a of rows) {
+        if (a.disabled) continue
+        if (normalizeBalanceUnit(a.balanceUnit, a.provider) !== 'credit') continue
+        const eff = resolveEffectiveCredits(a, now)
+        if (eff.credits <= 0) continue
+        const sourceBuckets =
+          Array.isArray(a.timedBuckets) && a.timedBuckets.length > 0 ? a.timedBuckets : eff.activeBuckets
+        if (!sourceBuckets || sourceBuckets.length === 0) continue
+
+        const sorted = [...sourceBuckets]
+          .filter((b) => Number.isFinite(b.expiry) && b.expiry > now && Number.isFinite(b.amount) && b.amount > 0)
+          .sort((x, y) => x.expiry - y.expiry)
+        if (sorted.length === 0) continue
+
+        let cap = eff.credits
+        const perDay = new Map<string, number>()
+        for (const b of sorted) {
+          if (cap <= 0) break
+          const take = round6(Math.min(b.amount, cap))
+          if (take <= 0) continue
+          cap = round6(cap - take)
+          const day = fmtUtc8Day(b.expiry)
+          perDay.set(day, round6((perDay.get(day) ?? 0) + take))
+        }
+        if (perDay.size === 0) continue
+
+        let touchedInWindow = false
+        for (const [day, amount] of perDay) {
+          const dayStartMs = Date.parse(`${day}T00:00:00+08:00`)
+          const daysLeft = Math.max(0, Math.round((dayStartMs - todayStartMs) / DAY_MS))
+          totalTimed = round6(totalTimed + amount)
+          if (daysLeft <= 7) within7d = round6(within7d + amount)
+          if (daysLeft <= 30) within30d = round6(within30d + amount)
+          if (daysLeft <= windowDays) {
+            windowTotal = round6(windowTotal + amount)
+            touchedInWindow = true
+            let entry = allDays.get(day)
+            if (!entry) {
+              entry = { day, daysLeft, total: 0, accounts: [] }
+              allDays.set(day, entry)
+            }
+            entry.total = round6(entry.total + amount)
+            entry.accounts.push({
+              uid: a.uid,
+              provider: a.provider,
+              realm: r,
+              nickname: a.nickname || a.uid,
+              amount,
+            })
+          }
+        }
+        if (touchedInWindow) accountSet.add(`${r}:${a.uid}`)
+      }
+    }
+
+    const days = [...allDays.values()]
+      .sort((a, b) => a.day.localeCompare(b.day))
+      .map((d) => ({
+        ...d,
+        accounts: [...d.accounts].sort((a, b) => b.amount - a.amount),
+      }))
+
+    return json({
+      ok: true,
+      daysParam: rawDays,
+      realm: rawRealm,
+      summary: {
+        today,
+        totalTimed,
+        windowTotal,
+        within7d,
+        within30d,
+        bucketDays: days.length,
+        accountCount: accountSet.size,
+      },
+      days,
+    })
+  }
+
   // 多周期积分消耗汇总（主密钥保护）：GET /admin/credits/summary?realm=cn&period=day|week|month|all&window=rolling|calendar&anchor=YYYY-MM-DD|YYYY-MM
   if (path === '/admin/credits/summary' && request.method === 'GET') {
     const realm = (url.searchParams.get('realm') ?? 'cn').trim()
@@ -6166,6 +6282,8 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
         reason: a.reason,
         ...(() => {
           const eff = resolveEffectiveCredits(a, summaryNow)
+          const rawTimed = Array.isArray(a.timedBuckets) && a.timedBuckets.length > 0 ? a.timedBuckets : eff.activeBuckets
+          const timedBuckets = rawTimed.filter((b) => b.expiry > summaryNow && b.amount > 0)
           return {
             credits: eff.credits,
             creditsExpiring: eff.expiring,
@@ -6173,6 +6291,7 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
             ...(a.balanceUnit !== undefined ? { balanceUnit: a.balanceUnit } : {}),
             ...(eff.expiredUnrefreshed > 0 ? { expiredUnrefreshed: eff.expiredUnrefreshed } : {}),
             ...(eff.activeBuckets.length > 0 ? { expiryBuckets: eff.activeBuckets } : {}),
+            ...(timedBuckets.length > 0 ? { timedBuckets } : {}),
           }
         })(),
         ...(typeof a.isPaid === 'boolean' ? { isPaid: a.isPaid } : {}),

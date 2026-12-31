@@ -59,6 +59,9 @@ export interface EffectiveCreditsView {
 /** 到期桶保留上限（防止单账号写入过多碎片桶导致 SQLite 体积膨胀）。 */
 const MAX_EXPIRY_BUCKETS = 8
 
+/** 全量限时包桶保留上限（用于按天过期日历展示，独立于 7 天临期调度桶）。 */
+export const MAX_TIMED_BUCKETS = 90
+
 /** 超过 366 天（兼容闰年一年期包）到期的资源包视为永久/超长期额度（如腾讯 10 年期 2035 年包），不纳入临期到期桶。 */
 export const PERMANENT_PACKAGE_HORIZON_MS = 366 * 24 * 60 * 60 * 1000
 
@@ -368,6 +371,88 @@ export function extractExpiryDetails(
     return { expiryBuckets: [{ expiry: safeFallbackExpiry, amount: safeFallbackExpiring }] }
   }
   return { expiryBuckets: [], expiryRounding }
+}
+
+/**
+ * 从原始资源包提取全部未过期的限时包到期桶（8~366 天同样保留，独立于 7 天 `expiryBuckets` 调度口径）。
+ * - 忽略 `'总积分包'` 汇总行、已过期、非正额与 >366 天永久/超长期包；
+ * - 若 `packages` 缺失或未提取出有效桶，则回退过滤 `fallbackBuckets` 中未过期且 <=366 天的桶。
+ */
+export function extractTimedBuckets(
+  packages: readonly (ExpiryBucket & { name?: string })[] | undefined,
+  fallbackBuckets: readonly ExpiryBucket[] | undefined,
+  now: number,
+): ExpiryBucket[] {
+  const merged = new Map<number, number>()
+  const collect = (list: readonly (ExpiryBucket & { name?: string })[] | undefined): void => {
+    if (!Array.isArray(list)) return
+    for (const pkg of list) {
+      if (!pkg || pkg.name === '总积分包') continue
+      if (!Number.isFinite(pkg.expiry) || !Number.isFinite(pkg.amount)) continue
+      const expiry = Math.trunc(pkg.expiry)
+      if (expiry <= now || expiry - now > PERMANENT_PACKAGE_HORIZON_MS || pkg.amount <= 0) continue
+      merged.set(expiry, (merged.get(expiry) ?? 0) + pkg.amount)
+    }
+  }
+  collect(packages)
+  if (merged.size === 0) collect(fallbackBuckets)
+  if (merged.size === 0) return []
+
+  const sorted: ExpiryBucket[] = [...merged.entries()]
+    .map(([expiry, amount]) => ({ expiry, amount: round6(amount) }))
+    .filter((b) => b.amount > 0)
+    .sort((a, b) => a.expiry - b.expiry)
+
+  if (sorted.length <= MAX_TIMED_BUCKETS) return sorted
+  // 若超过 90 个精确时间戳桶，先按 UTC+8 自然日归并同日批次，避免近期到期桶被尾合并推迟
+  const CST_OFFSET_MS = 8 * 3_600_000
+  const byDay = new Map<string, { expiry: number; amount: number }>()
+  for (const b of sorted) {
+    const day = new Date(b.expiry + CST_OFFSET_MS).toISOString().slice(0, 10)
+    const prev = byDay.get(day)
+    if (prev) {
+      prev.amount = round6(prev.amount + b.amount)
+      if (b.expiry < prev.expiry) prev.expiry = b.expiry
+    } else {
+      byDay.set(day, { expiry: b.expiry, amount: b.amount })
+    }
+  }
+  const daySorted = [...byDay.values()].sort((a, b) => a.expiry - b.expiry)
+  if (daySorted.length <= MAX_TIMED_BUCKETS) return daySorted
+  const head = daySorted.slice(0, MAX_TIMED_BUCKETS - 1)
+  const tail = daySorted.slice(MAX_TIMED_BUCKETS - 1)
+  const mergedTailAmount = round6(tail.reduce((sum, b) => sum + b.amount, 0))
+  head.push({ expiry: tail[tail.length - 1]!.expiry, amount: mergedTailAmount })
+  return head
+}
+
+/** 按到期时刻升序过滤已过期/超 366 天项并依次扣减消耗积分 `cost`。 */
+export function consumeTimedBuckets(
+  buckets: readonly ExpiryBucket[] | undefined,
+  cost: number,
+  now: number,
+): ExpiryBucket[] {
+  if (!Array.isArray(buckets) || buckets.length === 0) return []
+  const valid = buckets
+    .filter((b) => b && Number.isFinite(b.expiry) && Number.isFinite(b.amount))
+    .map((b) => ({ expiry: Math.trunc(b.expiry), amount: round6(b.amount) }))
+    .filter((b) => b.expiry > now && b.expiry - now <= PERMANENT_PACKAGE_HORIZON_MS && b.amount > 0)
+    .sort((a, b) => a.expiry - b.expiry)
+
+  let remaining = round6(cost)
+  if (remaining <= 0) return valid
+  const next: ExpiryBucket[] = []
+  for (const b of valid) {
+    if (remaining > 0) {
+      const take = Math.min(b.amount, remaining)
+      const left = round6(b.amount - take)
+      remaining = round6(remaining - take)
+      if (left > 0) next.push({ expiry: b.expiry, amount: left })
+    } else {
+      next.push(b)
+    }
+  }
+  return next
 }
 
 /** 风控、调度与扣费始终使用和临期桶配套的可信余额。 */

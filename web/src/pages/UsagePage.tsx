@@ -10,6 +10,7 @@ import { useAccounts, useUsage } from '@/lib/queries'
 import type { UsageRow } from '@/lib/types'
 import { fmtCompact, fmtInt, fmtMs, pct } from '@/lib/utils'
 import { CreditsDailyPanel } from './CreditsDailyPanel'
+import { ExpirySchedulePanel } from './ExpirySchedulePanel'
 
 const RANGES = [
   { value: '1', label: '今日' },
@@ -18,7 +19,7 @@ const RANGES = [
   { value: '0', label: '全部' },
 ] as const
 type RangeValue = (typeof RANGES)[number]['value']
-type ViewMode = 'tokens' | 'credits'
+type ViewMode = 'tokens' | 'credits' | 'expiry'
 
 export function UsagePage() {
   const [view, setView] = useState<ViewMode>(() => (localStorage.getItem('wb_usage_view') as ViewMode) || 'credits')
@@ -53,7 +54,9 @@ export function UsagePage() {
         description={
           view === 'credits'
             ? '多周期积分与模型账本（UTC+8）：支持按日/周/月/全部下钻查看实测扣费、快照差分、Token 与请求明细。'
-            : '经网关转发的全部请求可靠性指标。汇总按天保留 90 天，明细保留最近 500 条。'
+            : view === 'expiry'
+              ? '按 UTC+8 自然日展示未来 7 天 / 30 天 / 全部限时积分包的到期分布与对应账号明细。'
+              : '经网关转发的全部请求可靠性指标。汇总按天保留 90 天，明细保留最近 500 条。'
         }
         actions={
           <div className="flex max-w-full min-w-0 flex-wrap items-center gap-2">
@@ -65,6 +68,7 @@ export function UsagePage() {
               }}
               options={[
                 { value: 'credits', label: '积分与模型账本' },
+                { value: 'expiry', label: '过期日历' },
                 { value: 'tokens', label: '请求可靠性' },
               ]}
             />
@@ -85,6 +89,8 @@ export function UsagePage() {
 
       {view === 'credits' ? (
         <CreditsDailyPanel />
+      ) : view === 'expiry' ? (
+        <ExpirySchedulePanel />
       ) : (
         <>
 

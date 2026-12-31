@@ -408,6 +408,7 @@ start_foreground_loop() {
   export PORT HOST DATABASE_PATH="$DATA_DIR/router.db"
   export FLR_ENTRY_FILE="$ENTRY" FLR_DATA_DIR="$DATA_DIR" FLR_RESTART_ON_EXIT=1
   export NODE_ENV=production
+  export FLR_RUNTIME_HINT=android-chroot
   export PATH="$(dirname "$node_bin"):$PATH"
 
   local rapid_exits=0

@@ -845,6 +845,8 @@ export function AccountsTable({
   const [confirm, setConfirm] = useState<Account | null>(null)
   /** 正在编辑防封设置的账号（null = 弹窗关闭）。 */
   const [safetyFor, setSafetyFor] = useState<Account | null>(null)
+  /** 正在查看逐日过期积分明细的账号（null = 弹窗关闭）。 */
+  const [expiryFor, setExpiryFor] = useState<Account | null>(null)
   const [selected, setSelected] = useState<Set<string>>(new Set())
   const [collapsed, setCollapsed] = useState<Set<string>>(new Set())
   /** 点击积分表头 `?` 展开/收起余额口径说明（照顾移动端无法 hover title 的场景）。 */
@@ -1160,7 +1162,7 @@ export function AccountsTable({
                 <TD>
                   <div className="flex max-w-48 min-w-0 items-center gap-1.5 font-medium">
                     <span className="min-w-0 truncate" title={a.nickname}>{a.nickname || '未命名'}</span>
-                    {mode && <PinBadge mode={mode} />}
+                    {mode && <PinBadge mode={mode} onClear={() => pinTo(a, null)} clearing={setPin.isPending} />}
                   </div>
                   <div className="flex items-center gap-2">
                     <div
@@ -1304,21 +1306,38 @@ export function AccountsTable({
                         >
                           已忽略过期临时额度
                         </div>
-                      ) : effExpiring > 0 ? (
-                        <div
-                          className="mt-0.5 flex items-center justify-end gap-1 text-[11px] font-normal whitespace-nowrap text-amber-500"
-                          title={a.creditsEarliestExpiry ? `最早到期时刻：${new Date(a.creditsEarliestExpiry).toLocaleString()}` : ''}
-                        >
-                          <span className="font-sans tabular-nums">临期 {fmtInt(effExpiring)}</span>
-                          {a.creditsEarliestExpiry && a.creditsEarliestExpiry > now && (
-                            <span className="text-[10px] whitespace-nowrap text-muted-foreground">
-                              · {fmtRelative(a.creditsEarliestExpiry, now)}到期
-                            </span>
-                          )}
-                        </div>
-                      ) : (
-                        <div className="mt-0.5 text-[10.5px] font-normal whitespace-nowrap text-muted-foreground">常规额度</div>
-                      )}
+                      ) : (() => {
+                        const futureTimed = Math.min(
+                          availCredits,
+                          (a.timedBuckets ?? []).reduce((s, b) => s + (b.expiry > now && b.amount > 0 ? b.amount : 0), 0),
+                        )
+                        if (effExpiring > 0 || futureTimed > 0) {
+                          return (
+                            <button
+                              type="button"
+                              onClick={() => setExpiryFor(a)}
+                              className="ml-auto mt-0.5 flex cursor-pointer items-center justify-end gap-1 text-[11px] font-normal whitespace-nowrap text-amber-600 transition hover:underline dark:text-amber-500"
+                              title="点击查看该账号全部限时包的逐日到期明细"
+                            >
+                              {effExpiring > 0 ? (
+                                <>
+                                  <span className="font-sans tabular-nums">临期 {fmtInt(effExpiring)}</span>
+                                  {a.creditsEarliestExpiry && a.creditsEarliestExpiry > now && (
+                                    <span className="text-muted-foreground text-[10px] whitespace-nowrap">
+                                      · {fmtRelative(a.creditsEarliestExpiry, now)}到期
+                                    </span>
+                                  )}
+                                </>
+                              ) : (
+                                <span className="font-sans tabular-nums">
+                                  限时 {fmtInt(futureTimed)} · 明细
+                                </span>
+                              )}
+                            </button>
+                          )
+                        }
+                        return <div className="mt-0.5 text-[10.5px] font-normal whitespace-nowrap text-muted-foreground">常规额度</div>
+                      })()}
                     </TD>
                   )
                 })()}
@@ -1337,13 +1356,21 @@ export function AccountsTable({
                     </MenuTrigger>
                     <MenuContent className="min-w-56">
                       <MenuLabel>指定账号</MenuLabel>
-                      <MenuItem active={mode === 'only'} onSelect={() => pinTo(a, 'only')}>
+                      <MenuItem active={mode === 'only'} onSelect={() => pinTo(a, mode === 'only' ? null : 'only')}>
                         <Pin strokeWidth={1.75} />
-                        <PinOption title="只用这个账号" desc="不可用时直接报错，不换号" checked={mode === 'only'} />
+                        <PinOption
+                          title="只用这个账号"
+                          desc={mode === 'only' ? '再次点击取消，恢复自动选号' : '不可用时直接报错，不换号'}
+                          checked={mode === 'only'}
+                        />
                       </MenuItem>
-                      <MenuItem active={mode === 'prefer'} onSelect={() => pinTo(a, 'prefer')}>
+                      <MenuItem active={mode === 'prefer'} onSelect={() => pinTo(a, mode === 'prefer' ? null : 'prefer')}>
                         <Star strokeWidth={1.75} />
-                        <PinOption title="优先用这个账号" desc="不可用时自动换号" checked={mode === 'prefer'} />
+                        <PinOption
+                          title="优先用这个账号"
+                          desc={mode === 'prefer' ? '再次点击取消，恢复自动选号' : '不可用时自动换号'}
+                          checked={mode === 'prefer'}
+                        />
                       </MenuItem>
                       {mode && (
                         <MenuItem onSelect={() => pinTo(a, null)}>
@@ -1489,7 +1516,82 @@ export function AccountsTable({
       </Dialog>
 
       <AccountSafetyDialog account={safetyFor} onClose={() => setSafetyFor(null)} />
+      <AccountExpiryDialog account={expiryFor} onClose={() => setExpiryFor(null)} />
     </>
+  )
+}
+
+/** 单个账号全部限时包的逐日到期明细弹窗（按 UTC+8 自然日汇总）。 */
+function AccountExpiryDialog({ account, onClose }: { account: Account | null; onClose: () => void }) {
+  const rows = useMemo(() => {
+    if (!account) return []
+    const now = Date.now()
+    const CST_OFFSET = 8 * 3_600_000
+    const DAY_MS = 86_400_000
+    const fmtDay = (ms: number) => new Date(ms + CST_OFFSET).toISOString().slice(0, 10)
+    const today = fmtDay(now)
+    const todayStartMs = Date.parse(`${today}T00:00:00+08:00`)
+    const source =
+      Array.isArray(account.timedBuckets) && account.timedBuckets.length > 0
+        ? account.timedBuckets
+        : account.expiryBuckets ?? []
+    const sorted = [...source]
+      .filter((b) => Number.isFinite(b.expiry) && b.expiry > now && Number.isFinite(b.amount) && b.amount > 0)
+      .sort((a, b) => a.expiry - b.expiry)
+    let cap = effectiveAvailableCredits(account, now)
+    const byDay = new Map<string, number>()
+    for (const b of sorted) {
+      if (cap <= 0) break
+      const take = Math.min(b.amount, cap)
+      cap = Math.round((cap - take) * 1e6) / 1e6
+      const day = fmtDay(b.expiry)
+      byDay.set(day, Math.round(((byDay.get(day) ?? 0) + take) * 1e6) / 1e6)
+    }
+    return [...byDay.entries()]
+      .sort(([a], [b]) => a.localeCompare(b))
+      .map(([day, amount]) => {
+        const daysLeft = Math.max(0, Math.round((Date.parse(`${day}T00:00:00+08:00`) - todayStartMs) / DAY_MS))
+        return { day, daysLeft, amount }
+      })
+  }, [account])
+
+  const total = rows.reduce((s, r) => s + r.amount, 0)
+
+  return (
+    <Dialog
+      open={account !== null}
+      onOpenChange={(o) => !o && onClose()}
+      title={account ? `${account.nickname || account.uid} · 限时积分到期明细` : '限时积分到期明细'}
+      description="按 UTC+8 自然日汇总该账号全部未过期限时包（已排除 >366 天永久包，受当前有效余额封顶）。"
+    >
+      <div className="space-y-2">
+        {rows.length === 0 ? (
+          <div className="text-muted-foreground py-6 text-center text-xs">
+            当前没有可显示的未过期限时包明细
+          </div>
+        ) : (
+          <div className="divide-y rounded-lg border">
+            {rows.map((r) => (
+              <div key={r.day} className="flex items-center justify-between gap-3 px-3.5 py-2.5 text-xs">
+                <div className="flex items-center gap-2">
+                  <span className="font-sans font-medium tabular-nums">{r.day}</span>
+                  <Badge tone={r.daysLeft <= 1 ? 'danger' : r.daysLeft <= 7 ? 'warning' : 'neutral'} className="h-[18px] px-1.5 text-[10.5px]">
+                    {r.daysLeft <= 0 ? '今天到期' : r.daysLeft === 1 ? '明天到期' : `${r.daysLeft} 天后`}
+                  </Badge>
+                </div>
+                <span className="font-sans text-[13px] font-semibold tabular-nums">{fmtInt(r.amount)}</span>
+              </div>
+            ))}
+          </div>
+        )}
+        {rows.length > 0 && (
+          <div className="text-muted-foreground flex items-center justify-between px-1 pt-1 text-xs">
+            <span>共 {fmtInt(rows.length)} 个到期日</span>
+            <span className="text-foreground font-sans font-semibold tabular-nums">合计 {fmtInt(total)}</span>
+          </div>
+        )}
+      </div>
+    </Dialog>
   )
 }
 

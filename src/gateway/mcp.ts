@@ -123,7 +123,7 @@ function formatImageSummaryLines(
 ): string {
   return images
     .map((x, i) => {
-      if (x.url !== '') return `${i + 1}. ${x.url}${x.size ? `（${x.size}）` : ''}`
+      if (x.url !== '') return `${i + 1}. ${x.url}${x.size ? ` （${x.size}）` : ''}`
       if (x.b64_json !== undefined && x.b64_json !== '') {
         if (returnImage) {
           if (inlinedFlags?.[i] === true) {

@@ -29,6 +29,8 @@ export interface Account {
   expiredUnrefreshed?: number
   /** 有效未过期到期桶明细（供前端跨时钟边界实时对齐扣减）。 */
   expiryBuckets?: Array<{ expiry: number; amount: number }>
+  /** 全量未过期限时包到期桶（8~366 天同样保留，供单号到期明细与过期日历使用）。 */
+  timedBuckets?: Array<{ expiry: number; amount: number }>
   /** 余额展示与汇总口径单位（缺省按供应商推断，仅 credit 计入全局积分池总额）。 */
   balanceUnit?: BalanceUnit
   coolKind: string
@@ -274,4 +276,35 @@ export interface AccountPin {
   uid: string
   mode: PinMode
   nickname: string
+}
+
+export interface ExpiryScheduleAccount {
+  uid: string
+  provider: string
+  realm: Realm
+  nickname: string
+  amount: number
+}
+
+export interface ExpiryScheduleDay {
+  day: string
+  daysLeft: number
+  total: number
+  accounts: ExpiryScheduleAccount[]
+}
+
+export interface ExpiryScheduleResponse {
+  ok: boolean
+  daysParam: '7' | '30' | 'all'
+  realm: 'all' | Realm
+  summary: {
+    today: string
+    totalTimed: number
+    windowTotal: number
+    within7d: number
+    within30d: number
+    bucketDays: number
+    accountCount: number
+  }
+  days: ExpiryScheduleDay[]
 }

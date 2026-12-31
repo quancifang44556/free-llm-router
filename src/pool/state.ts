@@ -47,6 +47,7 @@ import { BURN_SAMPLE_LIMIT, type BalanceSample } from './burn-rate.js'
 import {
   type BalanceUnit,
   type ExpiryBucket,
+  MAX_TIMED_BUCKETS,
   normalizeExpiryRounding,
   resolveEffectiveCredits,
   round6,
@@ -284,6 +285,8 @@ export interface AccountState {
   balanceUnit?: BalanceUnit
   /** 有效到期批次桶（按到期时刻升序，最多 8 桶），供跨到期时刻未刷新时实时扣减过期临时额度。 */
   expiryBuckets?: ExpiryBucket[]
+  /** 全量限时包到期批次桶（8~366 天同样保留，最多 90 桶），仅供按天过期日历展示，不参与 7 天调度。 */
+  timedBuckets?: ExpiryBucket[]
   /** CodeArts 原始申报额中由首批承担的舍入差，独立于正额批次。 */
   expiryRounding?: ExpiryBucket
   /**
@@ -486,8 +489,8 @@ function normalizeSamples(raw: unknown): BalanceSample[] {
   return out.length > BURN_SAMPLE_LIMIT ? out.slice(-BURN_SAMPLE_LIMIT) : out
 }
 
-/** 归一到期批次桶：丢弃非有限/非正值，按到期时刻升序并截断至最多 8 桶。 */
-function normalizeExpiryBuckets(raw: unknown): ExpiryBucket[] | undefined {
+/** 归一到期批次桶：丢弃非有限/非正值，按到期时刻升序并截断至指定上限。 */
+function normalizeExpiryBuckets(raw: unknown, maxBuckets = 8): ExpiryBucket[] | undefined {
   if (!Array.isArray(raw)) return undefined
   const out: ExpiryBucket[] = []
   for (const item of raw) {
@@ -502,7 +505,7 @@ function normalizeExpiryBuckets(raw: unknown): ExpiryBucket[] | undefined {
   }
   if (out.length === 0) return undefined
   out.sort((a, b) => a.expiry - b.expiry)
-  return out.length > 8 ? out.slice(0, 8) : out
+  return out.length > maxBuckets ? out.slice(0, maxBuckets) : out
 }
 
 function parseBalanceUnit(raw: unknown): BalanceUnit | undefined {
@@ -601,6 +604,7 @@ export function normalizeAccountState(raw: unknown, storedRealm?: string): Accou
     creditsEarliestExpiry: num('creditsEarliestExpiry', base.creditsEarliestExpiry),
     ...(parseBalanceUnit(o.balanceUnit) !== undefined ? { balanceUnit: parseBalanceUnit(o.balanceUnit)! } : {}),
     ...(normalizeExpiryBuckets(o.expiryBuckets) !== undefined ? { expiryBuckets: normalizeExpiryBuckets(o.expiryBuckets)! } : {}),
+    ...(normalizeExpiryBuckets(o.timedBuckets, MAX_TIMED_BUCKETS) !== undefined ? { timedBuckets: normalizeExpiryBuckets(o.timedBuckets, MAX_TIMED_BUCKETS)! } : {}),
     // ⚠️ 旧数据（升级前）没有该字段 ⇒ `[]`。补空是**必须**的：`undefined` 会让
     // `appendBalanceSample` 的展开抛 `TypeError`（整个余额刷新路径 500）。
     samples: normalizeSamples(o.samples),

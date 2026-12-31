@@ -16,6 +16,7 @@ import type {
   CreditsPeriodMode,
   CreditsPeriodSummary,
   CreditsWindowKind,
+  ExpiryScheduleResponse,
   LogEntry,
   PinMode,
   PoolCounts,
@@ -153,6 +154,16 @@ export function shiftCstMonth(month: string, offsetMonths: number): string {
   const y = Math.floor(total / 12)
   const mo = ((total % 12) + 12) % 12 + 1
   return `${y}-${String(mo).padStart(2, '0')}`
+}
+
+/** 按天过期积分日历（默认 30 天，支持 7 天 / 30 天 / 全部限时包）。 */
+export function useExpirySchedule(days: '7' | '30' | 'all' = '30') {
+  return useQuery({
+    queryKey: ['credits-expiry-schedule', days],
+    queryFn: ({ signal }) => api<ExpiryScheduleResponse>(`/admin/credits/expiry-schedule?days=${days}`, { signal }),
+    staleTime: 60_000,
+    placeholderData: keepPreviousData,
+  })
 }
 
 export function useCreditsSummary(params: {

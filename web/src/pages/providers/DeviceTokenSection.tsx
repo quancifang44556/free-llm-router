@@ -1,9 +1,23 @@
+import { useEffect, useState } from 'react'
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
-import { RefreshCw, ShieldCheck } from 'lucide-react'
+import {
+  ChevronDown,
+  ChevronUp,
+  ExternalLink,
+  Monitor,
+  RefreshCw,
+  Server,
+  ShieldCheck,
+  Smartphone,
+} from 'lucide-react'
 import { toast } from 'sonner'
 import { Button } from '@/components/ui/button'
+import { Segmented } from '@/components/ui/misc'
 import { api } from '@/lib/api'
 import { cn, fmtInt } from '@/lib/utils'
+
+type DeviceTokenHostRuntime = 'windows' | 'macos' | 'linux' | 'docker' | 'android-chroot' | 'workers'
+type GuideTab = 'windows' | 'linux' | 'android'
 
 interface DeviceTokenAutoStatus {
   enabled: boolean
@@ -12,6 +26,12 @@ interface DeviceTokenAutoStatus {
   lastSuccessAt: number
   nextAttemptAt: number
   lastError: string
+}
+
+interface DeviceTokenHostInfo {
+  runtime: DeviceTokenHostRuntime
+  canAutoDetectWin: boolean
+  sdkDetected: boolean
 }
 
 interface DeviceTokenStatus {
@@ -33,19 +53,39 @@ interface DeviceTokenStatus {
   fileConfigured: boolean
   fileError: string
   auto: DeviceTokenAutoStatus
+  host?: DeviceTokenHostInfo
 }
 
 const SOURCE_LABELS: Record<DeviceTokenStatus['source'], string> = {
-  account_push: '按号推送',
+  account_push: '按号独立推送',
   file: '文件热读',
-  auto: '本机自动',
-  push: '内存推送',
+  auto: 'Windows 本机自动',
+  push: '手机 / 远程推送',
   credential: '凭据自带',
-  static: '静态配置',
+  static: '静态环境变量',
   none: '未配置',
 }
 
-const ANDROID_HELPER_DESC = '手机上必须已安装官方 WorkBuddy App（助手运行时直接调用其内置的国内图灵盾库 libturingbase.so；官方 App 无需打开、内部也无需登录，但不可卸载）。助手自身只有约 62 KB 且完全开源（tools/android-token-helper）。下载安装后，既可填 http://127.0.0.1:11451 推给本机 chroot 网关，也可填电脑局域网 IP（如 http://192.168.x.x:11451）或公网域名，推给电脑或远程网关使用。'
+const HOST_LABELS: Record<DeviceTokenHostRuntime, string> = {
+  windows: 'Windows 本地',
+  macos: 'macOS 本地',
+  linux: 'Linux',
+  docker: 'Linux · Docker',
+  'android-chroot': '安卓 chroot',
+  workers: 'Cloudflare Workers',
+}
+
+const STALE_WINDOW_MS = 15 * 60 * 1000
+const SOON_THRESHOLD_MS = 3 * 60 * 1000
+
+const ANDROID_HELPER_DESC =
+  '手机上必须已安装官方 WorkBuddy App（助手运行时直接调用其内置的国内图灵盾库 libturingbase.so；官方 App 无需打开、内部也无需登录，但不可卸载）。助手自身只有约 65 KB 且完全开源（tools/android-token-helper）。下载安装后，既可填 http://127.0.0.1:11451 推给本机 chroot 网关，也可填电脑局域网 IP（如 http://192.168.x.x:11451）或公网域名，推给电脑或远程网关使用。'
+
+function runtimeToGuideTab(runtime: DeviceTokenHostRuntime | undefined): GuideTab {
+  if (runtime === 'windows') return 'windows'
+  if (runtime === 'android-chroot') return 'android'
+  return 'linux'
+}
 
 function fmtRelativeTime(ts: number): string {
   if (!ts || ts <= 0) return '—'
@@ -57,13 +97,141 @@ function fmtRelativeTime(ts: number): string {
   return `${Math.floor(min / 60)} 小时前`
 }
 
+function fmtCountdown(ms: number): string {
+  if (ms <= 0) return '已到期'
+  const totalSec = Math.ceil(ms / 1000)
+  if (totalSec < 60) return `${totalSec} 秒`
+  const min = Math.floor(totalSec / 60)
+  const sec = totalSec % 60
+  if (min < 60) return sec > 0 ? `${min} 分 ${sec} 秒` : `${min} 分钟`
+  const hr = Math.floor(min / 60)
+  const remMin = min % 60
+  return remMin > 0 ? `${hr} 小时 ${remMin} 分` : `${hr} 小时`
+}
+
+function tokenFormDesc(status: DeviceTokenStatus): string {
+  if (status.tokenLen <= 0) return '暂无令牌'
+  if (status.downgraded) return '离线降级票'
+  if (status.tokenLen >= 8000) return '完整桌面票'
+  return '真机紧凑票'
+}
+
+function computeHealthMeter(status: DeviceTokenStatus | undefined, now: number): {
+  pct: number
+  barClass: string
+  leftText: string
+  rightText: string
+  dotClass: string
+  stateLabel: string
+  isSoon: boolean
+} {
+  if (!status) {
+    return {
+      pct: 0,
+      barClass: 'bg-zinc-300 dark:bg-zinc-700',
+      leftText: '正在检测设备令牌状态…',
+      rightText: '—',
+      dotClass: 'bg-zinc-400',
+      stateLabel: '检测中…',
+      isSoon: false,
+    }
+  }
+  if (status.expired) {
+    return {
+      pct: 0,
+      barClass: 'bg-[#FF453A]',
+      leftText: '令牌已过期停发，请刷新或检查推送来源',
+      rightText: '已超期',
+      dotClass: 'bg-[#FF453A]',
+      stateLabel: '已超期停发',
+      isSoon: false,
+    }
+  }
+  if (!status.ready) {
+    return {
+      pct: 0,
+      barClass: 'bg-zinc-300 dark:bg-zinc-700',
+      leftText: status.host?.runtime === 'windows' && !status.host.sdkDetected
+        ? '未检测到国服 WorkBuddy，安装后点「立即刷新」即可自动出票'
+        : '当前未收到可用设备令牌，请展开下方渠道说明配置',
+      rightText: '0%',
+      dotClass: 'bg-zinc-400',
+      stateLabel: '未就绪',
+      isSoon: false,
+    }
+  }
+
+  // 有显式 expiresAt：按 [base, expiresAt] 计算剩余比例；否则按 15 分钟陈旧窗计算新鲜度。
+  const baseTs =
+    status.updatedAt > 0 && status.issuedAt
+      ? Math.min(status.updatedAt, status.issuedAt)
+      : status.updatedAt || status.issuedAt || 0
+
+  if (status.expiresAt > 0) {
+    const remaining = status.expiresAt - now
+    if (remaining <= 0) {
+      return {
+        pct: 0,
+        barClass: 'bg-[#FF453A]',
+        leftText: '已到期，等待下一轮刷新',
+        rightText: '已到期',
+        dotClass: 'bg-[#FF453A]',
+        stateLabel: '已到期',
+        isSoon: false,
+      }
+    }
+    const span = baseTs > 0 && status.expiresAt > baseTs ? status.expiresAt - baseTs : Math.max(remaining, STALE_WINDOW_MS)
+    const pct = Math.max(0, Math.min(100, Math.round((remaining / span) * 100)))
+    const isSoon = remaining <= SOON_THRESHOLD_MS
+    const warn = Boolean(status.stale || status.downgraded || isSoon)
+    return {
+      pct,
+      barClass: warn ? 'bg-[#FF9F0A]' : 'bg-[#30D158]',
+      leftText: `有效剩余约 ${fmtCountdown(remaining)}`,
+      rightText: `${pct}%`,
+      dotClass: warn ? 'bg-[#FF9F0A]' : 'bg-[#30D158]',
+      stateLabel: status.downgraded
+        ? '离线降级'
+        : status.stale
+          ? '已陈旧'
+          : isSoon
+            ? '即将到期'
+            : '已就绪',
+      isSoon,
+    }
+  }
+
+  const age = baseTs > 0 ? Math.max(0, now - baseTs) : 0
+  const remaining = Math.max(0, STALE_WINDOW_MS - age)
+  const pct = baseTs > 0 ? Math.max(0, Math.min(100, Math.round((remaining / STALE_WINDOW_MS) * 100))) : 100
+  const isSoon = baseTs > 0 && remaining > 0 && remaining <= SOON_THRESHOLD_MS
+  const warn = Boolean(status.stale || status.downgraded || isSoon)
+  return {
+    pct: status.stale ? 0 : pct,
+    barClass: warn ? 'bg-[#FF9F0A]' : 'bg-[#30D158]',
+    leftText: status.stale
+      ? '已超过 15 分钟未更新，请检查刷新任务'
+      : baseTs > 0
+        ? `新鲜度窗口剩余约 ${fmtCountdown(remaining)}`
+        : '当前令牌有效（无固定到期时间）',
+    rightText: status.stale ? '已陈旧' : `${pct}%`,
+    dotClass: warn ? 'bg-[#FF9F0A]' : 'bg-[#30D158]',
+    stateLabel: status.downgraded ? '离线降级' : status.stale ? '已陈旧' : isSoon ? '即将陈旧' : '已就绪',
+    isSoon,
+  }
+}
+
 /**
- * 国内版 Buddy 设备令牌（`X-Device-Token`）脱敏状态卡片。
+ * 国内版 Buddy 设备令牌（`X-Device-Token`）可视化状态与全平台适配引导卡片。
  *
- * 仅展示状态、来源、前缀（如 `v3:`）、长度与新鲜度，绝不回显令牌正文。
+ * 仅展示状态、来源、前缀（如 `v3:`）、长度、新鲜度进度与宿主机形态，绝不回显令牌正文。
  */
 export function DeviceTokenSection() {
   const qc = useQueryClient()
+  const [guideOpen, setGuideOpen] = useState<boolean | null>(null)
+  const [guideTab, setGuideTab] = useState<GuideTab | null>(null)
+  const [now, setNow] = useState(() => Date.now())
+
   const q = useQuery({
     queryKey: ['device-token-status'],
     queryFn: () => api<{ ok: boolean; status: DeviceTokenStatus }>('/admin/device-token'),
@@ -77,6 +245,13 @@ export function DeviceTokenSection() {
       return Math.max(1000, Math.min(60_000, current.expiresAt - Date.now()))
     },
   })
+
+  // 每 15 秒轻量更新本地倒计时与进度条
+  useEffect(() => {
+    const id = window.setInterval(() => setNow(Date.now()), 15_000)
+    return () => window.clearInterval(id)
+  }, [])
+
   const refresh = useMutation({
     mutationFn: () =>
       api<{ ok: boolean; refreshed: boolean; status: DeviceTokenStatus }>('/admin/device-token/refresh', {
@@ -84,6 +259,7 @@ export function DeviceTokenSection() {
       }),
     onSuccess: (res) => {
       qc.setQueryData(['device-token-status'], { ok: true, status: res.status })
+      setNow(Date.now())
       if (res.status.ready) toast.success('设备令牌状态已刷新')
       else toast.info('已重新检查，当前暂无可用设备令牌')
     },
@@ -91,22 +267,35 @@ export function DeviceTokenSection() {
   })
 
   const status = q.data?.status
-  const [dotClass, stateLabel] = q.isError ? ['bg-zinc-400', '读取失败']
-    : !status ? ['bg-zinc-400', '检测中…']
-    : status.expired ? ['bg-[#FF453A]', '已超期停发']
-    : !status.ready ? ['bg-zinc-400', '未就绪']
-    : status.stale ? ['bg-[#FF9F0A]', '已陈旧']
-    : ['bg-[#30D158]', '已就绪']
+  const hostRuntime = status?.host?.runtime
+  const healthy = Boolean(status && status.ready && !status.stale && !status.expired && !status.downgraded)
+  const resolvedGuideOpen = guideOpen !== null ? guideOpen : !healthy
+  const resolvedGuideTab: GuideTab = guideTab ?? runtimeToGuideTab(hostRuntime)
+  const meter = computeHealthMeter(status, now)
+  const [dotClass, stateLabel] = q.isError ? ['bg-zinc-400', '读取失败'] : [meter.dotClass, meter.stateLabel]
+
+  const nextAutoText =
+    status?.auto.enabled && status.auto.nextAttemptAt > now
+      ? `下次自动刷新：约 ${fmtCountdown(status.auto.nextAttemptAt - now)}后`
+      : status?.auto.enabled
+        ? '每 4 分钟自动刷新'
+        : ''
 
   return (
     <div className="min-w-0 px-4 pt-4 sm:px-6">
       <div className="min-w-0 rounded-xl border border-black/[0.06] bg-black/[0.02] p-3.5 dark:border-white/[0.07] dark:bg-white/[0.03]">
+        {/* 顶部：标题 + 宿主机运行态徽标 + 状态胶囊 + 刷新按钮 */}
         <div className="flex min-w-0 flex-wrap items-center justify-between gap-2">
-          <div className="flex min-w-0 items-center gap-2 text-[13px] font-medium">
+          <div className="flex min-w-0 flex-wrap items-center gap-2 text-[13px] font-medium">
             <ShieldCheck className="text-muted-foreground size-4 shrink-0" strokeWidth={1.75} />
             <span className="truncate">设备令牌（X-Device-Token）</span>
+            {hostRuntime && (
+              <span className="text-muted-foreground inline-flex shrink-0 items-center rounded-full border border-black/[0.06] bg-black/[0.03] px-2 py-0.5 text-[10.5px] font-normal dark:border-white/[0.08] dark:bg-white/[0.05]">
+                {HOST_LABELS[hostRuntime]}
+              </span>
+            )}
             <span className="inline-flex shrink-0 items-center gap-1.5 rounded-full border border-black/[0.06] bg-white px-2 py-0.5 text-[11px] font-medium dark:border-white/[0.08] dark:bg-[#18181C]">
-              <span className={cn('w-1.5 h-1.5 rounded-full', dotClass)} />
+              <span className={cn('size-1.5 rounded-full', dotClass)} />
               {stateLabel}
             </span>
           </div>
@@ -122,34 +311,81 @@ export function DeviceTokenSection() {
           </Button>
         </div>
 
+        {/* 可视化有效期 / 新鲜度进度条 */}
+        <div className="mt-3 space-y-1.5">
+          <div className="h-2 w-full overflow-hidden rounded-full bg-black/[0.07] dark:bg-white/[0.09]">
+            <div
+              className={cn('h-full rounded-full transition-all duration-500 ease-out', meter.barClass)}
+              style={{ width: `${meter.pct}%` }}
+            />
+          </div>
+          <div className="text-muted-foreground flex flex-wrap items-center justify-between gap-x-3 gap-y-0.5 text-[11px]">
+            <span className="min-w-0 break-words">{meter.leftText}</span>
+            <div className="flex shrink-0 items-center gap-2 font-sans tabular-nums">
+              {nextAutoText && <span>{nextAutoText}</span>}
+              <span className="text-foreground font-medium">{meter.rightText}</span>
+            </div>
+          </div>
+        </div>
+
+        {/* 4 格紧凑 Bento 状态微卡 */}
         {status && (
-          <div className="text-muted-foreground mt-2.5 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs">
-            <span>
-              来源：<span className="text-foreground font-medium">{SOURCE_LABELS[status.source]}</span>
-            </span>
-            {status.tokenLen > 0 && (
-              <span className="font-sans tabular-nums">
-                摘要：<span className="text-foreground font-mono text-[11.5px]">{status.tokenPrefix || '***'}</span> ·{' '}
-                {fmtInt(status.tokenLen)} B
-              </span>
-            )}
-            {status.platform && <span>来源平台 {status.platform}</span>}
-            {status.issuedAt && (
-              <span className="font-sans tabular-nums">签发于 {fmtRelativeTime(status.issuedAt)}</span>
-            )}
-            {status.downgraded && <span className="text-amber-600 dark:text-amber-400">离线降级</span>}
-            {status.updatedAt > 0 && (
-              <span className="font-sans tabular-nums">更新：{fmtRelativeTime(status.updatedAt)}</span>
-            )}
-            {status.pushedAccountCount > 0 && (
-              <span className="font-sans tabular-nums">按号推送有效数 {status.pushedAccountCount}</span>
-            )}
-            {status.maxAgeSeconds != null && status.maxAgeSeconds > 0 && (
-              <span className="font-sans tabular-nums">硬过期上限：{status.maxAgeSeconds}s</span>
-            )}
+          <div className="mt-3 grid grid-cols-2 gap-2 sm:grid-cols-4">
+            <div className="min-w-0 rounded-lg border border-black/[0.05] bg-white px-2.5 py-2 dark:border-white/[0.06] dark:bg-[#141418]">
+              <div className="text-muted-foreground truncate text-[10.5px]">当前供给渠道</div>
+              <div className="mt-0.5 truncate text-[12px] font-medium" title={SOURCE_LABELS[status.source]}>
+                {SOURCE_LABELS[status.source]}
+              </div>
+              <div className="text-muted-foreground truncate text-[10.5px]">
+                {status.platform ? `声明平台：${status.platform}` : status.pushedAccountCount > 0 ? `按号有效 ${status.pushedAccountCount}` : '—'}
+              </div>
+            </div>
+            <div className="min-w-0 rounded-lg border border-black/[0.05] bg-white px-2.5 py-2 dark:border-white/[0.06] dark:bg-[#141418]">
+              <div className="text-muted-foreground truncate text-[10.5px]">令牌形态</div>
+              <div className="mt-0.5 truncate font-sans text-[12px] font-medium tabular-nums">
+                {status.tokenLen > 0 ? `${fmtInt(status.tokenLen)} B` : '—'}
+              </div>
+              <div className="text-muted-foreground truncate text-[10.5px]">
+                {status.tokenPrefix ? `${status.tokenPrefix} · ` : ''}
+                {tokenFormDesc(status)}
+              </div>
+            </div>
+            <div className="min-w-0 rounded-lg border border-black/[0.05] bg-white px-2.5 py-2 dark:border-white/[0.06] dark:bg-[#141418]">
+              <div className="text-muted-foreground truncate text-[10.5px]">最近签发 / 更新</div>
+              <div
+                className="mt-0.5 truncate font-sans text-[12px] font-medium tabular-nums"
+                title={status.updatedAt > 0 ? new Date(status.updatedAt).toLocaleString() : undefined}
+              >
+                {status.updatedAt > 0 ? fmtRelativeTime(status.updatedAt) : status.issuedAt ? fmtRelativeTime(status.issuedAt) : '—'}
+              </div>
+              <div
+                className="text-muted-foreground truncate text-[10.5px]"
+                title={status.issuedAt ? new Date(status.issuedAt).toLocaleString() : undefined}
+              >
+                {status.issuedAt ? `签发 ${fmtRelativeTime(status.issuedAt)}` : '无外层时间戳'}
+              </div>
+            </div>
+            <div className="min-w-0 rounded-lg border border-black/[0.05] bg-white px-2.5 py-2 dark:border-white/[0.06] dark:bg-[#141418]">
+              <div className="text-muted-foreground truncate text-[10.5px]">刷新节奏 / 上限</div>
+              <div className="mt-0.5 truncate font-sans text-[12px] font-medium tabular-nums">
+                {status.auto.enabled
+                  ? '每 4 分钟自动'
+                  : status.expiresAt > now
+                    ? `剩 ${fmtCountdown(status.expiresAt - now)}`
+                    : status.fileConfigured
+                      ? '文件 5s 热读'
+                      : '待配置'}
+              </div>
+              <div className="text-muted-foreground truncate text-[10.5px] font-sans tabular-nums">
+                {status.maxAgeSeconds != null && status.maxAgeSeconds > 0
+                  ? `硬上限 ${status.maxAgeSeconds}s`
+                  : '建议 3–4 分钟刷新'}
+              </div>
+            </div>
           </div>
         )}
 
+        {/* 异常与告警区 */}
         {status?.maxAgeSeconds === null && (
           <p role="alert" className="text-danger mt-2 text-xs">
             DEVICE_TOKEN_MAX_AGE_SECONDS 配置无效，已停用动态记录。请填写 0 到 86400 的整数。
@@ -160,47 +396,209 @@ export function DeviceTokenSection() {
             令牌已达到推送有效期或 DEVICE_TOKEN_MAX_AGE_SECONDS 上限，已停发。
           </div>
         )}
-        {status && [
-          status.fileError && `文件读取异常：${status.fileError}`,
-          status.auto.lastError && `自动供给异常：${status.auto.lastError}`,
-          status.ready && status.stale && '距签发或更新已超过 15 分钟，请检查刷新来源。',
-        ].map((message) => message && (
-          <div key={message} className="mt-2 rounded-lg border border-[#FF9F0A]/30 bg-[#FF9F0A]/[0.08] px-2.5 py-1.5 text-[11.5px] text-[#B25000] break-words [overflow-wrap:anywhere] dark:text-[#FFD60A]">
-            {message}
-          </div>
-        ))}
-        <p className="text-muted-foreground mt-2 text-[11.5px] leading-relaxed break-words">
-          未配置时不发送设备头。按号记录过期后仅该号停发，删除记录即可恢复文件或全局来源。
-          {status?.ready
-            ? '仅对国内版 Buddy 生效（登录 / 续期 / 对话 / 计费全链路注入，支持最高 64 KiB 完整真机令牌）。设备令牌需每 3–4 分钟定时刷新（非一次即可）；首次启用后请重新微信扫码登录一次。'
-            : '国内版 Buddy 需持续刷新的官方设备令牌（官方无 Linux 原生 SDK，支持最高 64 KiB 完整真机令牌）。Windows 安装官方 WorkBuddy 客户端可本机零配置自动探测；Linux / Docker / ARM 部署可在任意装有官方 WorkBuddy 的 Windows 电脑用本地包 scripts/device-token/generate.cjs 加 --push 与 --ttl 900 每 3–4 分钟定时远程推送（或用 wine 写 DEVICE_TOKEN_FILE）。国际版与其他渠道无需安装。'}
-        </p>
+        {status &&
+          [
+            status.fileError && `文件读取异常：${status.fileError}`,
+            status.auto.lastError && `自动供给异常：${status.auto.lastError}`,
+            status.ready && status.stale && '距签发或更新已超过 15 分钟，请检查刷新来源。',
+          ].map(
+            (message) =>
+              message && (
+                <div
+                  key={message}
+                  className="mt-2 rounded-lg border border-[#FF9F0A]/30 bg-[#FF9F0A]/[0.08] px-2.5 py-1.5 text-[11.5px] text-[#B25000] break-words [overflow-wrap:anywhere] dark:text-[#FFD60A]"
+                >
+                  {message}
+                </div>
+              ),
+          )}
 
         <div className="mt-2 rounded-lg border border-[#FF9F0A]/25 bg-[#FF9F0A]/[0.06] px-2.5 py-2 text-[11.5px] leading-relaxed text-[#9A4A00] break-words dark:text-[#FFD60A]">
-          国内版如遇 401/12153，网关在 5 分钟内连掉 2 个健康号后会自动触发 2 分钟止损熔断（配置了国际服时自动容灾）；切勿短时间批量反复重登多个账号，否则容易升级为 11140 限制，建议先单号低频验证。
+          仅对国内版 Buddy 生效（国际版与其他渠道无需此令牌）。如遇 401/12153，网关在 5 分钟内连掉 2 个健康号后会自动触发 2 分钟止损熔断；切勿短时间批量反复重登多个账号，否则容易升级为 11140 限制。
         </div>
 
-        <div className="mt-2.5 rounded-lg border border-black/[0.06] bg-white/70 p-2.5 text-[11.5px] leading-relaxed dark:border-white/[0.07] dark:bg-white/[0.02]">
-          <div className="text-foreground font-medium">只有安卓手机、没有电脑？用免 Root「Token 助手」App</div>
-            <p className="text-muted-foreground mt-1">
-            {ANDROID_HELPER_DESC}
-          </p>
-          <p className="text-muted-foreground mt-1">
-            <span className="text-foreground font-medium">需要登录吗？</span> Token 助手本身无需登录任何账号（令牌只与手机设备指纹有关）。但若网关里的国内版账号此前已失效/被吊销，首次推送成功后仍需在面板重新微信扫码登录一次以绑定有效令牌。
-          </p>
-          <p className="text-muted-foreground mt-1">
-            <span className="text-foreground font-medium">后台保活与开源：</span> 开启自动续期开关（默认 180 秒）、点「忽略电池优化」，并在小米 / vivo / OPPO / 华为等系统里手动允许「自启动」并锁定最近任务卡片，切勿手动强行停止。Token 助手为 MIT 开源（源码在 tools/android-token-helper），欢迎其他项目参考。
-          </p>
-          <div className="mt-2 flex flex-wrap items-center gap-2">
-            <a
-              href="https://github.com/NandaNg314/free-llm-router/releases/latest"
-              target="_blank"
-              rel="noreferrer"
-              className="inline-flex items-center rounded-md border border-black/[0.08] bg-white px-2.5 py-1 text-[11.5px] font-medium text-foreground transition hover:bg-black/[0.03] dark:border-white/[0.1] dark:bg-[#18181C] dark:hover:bg-white/[0.06]"
+        {/* 渠道引导区：健康时默认折叠，异常/未就绪时默认展开 */}
+        <div className="mt-2.5">
+          {healthy && (
+            <button
+              type="button"
+              onClick={() => setGuideOpen(!resolvedGuideOpen)}
+              className="text-muted-foreground hover:text-foreground inline-flex cursor-pointer items-center gap-1 text-[11.5px] font-medium transition-colors"
             >
-              前往 Releases 下载 Token 助手 APK
-            </a>
-          </div>
+              {resolvedGuideOpen ? (
+                <ChevronUp className="size-3.5" strokeWidth={1.75} />
+              ) : (
+                <ChevronDown className="size-3.5" strokeWidth={1.75} />
+              )}
+              {resolvedGuideOpen ? '收起刷票接入与切换说明' : '查看刷票接入与切换说明'}
+            </button>
+          )}
+
+          {resolvedGuideOpen && (
+            <div className={cn('space-y-2.5', healthy && 'mt-2')}>
+              <Segmented<GuideTab>
+                value={resolvedGuideTab}
+                onChange={setGuideTab}
+                className="h-auto w-full flex-wrap [&_button]:min-w-0 [&_button]:flex-1 [&_button]:px-2 [&_button]:text-xs"
+                options={[
+                  {
+                    value: 'windows',
+                    label: (
+                      <span className="inline-flex items-center gap-1 whitespace-nowrap">
+                        <Monitor className="size-3.5 shrink-0" strokeWidth={1.75} />
+                        Windows
+                      </span>
+                    ),
+                  },
+                  {
+                    value: 'linux',
+                    label: (
+                      <span className="inline-flex items-center gap-1 whitespace-nowrap">
+                        <Server className="size-3.5 shrink-0" strokeWidth={1.75} />
+                        Linux/Docker
+                      </span>
+                    ),
+                  },
+                  {
+                    value: 'android',
+                    label: (
+                      <span className="inline-flex items-center gap-1 whitespace-nowrap">
+                        <Smartphone className="size-3.5 shrink-0" strokeWidth={1.75} />
+                        安卓手机
+                      </span>
+                    ),
+                  },
+                ]}
+              />
+
+              {resolvedGuideTab === 'windows' && (
+                <div
+                  className={cn(
+                    'rounded-lg border p-2.5 text-[11.5px] leading-relaxed break-words',
+                    !status?.ready
+                      ? 'border-[#0071E3]/25 bg-[#0071E3]/[0.05] dark:border-[#0A84FF]/30 dark:bg-[#0A84FF]/[0.08]'
+                      : 'border-black/[0.06] bg-white/70 dark:border-white/[0.07] dark:bg-white/[0.02]',
+                  )}
+                >
+                  <div className="text-foreground flex flex-wrap items-center justify-between gap-2 font-medium">
+                    <span className="inline-flex items-center gap-1.5">
+                      <Monitor className="size-3.5 shrink-0" strokeWidth={1.75} />
+                      Windows 用户：安装「国服」WorkBuddy 即可零配置自动刷票
+                    </span>
+                    {hostRuntime === 'windows' && (
+                      <span
+                        className={cn(
+                          'rounded-full px-2 py-0.5 text-[10.5px] font-medium',
+                          status?.host?.sdkDetected
+                            ? 'bg-[#30D158]/15 text-[#1B7A34] dark:text-[#30D158]'
+                            : 'bg-black/[0.06] text-muted-foreground dark:bg-white/[0.08]',
+                        )}
+                      >
+                        {status?.host?.sdkDetected ? '已检测到国服 SDK' : '未检测到国服 SDK'}
+                      </span>
+                    )}
+                  </div>
+                  <ul className="text-muted-foreground mt-1.5 list-disc space-y-1 pl-4">
+                    <li>
+                      <span className="text-foreground font-medium">必须安装国服版（www.workbuddy.cn）：</span>
+                      请勿下载成国际版（workbuddy.ai），国际版内置的是海外 SDK，网关会自动跳过且无法用于国内版 Buddy。
+                    </li>
+                    <li>
+                      <span className="text-foreground font-medium">只需安装，无需打开、无需登录：</span>
+                      本机网关会自动探测其内置的 <code className="font-mono text-[11px]">native/turing-sdk</code>，每 4 分钟自动刷新一次令牌，不占用登录态、不会互踢账号，请勿卸载。
+                    </li>
+                    <li>
+                      <span className="text-foreground font-medium">先启动网关后安装？</span>
+                      装完国服 WorkBuddy 后直接点右上角「立即刷新」（无需重启网关）即可自动生效；远程 Linux / Docker 网关也可由任意装了国服 WorkBuddy 的 Windows 电脑运行 <code className="font-mono text-[11px]">scripts/device-token/generate.cjs --push</code> 定时推票。
+                    </li>
+                  </ul>
+                  <div className="mt-2 flex flex-wrap items-center gap-2">
+                    <a
+                      href="https://www.workbuddy.cn/"
+                      target="_blank"
+                      rel="noreferrer"
+                      className="text-foreground inline-flex items-center gap-1 rounded-md border border-black/[0.08] bg-white px-2.5 py-1 text-[11.5px] font-medium transition hover:bg-black/[0.03] dark:border-white/[0.1] dark:bg-[#18181C] dark:hover:bg-white/[0.06]"
+                    >
+                      前往国服官网下载 WorkBuddy
+                      <ExternalLink className="size-3 shrink-0" strokeWidth={1.75} />
+                    </a>
+                  </div>
+                </div>
+              )}
+
+              {resolvedGuideTab === 'linux' && (
+                <div className="rounded-lg border border-black/[0.06] bg-white/70 p-2.5 text-[11.5px] leading-relaxed break-words dark:border-white/[0.07] dark:bg-white/[0.02]">
+                  <div className="text-foreground flex items-center gap-1.5 font-medium">
+                    <Server className="size-3.5 shrink-0" strokeWidth={1.75} />
+                    Linux / Docker 部署：三种外部供票渠道
+                  </div>
+                  <p className="text-muted-foreground mt-1">
+                    官方 WorkBuddy 不提供 Linux 原生图灵盾库，网关本身无需安装 WorkBuddy，可按以下优先级任选一种持续推送（建议每 3–4 分钟刷新）：
+                  </p>
+                  <ol className="text-muted-foreground mt-1.5 list-decimal space-y-1 pl-4">
+                    <li>
+                      <span className="text-foreground font-medium">推荐 · 安卓手机远程推送：</span>
+                      使用免 Root「Token 助手」APK 或 Root 模块版，调真机 <code className="font-mono text-[11px]">libturingbase.so</code> 定时 <code className="font-mono text-[11px]">PUT /admin/device-token</code> 推给本网关，真机指纹最稳。
+                    </li>
+                    <li>
+                      <span className="text-foreground font-medium">Windows 电脑定时远程推票：</span>
+                      在任意装有国服 WorkBuddy（<code className="font-mono text-[11px]">www.workbuddy.cn</code>）的 Windows 电脑运行本地包 <code className="font-mono text-[11px]">scripts/device-token/generate.cjs --push &lt;网关地址&gt; --api-key &lt;主密钥&gt; --ttl 900</code>。
+                    </li>
+                    <li>
+                      <span className="text-muted-foreground font-medium">不推荐 · 文件热读（DEVICE_TOKEN_FILE）：</span>
+                      支持单文件或按号目录 5s 热读，但 Linux 下通过 Wine 模拟硬件生成的令牌易被腾讯风控异步吊销（12153），仅作历史兼容。
+                    </li>
+                  </ol>
+                  <div className="mt-2 flex flex-wrap items-center gap-2">
+                    <a
+                      href="https://github.com/NandaNg314/free-llm-router/releases/latest"
+                      target="_blank"
+                      rel="noreferrer"
+                      className="text-foreground inline-flex items-center gap-1 rounded-md border border-black/[0.08] bg-white px-2.5 py-1 text-[11.5px] font-medium transition hover:bg-black/[0.03] dark:border-white/[0.1] dark:bg-[#18181C] dark:hover:bg-white/[0.06]"
+                    >
+                      前往 Releases 获取推送工具
+                      <ExternalLink className="size-3 shrink-0" strokeWidth={1.75} />
+                    </a>
+                  </div>
+                </div>
+              )}
+
+              {resolvedGuideTab === 'android' && (
+                <div className="rounded-lg border border-black/[0.06] bg-white/70 p-2.5 text-[11.5px] leading-relaxed break-words dark:border-white/[0.07] dark:bg-white/[0.02]">
+                  <div className="text-foreground flex items-center gap-1.5 font-medium">
+                    <Smartphone className="size-3.5 shrink-0" strokeWidth={1.75} />
+                    安卓 chroot / 纯手机用户：免 Root APK 或 Root 模块版
+                  </div>
+                  <p className="text-muted-foreground mt-1">{ANDROID_HELPER_DESC}</p>
+                  <ul className="text-muted-foreground mt-1.5 list-disc space-y-1 pl-4">
+                    <li>
+                      <span className="text-foreground font-medium">免 Root Token 助手 APK（约 65 KB，MIT 开源）：</span>
+                      开启自动续期（默认 180 秒）、点「忽略电池优化」，并在小米 / vivo / OPPO / 华为等系统手动允许「自启动」并锁定最近任务卡片，切勿强行停止。
+                    </li>
+                    <li>
+                      <span className="text-foreground font-medium">Root 模块版（作者酷安 @Enki_Ng，内置 WebUI）：</span>
+                      KernelSU / SukiSU / Magisk 刷入后自动加 Doze 白名单与硬件 RTC 唤醒，无需手动设置自启动与锁卡片。
+                    </li>
+                    <li>
+                      <span className="text-foreground font-medium">无需登录：</span>
+                      官方 WorkBuddy 只需保持安装（无需打开、无需登录），Token 助手本身也不需登录。首次推送成功后，如网关内国内号已失效请重新微信扫码登录一次。
+                    </li>
+                  </ul>
+                  <div className="mt-2 flex flex-wrap items-center gap-2">
+                    <a
+                      href="https://github.com/NandaNg314/free-llm-router/releases/latest"
+                      target="_blank"
+                      rel="noreferrer"
+                      className="text-foreground inline-flex items-center gap-1 rounded-md border border-black/[0.08] bg-white px-2.5 py-1 text-[11.5px] font-medium transition hover:bg-black/[0.03] dark:border-white/[0.1] dark:bg-[#18181C] dark:hover:bg-white/[0.06]"
+                    >
+                      前往 Releases 下载 APK / Root 模块
+                      <ExternalLink className="size-3 shrink-0" strokeWidth={1.75} />
+                    </a>
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
         </div>
       </div>
     </div>

@@ -31,7 +31,7 @@ import {
   stepSessionDeadCircuit,
 } from '../src/pool/state.ts'
 import { createNodeRuntime } from '../src/server/env.ts'
-import { createFileReader, validateTuringSdkVariant } from '../src/server/device-token-node.ts'
+import { createFileReader, installNodeDeviceTokenRuntime, validateTuringSdkVariant } from '../src/server/device-token-node.ts'
 import { runWarmBalanceSweep } from '../src/server/index.ts'
 import {
   DEVICE_TOKEN_MAX_LEN,
@@ -42,6 +42,7 @@ import {
   pushDeviceToken,
   resetDeviceTokenStateForTests,
   resolveDeviceToken,
+  triggerDeviceTokenRefresh,
 } from '../src/upstream/device-token.ts'
 import { parseDeviceTokenMaxAgeSeconds } from '../src/env.ts'
 
@@ -991,5 +992,49 @@ test('v2.4.4 端到端回归：handleChatCompletions 慢 TTFB 在途请求跨越
     globalThis.fetch = origFetch
     rt.db.close()
     fs.rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('Windows 本机国服 WorkBuddy 未安装时给出明确提示且热探测刷新不报错', async (t) => {
+  if (process.platform !== 'win32') {
+    t.skip('仅在 Windows 平台验证自动探测提示与免重启热探测')
+    return
+  }
+  const hardcodedSdk = 'D:\\WorkBuddy\\resources\\app.asar.unpacked\\native\\turing-sdk'
+  if (fs.existsSync(path.join(hardcodedSdk, 'index.cjs')) || fs.existsSync(path.join(hardcodedSdk, 'build', 'Release', 'turing_sdk.node'))) {
+    t.skip('当前机器已安装 D:\\WorkBuddy，跳过未安装态断言')
+    return
+  }
+  const savedLocalAppData = process.env.LOCALAPPDATA
+  const savedProgramFiles = process.env.ProgramFiles
+  const savedProgramFilesX86 = process.env['ProgramFiles(x86)']
+  const emptyDir = makeTempDir('flr-win-empty-')
+  process.env.LOCALAPPDATA = emptyDir
+  process.env.ProgramFiles = emptyDir
+  process.env['ProgramFiles(x86)'] = emptyDir
+  let runtime: ReturnType<typeof installNodeDeviceTokenRuntime> | undefined
+  try {
+    runtime = installNodeDeviceTokenRuntime({} as Parameters<typeof installNodeDeviceTokenRuntime>[0])
+    assert.match(runtime.label, /未检测到国服 WorkBuddy/)
+    assert.match(runtime.label, /www\.workbuddy\.cn/)
+    const statusBefore = getDeviceTokenStatus()
+    assert.equal(statusBefore.auto.enabled, false)
+    assert.equal(statusBefore.auto.mode, 'off')
+    assert.equal(statusBefore.auto.lastError, '')
+
+    const refreshed = await triggerDeviceTokenRefresh()
+    assert.equal(refreshed.refreshed, false)
+    assert.equal(refreshed.status.auto.enabled, false)
+    assert.equal(refreshed.status.auto.lastError, '')
+  } finally {
+    runtime?.dispose()
+    resetDeviceTokenStateForTests()
+    if (savedLocalAppData === undefined) delete process.env.LOCALAPPDATA
+    else process.env.LOCALAPPDATA = savedLocalAppData
+    if (savedProgramFiles === undefined) delete process.env.ProgramFiles
+    else process.env.ProgramFiles = savedProgramFiles
+    if (savedProgramFilesX86 === undefined) delete process.env['ProgramFiles(x86)']
+    else process.env['ProgramFiles(x86)'] = savedProgramFilesX86
+    fs.rmSync(emptyDir, { recursive: true, force: true })
   }
 })

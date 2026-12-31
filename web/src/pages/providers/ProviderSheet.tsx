@@ -381,15 +381,17 @@ function ModelsTab({ provider, hasAccounts }: { provider: Provider; hasAccounts:
   )
 }
 
-/** 选号方式：自动 / 指定某个账号（只用它 · 优先用它）。 */
+/** 选号方式：自动 / 指定某个账号（只用它 · 优先用它），支持孤儿 pin 兜底清理。 */
 function PinSection({ provider, accounts }: { provider: Provider; accounts: Account[] }) {
   const pins = usePins()
   const setPin = useSetPin()
-  const pin = pins.data?.find((p) => p.provider === provider.id && accounts.some((a) => a.uid === p.uid && a.realm === p.realm))
+  const pin =
+    pins.data?.find((p) => p.provider === provider.id && accounts.some((a) => a.uid === p.uid && a.realm === p.realm)) ??
+    pins.data?.find((p) => p.provider === provider.id)
   const account = pin && accounts.find((a) => a.uid === pin.uid && a.realm === pin.realm)
   const status = account ? accountStatus(account) : undefined
 
-  if (!pin || !account) {
+  if (!pin) {
     return (
       <div className="px-4 pt-5 sm:px-6">
         <div className="flex items-start gap-3 rounded-lg border px-4 py-3">
@@ -399,6 +401,34 @@ function PinSection({ provider, accounts }: { provider: Provider; accounts: Acco
             <div className="text-muted-foreground mt-0.5 text-[12.5px] leading-relaxed break-words">
               按健康度、积分和轮询在账号间分配。想固定用某个号，在下方账号行的「⋯」菜单里选「只用 / 优先用这个账号」。
             </div>
+          </div>
+        </div>
+      </div>
+    )
+  }
+
+  const clearOrphan = () =>
+    setPin.mutate({
+      account: { uid: '', realm: pin.realm, provider: provider.id, nickname: pin.nickname || pin.uid },
+      mode: null,
+      providerName: provider.name,
+    })
+
+  if (!account) {
+    return (
+      <div className="px-4 pt-5 sm:px-6">
+        <div className="border-warning/30 bg-warning/10 rounded-lg border px-4 py-3">
+          <div className="flex min-w-0 flex-wrap items-center justify-between gap-2">
+            <div className="flex min-w-0 items-center gap-2 text-[13px] font-medium">
+              <AlertTriangle className="text-warning size-4 shrink-0" strokeWidth={1.75} />
+              <span className="truncate">检测到已失效的指定账号（孤儿 Pin）</span>
+            </div>
+            <Button variant="outline" size="sm" className="h-7 shrink-0 px-2.5 text-xs" onClick={clearOrphan} disabled={setPin.isPending}>
+              <PinOff className="size-3.5" strokeWidth={1.75} /> 取消指定（恢复自动选号）
+            </Button>
+          </div>
+          <div className="text-muted-foreground mt-1.5 text-[12px] leading-relaxed break-words">
+            原指定账号 <span className="font-mono text-foreground">{pin.uid}</span>（{pin.realm === 'global' ? '国际版' : '国内版'}）已不在当前账号列表中，点击右上角按钮即可清理并恢复自动选号。
           </div>
         </div>
       </div>
@@ -435,13 +465,17 @@ function PinSection({ provider, accounts }: { provider: Provider; accounts: Acco
           </Button>
         </div>
         <div className="mt-3 flex flex-wrap items-center gap-x-3 gap-y-2">
-          <Segmented<PinMode>
+          <Segmented<'auto' | PinMode>
             value={pin.mode}
-            onChange={(m) => m !== pin.mode && change(m)}
+            onChange={(m) => {
+              if (m === 'auto') change(null)
+              else if (m !== pin.mode) change(m)
+            }}
             className="h-8 [&_button]:h-6 [&_button]:px-3 [&_button]:text-xs"
             options={[
-              { value: 'only', label: PIN_META.only.label },
+              { value: 'auto', label: '自动' },
               { value: 'prefer', label: PIN_META.prefer.label },
+              { value: 'only', label: PIN_META.only.label },
             ]}
           />
           <span className="text-muted-foreground text-[12px]">{pin.mode === 'only' ? '不可用时直接报错，不换号' : '不可用时自动换到其他账号'}</span>

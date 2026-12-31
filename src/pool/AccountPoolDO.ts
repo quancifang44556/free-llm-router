@@ -60,9 +60,11 @@ import { appendBalanceSample, adjustSamplesForExpiredDrop, detectBurnRate } from
 import {
   type BalanceUnit,
   codeArtsExpiryAdjustment,
+  consumeTimedBuckets,
   expiredPeakDrop,
   expiredRefreshAmount,
   extractExpiryDetails,
+  extractTimedBuckets,
   hasCodeArtsDetails,
   type ExpiryBucket,
   type ExpiryDetails,
@@ -2268,6 +2270,11 @@ export class AccountPoolDO extends DurableObject<Env> {
           state.creditsEarliestExpiry = 0
         }
       }
+      if (Array.isArray(state.timedBuckets) && state.timedBuckets.length > 0) {
+        const nextTimed = consumeTimedBuckets(state.timedBuckets, cost, now)
+        if (nextTimed.length > 0) state.timedBuckets = nextTimed
+        else delete state.timedBuckets
+      }
       state.credits = round6(eff.credits - cost)
       delete state.displayBalance
     }
@@ -2482,6 +2489,20 @@ export class AccountPoolDO extends DurableObject<Env> {
       state.expiryBuckets = nextBuckets
     } else {
       delete state.expiryBuckets
+    }
+    const nextTimedBuckets = !sameUnit
+      ? extractTimedBuckets(packages, nextBuckets, now)
+      : keepDetails
+        ? consumeTimedBuckets(state.timedBuckets, 0, now)
+        : Array.isArray(packages) && packages.length > 0
+          ? extractTimedBuckets(packages, nextBuckets, now)
+          : state.timedBuckets?.length
+            ? consumeTimedBuckets(state.timedBuckets, Math.max(0, round6(prevCredits - credits)), now)
+            : extractTimedBuckets(undefined, nextBuckets, now)
+    if (nextTimedBuckets.length > 0) {
+      state.timedBuckets = nextTimedBuckets
+    } else {
+      delete state.timedBuckets
     }
 
     // ceiling 独立周期高水位基线：

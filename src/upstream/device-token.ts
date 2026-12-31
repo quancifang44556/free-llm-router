@@ -68,6 +68,16 @@ export interface DeviceTokenAutoStatus {
   lastError: string
 }
 
+/** 宿主机运行环境（用于界面准确展示当前部署形态并适配刷票引导）。 */
+export type DeviceTokenHostRuntime = 'windows' | 'macos' | 'linux' | 'docker' | 'android-chroot' | 'workers'
+
+/** 脱敏宿主机运行环境快照。 */
+export interface DeviceTokenHostInfo {
+  runtime: DeviceTokenHostRuntime
+  canAutoDetectWin: boolean
+  sdkDetected: boolean
+}
+
 /** 自动供给器控制接口（由 Node 侧注册）。 */
 export interface DeviceTokenAutoController {
   getStatus: () => DeviceTokenAutoStatus
@@ -102,6 +112,7 @@ interface DeviceTokenState {
     clearCache: () => void
   }
   autoController: DeviceTokenAutoController | undefined
+  hostInfoProvider: (() => DeviceTokenHostInfo) | undefined
 }
 
 const state: DeviceTokenState = {
@@ -111,6 +122,7 @@ const state: DeviceTokenState = {
   globalPushed: undefined,
   accountPushed: new Map(),
   autoController: undefined,
+  hostInfoProvider: undefined,
 }
 
 /** 归一化账号 uid（兼容国内版两种历史存储前缀）。 */
@@ -268,6 +280,11 @@ export function registerDeviceTokenAutoController(ctrl: DeviceTokenAutoControlle
     },
     triggerRefresh: () => ctrl.triggerRefresh(),
   }
+}
+
+/** 注册或卸载 Node 侧宿主机运行环境快照钩子。 */
+export function registerDeviceTokenHostInfo(provider: (() => DeviceTokenHostInfo) | undefined): void {
+  state.hostInfoProvider = provider
 }
 
 /** 写入内存推送令牌（支持全局或按号，校验 64 KiB 可见 ASCII 与 TTL 范围）。 */
@@ -450,6 +467,7 @@ export interface DeviceTokenStatus extends DeviceTokenMetadata {
   fileConfigured: boolean
   fileError: string
   auto: DeviceTokenAutoStatus
+  host: DeviceTokenHostInfo
 }
 
 /** 获取当前设备令牌脱敏状态快照。 */
@@ -495,6 +513,9 @@ export function getDeviceTokenStatus(now = Date.now(), uid?: string): DeviceToke
     fileConfigured: Boolean(state.file),
     fileError: file?.problem ?? '',
     auto,
+    host: state.hostInfoProvider
+      ? state.hostInfoProvider()
+      : { runtime: 'workers', canAutoDetectWin: false, sdkDetected: false },
   }
 }
 
@@ -521,4 +542,5 @@ export function resetDeviceTokenStateForTests(): void {
   state.accountPushed.clear()
   state.file = undefined
   state.autoController = undefined
+  state.hostInfoProvider = undefined
 }
