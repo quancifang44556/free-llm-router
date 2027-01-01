@@ -29,6 +29,10 @@ test('isGlobalUpstreamHost 与 isCnUpstreamHost 严格互不串台', () => {
 
   assert.equal(isCnUpstreamHost('www.workbuddy.cn'), true)
   assert.equal(isCnUpstreamHost('www.workbuddy.ai'), false)
+  assert.equal(isCnUpstreamHost('www.doubao.com'), true)
+  assert.equal(isCnUpstreamHost('accounts.doubao.com'), true)
+  assert.equal(isCnUpstreamHost('evil-doubao.com'), false)
+  assert.equal(isGlobalUpstreamHost('www.doubao.com'), false)
 })
 
 test('parseGlobalEgressPool / parseGlobalEgressPinned / pickGlobalEgressForUid 确定性解析与前缀剥离', () => {

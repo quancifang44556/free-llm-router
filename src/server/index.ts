@@ -813,7 +813,7 @@ export function startServer(options: ServerOptions = {}) {
   ▸ 鉴权密钥: ${env.API_KEY ? '已配置 (Bearer ****)' : '未设置 (所有请求都会返回 401)'}
   ▸ 自动任务: ${autoCron ? '已启用 (每小时巡检与自动签到)' : '已禁用'}
   ▸ 设备令牌: ${deviceTokenRuntime?.label ?? '未配置'}
-  ▸ 在线更新: ${selfUpdateRuntime?.label ?? '关闭'}${installedProxies?.cnProxyLabel ? `\n  ▸ 国内出口: ${installedProxies.cnProxyLabel} (仅分流国内 Buddy 域)` : ''}${globalSummary ? `\n  ▸ 国际出口: ${globalSummary}` : ''}
+  ▸ 在线更新: ${selfUpdateRuntime?.label ?? '关闭'}${installedProxies?.cnProxyLabel ? `\n  ▸ 国内出口: ${installedProxies.cnProxyLabel} (分流国内 Buddy / 小浣熊 / 豆包域)` : ''}${globalSummary ? `\n  ▸ 国际出口: ${globalSummary}` : ''}
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 `)
   })
