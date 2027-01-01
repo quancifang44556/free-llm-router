@@ -206,9 +206,86 @@ function queryWindowsRegistryWorkBuddyRoots(): string[] {
   return out
 }
 
+const MAX_VERSION_DIRS = 32
+
+function compareVersionDesc(a: string, b: string): number {
+  const pa = a.replace(/^v/i, '').split(/[.-]/)
+  const pb = b.replace(/^v/i, '').split(/[.-]/)
+  const len = Math.max(pa.length, pb.length)
+  for (let i = 0; i < len; i += 1) {
+    const sa = pa[i] ?? ''
+    const sb = pb[i] ?? ''
+    if (sa === sb) continue
+    const na = /^\d+$/.test(sa) ? Number(sa) : NaN
+    const nb = /^\d+$/.test(sb) ? Number(sb) : NaN
+    if (!Number.isNaN(na) && !Number.isNaN(nb)) {
+      if (na !== nb) return nb - na
+    } else if (sa === '') {
+      return !Number.isNaN(nb) ? 1 : -1
+    } else if (sb === '') {
+      return !Number.isNaN(na) ? -1 : 1
+    } else if (!Number.isNaN(na)) {
+      return -1
+    } else if (!Number.isNaN(nb)) {
+      return 1
+    } else {
+      return sb.localeCompare(sa)
+    }
+  }
+  return b.localeCompare(a)
+}
+
+/**
+ * 列出 WorkBuddy 安装根目录下的候选 `turing-sdk` 目录：
+ * - 优先扫描新版多版本布局 `<root>/versions/<ver>/resources/app.asar.unpacked/native/turing-sdk`（按版本号倒序，兼容 5.13.2+）；
+ * - 回退检查旧版扁平布局 `<root>/resources/app.asar.unpacked/native/turing-sdk`。
+ */
+export function listWorkBuddySdkCandidates(root: string): string[] {
+  const candidates: string[] = []
+  const versionsDir = path.join(root, 'versions')
+  try {
+    const st = fs.lstatSync(versionsDir)
+    if (st.isDirectory() && !st.isSymbolicLink()) {
+      const versionDirs = fs
+        .readdirSync(versionsDir, { withFileTypes: true })
+        .filter((e) => e.isDirectory() && !e.isSymbolicLink())
+        .map((e) => e.name)
+        .sort(compareVersionDesc)
+        .slice(0, MAX_VERSION_DIRS)
+      for (const ver of versionDirs) {
+        candidates.push(path.join(versionsDir, ver, 'resources', 'app.asar.unpacked', 'native', 'turing-sdk'))
+      }
+    }
+  } catch {
+    // versions 目录不存在或不可读时静默回退旧版布局
+  }
+  candidates.push(path.join(root, 'resources', 'app.asar.unpacked', 'native', 'turing-sdk'))
+  return candidates
+}
+
+/** 在候选安装根目录列表中查找国服 `turing-sdk`（跳过国际版 `overseas` 并兼容多版本子目录）。 */
+export function resolveWorkBuddySdkFromRoots(
+  roots: string[],
+): { sdkDir?: string; issue: '' | 'not_found' | 'overseas_only' } {
+  let foundOverseas = false
+  for (const root of roots) {
+    for (const dir of listWorkBuddySdkCandidates(root)) {
+      if (findTuringSdkEntry(dir)) {
+        if (readTuringSdkVariant(dir) === 'overseas') {
+          foundOverseas = true
+          continue
+        }
+        return { sdkDir: dir, issue: '' }
+      }
+    }
+  }
+  return { issue: foundOverseas ? 'overseas_only' : 'not_found' }
+}
+
 /**
  * 探测 Windows 本机安装的官方国服 WorkBuddy `native/turing-sdk` 目录，并返回脱敏诊断原因。
  * - 支持常见默认路径、常见自定义盘符路径及注册表自动发现；
+ * - 兼容 WorkBuddy 5.13.2+ 的 `versions/<ver>/resources/...` 子目录与旧版扁平 `resources/...` 布局；
  * - 若发现国际版（`overseas`）会跳过并继续寻找国服版，全部未命中国服时返回 `overseas_only`。
  */
 export function detectWindowsWorkBuddySdk(
@@ -251,18 +328,7 @@ export function detectWindowsWorkBuddySdk(
     for (const r of queryWindowsRegistryWorkBuddyRoots()) pushRoot(r)
   }
 
-  let foundOverseas = false
-  for (const root of roots) {
-    const dir = path.join(root, 'resources', 'app.asar.unpacked', 'native', 'turing-sdk')
-    if (findTuringSdkEntry(dir)) {
-      if (readTuringSdkVariant(dir) === 'overseas') {
-        foundOverseas = true
-        continue
-      }
-      return { sdkDir: dir, issue: '' }
-    }
-  }
-  return { issue: foundOverseas ? 'overseas_only' : 'not_found' }
+  return resolveWorkBuddySdkFromRoots(roots)
 }
 
 /** 将 POSIX 路径转换为 Wine 可见的 `Z:\...` 路径。 */
