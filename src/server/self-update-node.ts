@@ -259,11 +259,11 @@ export function isRunningInDocker(): boolean {
 
 /** 从备份文件名解析版本号（如 `server.mjs.bak-2.3.16-1798...`、`server.mjs.bak-v2.3.15` 或 `server.mjs.bak-v2315`）。 */
 export function parseServerBackupVersion(name: string): string {
-  const m1 = /^server\.mjs\.bak-v?(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)-\d+$/.exec(name)
+  const m1 = /^server\.mjs\.bak-(?:pre-)?v?(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)(?:-\d+)+$/.exec(name)
   if (m1?.[1]) return m1[1]
-  const m2 = /^server\.mjs\.bak-v?(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)$/.exec(name)
+  const m2 = /^server\.mjs\.bak-(?:pre-)?v?(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)$/.exec(name)
   if (m2?.[1]) return m2[1]
-  const m3 = /^server\.mjs\.bak-v(\d)(\d)(\d{1,2})$/.exec(name)
+  const m3 = /^server\.mjs\.bak-(?:pre-)?v(\d)(\d)(\d{1,2})(?:-\d+)*$/.exec(name)
   if (m3?.[1]) return `${m3[1]}.${m3[2]}.${m3[3]}`
   return ''
 }
@@ -946,11 +946,17 @@ export function installNodeSelfUpdateRuntime(opts: NodeSelfUpdateOptions): NodeS
     schedulerTimer.unref?.()
   }
 
+  const runtimeLabel =
+    runtime === 'linux' && process.platform === 'win32'
+      ? 'windows'
+      : runtime === 'linux' && process.platform === 'darwin'
+        ? 'macos'
+        : runtime
   const label = disabledByEnv
     ? '已禁用'
     : !canApply
-      ? `仅提示 (${runtime})`
-      : `${config.mode === 'auto' ? '自动' : config.mode === 'manual' ? '手动' : '关闭'} (${runtime})`
+      ? `仅提示 (${runtimeLabel})`
+      : `${config.mode === 'auto' ? '自动' : config.mode === 'manual' ? '手动' : '关闭'} (${runtimeLabel})`
 
   return {
     label,

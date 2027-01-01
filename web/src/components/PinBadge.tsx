@@ -46,7 +46,7 @@ export function PinBadge({
           }}
           aria-label="取消指定"
           title="点击取消指定，恢复自动选号"
-          className="ml-0.5 inline-flex size-3.5 shrink-0 cursor-pointer items-center justify-center rounded-full transition hover:bg-black/10 disabled:opacity-50 dark:hover:bg-white/15"
+          className="ml-0.5 -mr-0.5 inline-flex size-4 shrink-0 cursor-pointer items-center justify-center rounded-full p-0.5 transition hover:bg-black/10 disabled:opacity-50 dark:hover:bg-white/15"
         >
           <X className="size-2.5" strokeWidth={2} />
         </button>

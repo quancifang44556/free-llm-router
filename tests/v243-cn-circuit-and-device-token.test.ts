@@ -31,7 +31,7 @@ import {
   stepSessionDeadCircuit,
 } from '../src/pool/state.ts'
 import { createNodeRuntime } from '../src/server/env.ts'
-import { createFileReader, installNodeDeviceTokenRuntime, validateTuringSdkVariant } from '../src/server/device-token-node.ts'
+import { createFileReader, detectWindowsWorkBuddySdk, installNodeDeviceTokenRuntime, validateTuringSdkVariant } from '../src/server/device-token-node.ts'
 import { runWarmBalanceSweep } from '../src/server/index.ts'
 import {
   DEVICE_TOKEN_MAX_LEN,
@@ -1012,6 +1012,19 @@ test('Windows 本机国服 WorkBuddy 未安装时给出明确提示且热探测�
   process.env.LOCALAPPDATA = emptyDir
   process.env.ProgramFiles = emptyDir
   process.env['ProgramFiles(x86)'] = emptyDir
+  // 若本机真实安装并写入了注册表，直接跳过「未安装态」断言（避免与真实环境冲突）
+  const realDetect = detectWindowsWorkBuddySdk()
+  if (realDetect.sdkDir) {
+    if (savedLocalAppData === undefined) delete process.env.LOCALAPPDATA
+    else process.env.LOCALAPPDATA = savedLocalAppData
+    if (savedProgramFiles === undefined) delete process.env.ProgramFiles
+    else process.env.ProgramFiles = savedProgramFiles
+    if (savedProgramFilesX86 === undefined) delete process.env['ProgramFiles(x86)']
+    else process.env['ProgramFiles(x86)'] = savedProgramFilesX86
+    fs.rmSync(emptyDir, { recursive: true, force: true })
+    t.skip('当前机器注册表已检测到真实国服 WorkBuddy，跳过未安装态断言')
+    return
+  }
   let runtime: ReturnType<typeof installNodeDeviceTokenRuntime> | undefined
   try {
     runtime = installNodeDeviceTokenRuntime({} as Parameters<typeof installNodeDeviceTokenRuntime>[0])

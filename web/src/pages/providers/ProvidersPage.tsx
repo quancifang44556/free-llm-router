@@ -1162,7 +1162,17 @@ export function AccountsTable({
                 <TD>
                   <div className="flex max-w-48 min-w-0 items-center gap-1.5 font-medium">
                     <span className="min-w-0 truncate" title={a.nickname}>{a.nickname || '未命名'}</span>
-                    {mode && <PinBadge mode={mode} onClear={() => pinTo(a, null)} clearing={setPin.isPending} />}
+                    {mode && (
+                      <PinBadge
+                        mode={mode}
+                        onClear={() => pinTo(a, null)}
+                        clearing={
+                          setPin.isPending &&
+                          setPin.variables?.account.uid === a.uid &&
+                          setPin.variables?.account.realm === a.realm
+                        }
+                      />
+                    )}
                   </div>
                   <div className="flex items-center gap-2">
                     <div

@@ -16,7 +16,8 @@
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { spawn, type ChildProcess } from 'node:child_process'
+import { execFileSync, spawn, type ChildProcess } from 'node:child_process'
+import { TextDecoder } from 'node:util'
 import { parseEnabled, resolveDeviceTokenMaxAgeSeconds, type Env } from '../env.js'
 import {
   DEVICE_TOKEN_MAX_LEN,
@@ -32,6 +33,7 @@ import {
   type DeviceTokenAutoStatus,
   type DeviceTokenFileReadResult,
   type DeviceTokenHostRuntime,
+  type DeviceTokenWinSdkIssue,
 } from '../upstream/device-token.js'
 import { CLIENT_VERSION } from '../upstream/headers.js'
 import { isRunningInDocker } from './self-update-node.js'
@@ -88,31 +90,179 @@ export function findTuringSdkEntry(sdkDir: string): string | undefined {
   return undefined
 }
 
-/** 自动探测 Windows 本机安装的官方 WorkBuddy `native/turing-sdk` 目录。 */
-function detectWindowsWorkBuddySdkDir(): string | undefined {
-  if (process.platform !== 'win32') return undefined
-  const candidates: string[] = []
+const WIN_UNINSTALL_HIVES = [
+  'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall',
+  'HKLM\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall',
+  'HKLM\\Software\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Uninstall',
+]
+
+const MAX_REGISTRY_ROOTS = 16
+
+/**
+ * 解析 Windows `reg.exe query` 输出中的 WorkBuddy 安装根目录（纯函数，便于跨平台单测）。
+ * 兼容 `InstallLocation`、`DisplayIcon`（含 `,0`）、`UninstallString`（含双引号与 `/currentuser` 等参数）
+ * 以及包含空格的自定义盘符路径，按小写去重并限制上限。
+ */
+export function parseWindowsRegistryWorkBuddyRoots(regOutput: string): string[] {
+  if (!regOutput) return []
+  const seen = new Set<string>()
+  const roots: string[] = []
+
+  const expandWinEnv = (s: string): string =>
+    s.replace(/%([A-Za-z0-9_()]+)%/g, (whole, name: string) => {
+      const hit = Object.entries(process.env).find(([k]) => k.toLowerCase() === name.toLowerCase())?.[1]
+      return typeof hit === 'string' && hit.trim() !== '' ? hit.trim() : whole
+    })
+
+  const addRoot = (rawPath: string): void => {
+    if (roots.length >= MAX_REGISTRY_ROOTS) return
+    let cleaned = rawPath.trim()
+    if (!cleaned) return
+    // 去掉首尾成对引号
+    if (cleaned.startsWith('"')) {
+      const endQuote = cleaned.indexOf('"', 1)
+      cleaned = endQuote > 1 ? cleaned.slice(1, endQuote) : cleaned.slice(1)
+    }
+    cleaned = expandWinEnv(cleaned)
+    // 去掉 DisplayIcon 尾部图标索引（如 `,0`）
+    cleaned = cleaned.replace(/,-?\d+$/, '').trim()
+    // 若包含 .exe，截取到 .exe 结尾再取父目录（自动剥离 `/currentuser`、`/S` 等命令行参数）
+    const exeMatch = /^([A-Za-z]:\\[^"\r\n]*?\.exe)\b/i.exec(cleaned)
+    let dir = ''
+    let matchedTarget = cleaned
+    if (exeMatch?.[1]) {
+      matchedTarget = exeMatch[1]
+      dir = path.win32.dirname(exeMatch[1])
+    } else {
+      // 普通目录字段（如 InstallLocation）
+      const dirMatch = /^([A-Za-z]:\\[^"\r\n]*)/.exec(cleaned)
+      if (dirMatch?.[1]) {
+        dir = dirMatch[1].replace(/[\\/\s]+$/, '')
+        matchedTarget = dir
+      }
+    }
+    // 只要目录名或命中可执行文件名含 workbuddy 即保留（兼容 D:\WB\WorkBuddy.exe）
+    if (!dir || (!/workbuddy/i.test(dir) && !/workbuddy/i.test(matchedTarget))) return
+    const key = dir.toLowerCase()
+    if (seen.has(key)) return
+    seen.add(key)
+    roots.push(dir)
+  }
+
+  for (const line of regOutput.split(/\r?\n/)) {
+    const m = /^\s*(InstallLocation|DisplayIcon|UninstallString)\s+REG_(?:EXPAND_)?SZ\s+(.+)$/i.exec(line)
+    if (m?.[2]) {
+      addRoot(m[2])
+      continue
+    }
+    // 兼容其他键名中直接出现 WorkBuddy 的 .exe 路径（惰性收紧防多项式回溯）
+    const anyExe = /"([A-Za-z]:\\[^"\r\n]{0,260}?workbuddy[^"\r\n]{0,80}?\.exe)"/i.exec(line)
+      ?? /([A-Za-z]:\\[^\s"\r\n]{0,260}?workbuddy[^\s"\r\n]{0,80}?\.exe)/i.exec(line)
+    const hit = anyExe?.[1]
+    if (hit) addRoot(hit)
+  }
+  return roots
+}
+
+/** 解码 `reg.exe` 原始字节输出（中文 Windows 默认 CP936/GBK，自动回退 UTF-8）。 */
+function decodeRegOutput(buf: Buffer): string {
+  try {
+    return new TextDecoder('utf-8', { fatal: true }).decode(buf)
+  } catch {
+    try {
+      return new TextDecoder('gbk').decode(buf)
+    } catch {
+      return buf.toString('utf8')
+    }
+  }
+}
+
+/** 查询 Windows 注册表 Uninstall 分支以发现自定义路径安装的 WorkBuddy。 */
+function queryWindowsRegistryWorkBuddyRoots(): string[] {
+  if (process.platform !== 'win32') return []
+  const regExe = path.win32.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'reg.exe')
+  const seen = new Set<string>()
+  const out: string[] = []
+  for (const hive of WIN_UNINSTALL_HIVES) {
+    try {
+      const stdoutBuf = execFileSync(regExe, ['query', hive, '/s', '/f', 'WorkBuddy'], {
+        timeout: 1_500,
+        maxBuffer: 512 * 1024,
+        windowsHide: true,
+        stdio: ['ignore', 'pipe', 'ignore'],
+      }) as Buffer
+      const stdout = decodeRegOutput(stdoutBuf)
+      for (const root of parseWindowsRegistryWorkBuddyRoots(stdout)) {
+        const key = root.toLowerCase()
+        if (seen.has(key)) continue
+        seen.add(key)
+        out.push(root)
+        if (out.length >= MAX_REGISTRY_ROOTS) return out
+      }
+    } catch {
+      // 无匹配项或权限不足时 reg.exe 返回非零，静默继续下一个分支
+    }
+  }
+  return out
+}
+
+/**
+ * 探测 Windows 本机安装的官方国服 WorkBuddy `native/turing-sdk` 目录，并返回脱敏诊断原因。
+ * - 支持常见默认路径、常见自定义盘符路径及注册表自动发现；
+ * - 若发现国际版（`overseas`）会跳过并继续寻找国服版，全部未命中国服时返回 `overseas_only`。
+ */
+export function detectWindowsWorkBuddySdk(
+  opts: { extraRoots?: string[]; skipRegistry?: boolean } = {},
+): { sdkDir?: string; issue: '' | 'not_found' | 'overseas_only' | 'arch_unsupported' } {
+  if (process.platform !== 'win32') return { issue: '' }
+  if (process.arch !== 'x64') return { issue: 'arch_unsupported' }
+
+  const roots: string[] = []
+  const seenRoots = new Set<string>()
+  const pushRoot = (r: string | undefined): void => {
+    const trimmed = r?.trim().replace(/[\\/]+$/, '')
+    if (!trimmed) return
+    const key = trimmed.toLowerCase()
+    if (seenRoots.has(key)) return
+    seenRoots.add(key)
+    roots.push(trimmed)
+  }
+
   const localAppData = process.env.LOCALAPPDATA?.trim()
   const programFiles = process.env.ProgramFiles?.trim()
   const programFilesX86 = process.env['ProgramFiles(x86)']?.trim()
   if (localAppData) {
-    candidates.push(path.join(localAppData, 'Programs', 'WorkBuddy', 'resources', 'app.asar.unpacked', 'native', 'turing-sdk'))
-    candidates.push(path.join(localAppData, 'WorkBuddy', 'resources', 'app.asar.unpacked', 'native', 'turing-sdk'))
+    pushRoot(path.join(localAppData, 'Programs', 'WorkBuddy'))
+    pushRoot(path.join(localAppData, 'WorkBuddy'))
   }
-  if (programFiles) {
-    candidates.push(path.join(programFiles, 'WorkBuddy', 'resources', 'app.asar.unpacked', 'native', 'turing-sdk'))
+  if (programFiles) pushRoot(path.join(programFiles, 'WorkBuddy'))
+  if (programFilesX86) pushRoot(path.join(programFilesX86, 'WorkBuddy'))
+  pushRoot('C:\\WorkBuddy')
+  pushRoot('D:\\WorkBuddy')
+  pushRoot('D:\\Program Files\\WorkBuddy')
+  pushRoot('E:\\WorkBuddy')
+  pushRoot('E:\\Program Files\\WorkBuddy')
+  pushRoot('F:\\WorkBuddy')
+
+  if (opts.extraRoots) {
+    for (const r of opts.extraRoots) pushRoot(r)
   }
-  if (programFilesX86) {
-    candidates.push(path.join(programFilesX86, 'WorkBuddy', 'resources', 'app.asar.unpacked', 'native', 'turing-sdk'))
+  if (!opts.skipRegistry) {
+    for (const r of queryWindowsRegistryWorkBuddyRoots()) pushRoot(r)
   }
-  candidates.push('D:\\WorkBuddy\\resources\\app.asar.unpacked\\native\\turing-sdk')
-  for (const dir of candidates) {
+
+  let foundOverseas = false
+  for (const root of roots) {
+    const dir = path.join(root, 'resources', 'app.asar.unpacked', 'native', 'turing-sdk')
     if (findTuringSdkEntry(dir)) {
-      if (readTuringSdkVariant(dir) === 'overseas') continue
-      return dir
+      if (readTuringSdkVariant(dir) === 'overseas') {
+        foundOverseas = true
+        continue
+      }
+      return { sdkDir: dir, issue: '' }
     }
   }
-  return undefined
+  return { issue: foundOverseas ? 'overseas_only' : 'not_found' }
 }
 
 /** 将 POSIX 路径转换为 Wine 可见的 `Z:\...` 路径。 */
@@ -308,14 +458,32 @@ export function installNodeDeviceTokenRuntime(env: Env): NodeDeviceTokenRuntime 
   const autoFlag = parseEnabled(env.DEVICE_TOKEN_AUTO, true)
   const explicitSdkDir = env.DEVICE_TOKEN_SDK_DIR?.trim() || ''
   const customNode = env.DEVICE_TOKEN_NODE?.trim() || ''
-  let autoSdkDir: string | undefined =
-    !autoFlag
-      ? undefined
-      : explicitSdkDir
-        ? explicitSdkDir
-        : !filePath
-          ? detectWindowsWorkBuddySdkDir()
-          : undefined
+  let autoSdkDir: string | undefined
+  let winSdkIssue: DeviceTokenWinSdkIssue = ''
+
+  if (process.platform === 'win32') {
+    if (filePath) {
+      winSdkIssue = 'disabled_by_file'
+    } else if (!autoFlag) {
+      winSdkIssue = 'disabled_by_auto'
+    } else if (explicitSdkDir) {
+      const variantCheck = validateTuringSdkVariant(explicitSdkDir, DEFAULT_TURING_CHANNEL)
+      if (!variantCheck.ok) {
+        // 显式目录指向国际版 SDK 时置空 autoSdkDir，避免同时返回 sdkDetected:true 与 overseas_only 并空转重试
+        autoSdkDir = undefined
+        winSdkIssue = 'overseas_only'
+      } else {
+        autoSdkDir = explicitSdkDir
+      }
+    } else {
+      const detected = detectWindowsWorkBuddySdk()
+      autoSdkDir = detected.sdkDir
+      winSdkIssue = detected.issue
+    }
+  } else if (autoFlag && explicitSdkDir) {
+    autoSdkDir = explicitSdkDir
+  }
+
   const canWinAutoDetect = process.platform === 'win32' && autoFlag && !explicitSdkDir && !filePath
 
   let timer: ReturnType<typeof setTimeout> | undefined
@@ -355,8 +523,9 @@ export function installNodeDeviceTokenRuntime(env: Env): NodeDeviceTokenRuntime 
     if (disposed) return false
     if (canWinAutoDetect) {
       if (!autoSdkDir || !findTuringSdkEntry(autoSdkDir)) {
-        const detected = detectWindowsWorkBuddySdkDir()
-        if (!detected) {
+        const detected = detectWindowsWorkBuddySdk()
+        winSdkIssue = detected.issue
+        if (!detected.sdkDir) {
           autoSdkDir = undefined
           autoStatus.enabled = false
           autoStatus.mode = 'off'
@@ -368,7 +537,7 @@ export function installNodeDeviceTokenRuntime(env: Env): NodeDeviceTokenRuntime 
           }
           return false
         }
-        autoSdkDir = detected
+        autoSdkDir = detected.sdkDir
         autoStatus.enabled = true
         autoStatus.mode = 'win-local'
       }
@@ -515,8 +684,9 @@ export function installNodeDeviceTokenRuntime(env: Env): NodeDeviceTokenRuntime 
         const msg = err instanceof Error ? err.message : String(err)
         // Windows 自动探测模式下若原目录失效，允许重新探测或回落未就绪状态，避免永久锁死旧路径
         if (canWinAutoDetect) {
-          const redetected = detectWindowsWorkBuddySdkDir()
-          if (!redetected) {
+          const redetected = detectWindowsWorkBuddySdk()
+          winSdkIssue = redetected.issue
+          if (!redetected.sdkDir) {
             autoSdkDir = undefined
             autoStatus.enabled = false
             autoStatus.mode = 'off'
@@ -528,8 +698,8 @@ export function installNodeDeviceTokenRuntime(env: Env): NodeDeviceTokenRuntime 
             }
             return false
           }
-          if (redetected !== autoSdkDir) {
-            autoSdkDir = redetected
+          if (redetected.sdkDir !== autoSdkDir) {
+            autoSdkDir = redetected.sdkDir
             autoStatus.enabled = true
             autoStatus.mode = 'win-local'
           }
@@ -571,6 +741,7 @@ export function installNodeDeviceTokenRuntime(env: Env): NodeDeviceTokenRuntime 
     runtime: hostRuntime,
     canAutoDetectWin: canWinAutoDetect,
     sdkDetected: Boolean(autoSdkDir),
+    ...(winSdkIssue ? { sdkIssue: winSdkIssue } : {}),
   }))
 
   const label = filePath
@@ -581,9 +752,13 @@ export function installNodeDeviceTokenRuntime(env: Env): NodeDeviceTokenRuntime 
         : `内置自动供给 (${mode})`
       : env.DEVICE_TOKEN?.trim()
         ? '静态环境变量'
-        : canWinAutoDetect
-          ? '未检测到国服 WorkBuddy（安装 www.workbuddy.cn 客户端即可免配置自动刷票，无需打开/登录）'
-          : '未配置（可在面板推送或配置 DEVICE_TOKEN_FILE）'
+        : winSdkIssue === 'overseas_only'
+          ? '检测到国际版 WorkBuddy（overseas SDK），无法用于国内版；请安装国服官网版 www.workbuddy.cn'
+          : winSdkIssue === 'arch_unsupported'
+            ? '当前 Node 架构不支持加载 x64 图灵盾 SDK（请改用 x64 版 Node.js）'
+            : canWinAutoDetect
+              ? '未检测到国服 WorkBuddy（安装 www.workbuddy.cn 客户端即可免配置自动刷票，无需打开/登录）'
+              : '未配置（可在面板推送或配置 DEVICE_TOKEN_FILE）'
 
   return {
     label,

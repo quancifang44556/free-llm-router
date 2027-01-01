@@ -11,6 +11,7 @@ import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import { fileURLToPath } from 'node:url'
 
 import worker from '../src/index.ts'
 import { createNodeRuntime } from '../src/server/env.ts'
@@ -243,6 +244,12 @@ test('v2.4.9 device-token host 上下文与 mcp.ts URL 防粘连空格检查', (
     resetDeviceTokenStateForTests()
   }
 
-  const mcpSrc = fs.readFileSync(path.join(process.cwd(), 'src', 'gateway', 'mcp.ts'), 'utf8')
+  const here = path.dirname(fileURLToPath(import.meta.url))
+  const candidates = [
+    path.resolve(here, '..', 'src', 'gateway', 'mcp.ts'),
+    path.resolve(here, '..', '..', 'src', 'gateway', 'mcp.ts'),
+  ]
+  const mcpPath = candidates.find((p) => fs.existsSync(p)) ?? path.resolve(process.cwd(), 'src', 'gateway', 'mcp.ts')
+  const mcpSrc = fs.readFileSync(mcpPath, 'utf8')
   assert.match(mcpSrc, /return `\$\{i \+ 1\}\. \$\{x\.url\}\$\{x\.size \? ` （\$\{x\.size\}）` : ''\}`/)
 })

@@ -196,8 +196,10 @@ writeFileSync(
   - Windows 本地部署（最省心，零配置自动刷票）：
     【重要】请务必安装「国服官网版」WorkBuddy（https://www.workbuddy.cn），切勿装成国际版
     （workbuddy.ai）！只需安装，无需打开客户端、无需登录账号，也不要卸载。网关启动后会
-    自动探测其自带的 native/turing-sdk，每 4 分钟以独立子进程刷新内存令牌，无需额外配置。
+    自动扫描常见目录与 Windows 注册表（兼容自定义盘符路径）定位 native/turing-sdk，
+    每 4 分钟以独立子进程刷新内存令牌，无需额外配置；若误装国际版会在面板明确提示。
     若先启动网关再安装，装完后点面板右上角「立即刷新」即可直接生效，无需重启网关。
+    若为绿色解压/便携版，可在 .env 设置 DEVICE_TOKEN_SDK_DIR=<实际目录>\\resources\\app.asar.unpacked\\native\\turing-sdk。
     （若要关闭自动探测可在 .env 中设置 DEVICE_TOKEN_AUTO=0。）
   - macOS / Linux / 未装官方客户端：可将官方 native/turing-sdk 拷贝后配合本包自带的
     scripts/device-token/generate.cjs 定时写入文件（在 .env 设置 DEVICE_TOKEN_FILE=<路径>）

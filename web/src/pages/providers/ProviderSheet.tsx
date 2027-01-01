@@ -7,7 +7,7 @@ import { Sheet } from '@/components/ui/dialog'
 import { Input, Switch } from '@/components/ui/input'
 import { Empty, ProviderAvatar, Segmented, Skeleton } from '@/components/ui/misc'
 import { useSetProviderDisabled } from '@/lib/config'
-import { useBatchRefreshBalance, useProviderModels, useProviders, usePins, useSetPin, useToggleProviderModels } from '@/lib/queries'
+import { useAccounts, useBatchRefreshBalance, useProviderModels, useProviders, usePins, useSetPin, useToggleProviderModels } from '@/lib/queries'
 import { accountStatus, effectiveAvailableCredits, STATUS_META } from '@/lib/status'
 import type { Account, PinMode, Provider } from '@/lib/types'
 import { cn, fmtInt } from '@/lib/utils'
@@ -383,6 +383,7 @@ function ModelsTab({ provider, hasAccounts }: { provider: Provider; hasAccounts:
 
 /** 选号方式：自动 / 指定某个账号（只用它 · 优先用它），支持孤儿 pin 兜底清理。 */
 function PinSection({ provider, accounts }: { provider: Provider; accounts: Account[] }) {
+  const accountsQuery = useAccounts()
   const pins = usePins()
   const setPin = useSetPin()
   const pin =
@@ -391,7 +392,7 @@ function PinSection({ provider, accounts }: { provider: Provider; accounts: Acco
   const account = pin && accounts.find((a) => a.uid === pin.uid && a.realm === pin.realm)
   const status = account ? accountStatus(account) : undefined
 
-  if (!pin) {
+  if (!pin || (!account && !accountsQuery.isSuccess)) {
     return (
       <div className="px-4 pt-5 sm:px-6">
         <div className="flex items-start gap-3 rounded-lg border px-4 py-3">

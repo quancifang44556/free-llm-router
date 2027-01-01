@@ -17,6 +17,13 @@ import { api } from '@/lib/api'
 import { cn, fmtInt } from '@/lib/utils'
 
 type DeviceTokenHostRuntime = 'windows' | 'macos' | 'linux' | 'docker' | 'android-chroot' | 'workers'
+type DeviceTokenWinSdkIssue =
+  | ''
+  | 'not_found'
+  | 'overseas_only'
+  | 'arch_unsupported'
+  | 'disabled_by_file'
+  | 'disabled_by_auto'
 type GuideTab = 'windows' | 'linux' | 'android'
 
 interface DeviceTokenAutoStatus {
@@ -32,6 +39,7 @@ interface DeviceTokenHostInfo {
   runtime: DeviceTokenHostRuntime
   canAutoDetectWin: boolean
   sdkDetected: boolean
+  sdkIssue?: DeviceTokenWinSdkIssue
 }
 
 interface DeviceTokenStatus {
@@ -148,15 +156,26 @@ function computeHealthMeter(status: DeviceTokenStatus | undefined, now: number):
     }
   }
   if (!status.ready) {
+    const issue = status.host?.sdkIssue
+    const leftText =
+      status.host?.runtime === 'windows' && (issue === 'overseas_only' || issue === 'arch_unsupported' || !status.host.sdkDetected)
+        ? issue === 'overseas_only'
+          ? '检测到本机仅安装了国际版 WorkBuddy（workbuddy.ai），无法用于国内版；请改安装国服官网版 www.workbuddy.cn'
+          : issue === 'arch_unsupported'
+            ? '当前 Node.js 架构非 x64，无法加载原生图灵盾 SDK，请改用 x64 版 Node.js'
+            : issue === 'disabled_by_file'
+              ? '已配置 DEVICE_TOKEN_FILE，已跳过 Windows 本机自动探测'
+              : issue === 'disabled_by_auto'
+                ? '已设置 DEVICE_TOKEN_AUTO=0，已关闭本机自动探测'
+                : '未检测到国服 WorkBuddy（已扫描默认路径与注册表），安装后点「立即刷新」即可自动出票'
+        : '当前未收到可用设备令牌，请展开下方渠道说明配置'
     return {
       pct: 0,
-      barClass: 'bg-zinc-300 dark:bg-zinc-700',
-      leftText: status.host?.runtime === 'windows' && !status.host.sdkDetected
-        ? '未检测到国服 WorkBuddy，安装后点「立即刷新」即可自动出票'
-        : '当前未收到可用设备令牌，请展开下方渠道说明配置',
+      barClass: issue === 'overseas_only' || issue === 'arch_unsupported' ? 'bg-[#FF9F0A]' : 'bg-zinc-300 dark:bg-zinc-700',
+      leftText,
       rightText: '0%',
-      dotClass: 'bg-zinc-400',
-      stateLabel: '未就绪',
+      dotClass: issue === 'overseas_only' || issue === 'arch_unsupported' ? 'bg-[#FF9F0A]' : 'bg-zinc-400',
+      stateLabel: issue === 'overseas_only' ? '误装国际版' : '未就绪',
       isSoon: false,
     }
   }
@@ -180,7 +199,13 @@ function computeHealthMeter(status: DeviceTokenStatus | undefined, now: number):
         isSoon: false,
       }
     }
-    const span = baseTs > 0 && status.expiresAt > baseTs ? status.expiresAt - baseTs : Math.max(remaining, STALE_WINDOW_MS)
+    // 优先用本轮更新窗口计算进度百分比，避免缓存票 issuedAt 远早于 updatedAt 导致进度条虚低
+    const span =
+      status.updatedAt > 0 && status.expiresAt > status.updatedAt
+        ? status.expiresAt - status.updatedAt
+        : baseTs > 0 && status.expiresAt > baseTs
+          ? status.expiresAt - baseTs
+          : Math.max(remaining, STALE_WINDOW_MS)
     const pct = Math.max(0, Math.min(100, Math.round((remaining / span) * 100)))
     const isSoon = remaining <= SOON_THRESHOLD_MS
     const warn = Boolean(status.stale || status.downgraded || isSoon)
@@ -396,6 +421,26 @@ export function DeviceTokenSection() {
             令牌已达到推送有效期或 DEVICE_TOKEN_MAX_AGE_SECONDS 上限，已停发。
           </div>
         )}
+        {!status?.ready && status?.host?.runtime === 'windows' && status.host.sdkIssue === 'overseas_only' && (
+          <div className="mt-2 rounded-lg border border-[#FF9F0A]/35 bg-[#FF9F0A]/[0.1] px-2.5 py-2 text-[11.5px] leading-relaxed text-[#9A4A00] break-words dark:text-[#FFD60A]">
+            检测到本机安装的是 <span className="font-medium">国际版 WorkBuddy（workbuddy.ai）</span>，其内置海外 SDK（overseas）无法用于国内版 Buddy。请改安装国服官网版（www.workbuddy.cn）后点击右上角「立即刷新」（无需卸载国际版或重启网关）。
+          </div>
+        )}
+        {!status?.ready && status?.host?.runtime === 'windows' && status.host.sdkIssue === 'arch_unsupported' && (
+          <div className="mt-2 rounded-lg border border-[#FF9F0A]/35 bg-[#FF9F0A]/[0.1] px-2.5 py-2 text-[11.5px] leading-relaxed text-[#9A4A00] break-words dark:text-[#FFD60A]">
+            当前 Node.js 进程架构非 x64，无法加载 WorkBuddy 原生 x64 图灵盾库，请改用 64 位（x64）版 Node.js。
+          </div>
+        )}
+        {!status?.ready && status?.host?.runtime === 'windows' && status.host.sdkIssue === 'disabled_by_file' && (
+          <div className="mt-2 rounded-lg border border-black/[0.08] bg-black/[0.03] px-2.5 py-1.5 text-[11.5px] text-muted-foreground break-words [overflow-wrap:anywhere] dark:border-white/[0.1] dark:bg-white/[0.04]">
+            当前已配置 <code className="font-mono text-[11px] break-all">DEVICE_TOKEN_FILE</code>，已关闭 Windows 自动探测。如需改用本机自动探测，请从 .env 移除该变量后重启。
+          </div>
+        )}
+        {!status?.ready && status?.host?.runtime === 'windows' && status.host.sdkIssue === 'disabled_by_auto' && (
+          <div className="mt-2 rounded-lg border border-black/[0.08] bg-black/[0.03] px-2.5 py-1.5 text-[11.5px] text-muted-foreground break-words [overflow-wrap:anywhere] dark:border-white/[0.1] dark:bg-white/[0.04]">
+            当前已在 .env 设置 <code className="font-mono text-[11px] break-all">DEVICE_TOKEN_AUTO=0</code> 关闭本机自动探测。
+          </div>
+        )}
         {status &&
           [
             status.fileError && `文件读取异常：${status.fileError}`,
@@ -491,10 +536,22 @@ export function DeviceTokenSection() {
                           'rounded-full px-2 py-0.5 text-[10.5px] font-medium',
                           status?.host?.sdkDetected
                             ? 'bg-[#30D158]/15 text-[#1B7A34] dark:text-[#30D158]'
-                            : 'bg-black/[0.06] text-muted-foreground dark:bg-white/[0.08]',
+                            : status?.host?.sdkIssue === 'overseas_only' || status?.host?.sdkIssue === 'arch_unsupported'
+                              ? 'bg-[#FF9F0A]/15 text-[#9A4A00] dark:text-[#FFD60A]'
+                              : 'bg-black/[0.06] text-muted-foreground dark:bg-white/[0.08]',
                         )}
                       >
-                        {status?.host?.sdkDetected ? '已检测到国服 SDK' : '未检测到国服 SDK'}
+                        {status?.host?.sdkIssue === 'overseas_only'
+                          ? '仅检测到国际版 SDK'
+                          : status?.host?.sdkIssue === 'arch_unsupported'
+                            ? 'Node 非 x64 架构'
+                            : status?.host?.sdkDetected
+                              ? '已检测到国服 SDK'
+                              : status?.host?.sdkIssue === 'disabled_by_file'
+                                ? '已被文件热读接管'
+                                : status?.host?.sdkIssue === 'disabled_by_auto'
+                                  ? '已手动关闭探测'
+                                  : '未检测到国服 SDK'}
                       </span>
                     )}
                   </div>
@@ -508,8 +565,8 @@ export function DeviceTokenSection() {
                       本机网关会自动探测其内置的 <code className="font-mono text-[11px]">native/turing-sdk</code>，每 4 分钟自动刷新一次令牌，不占用登录态、不会互踢账号，请勿卸载。
                     </li>
                     <li>
-                      <span className="text-foreground font-medium">先启动网关后安装？</span>
-                      装完国服 WorkBuddy 后直接点右上角「立即刷新」（无需重启网关）即可自动生效；远程 Linux / Docker 网关也可由任意装了国服 WorkBuddy 的 Windows 电脑运行 <code className="font-mono text-[11px]">scripts/device-token/generate.cjs --push</code> 定时推票。
+                      <span className="text-foreground font-medium">先启动网关后安装 / 自定义路径？</span>
+                      已支持自动扫描 Windows 注册表与常见盘符目录；装完国服 WorkBuddy 后直接点右上角「立即刷新」（无需重启）即可生效。若是绿色解压/便携版，可在 <code className="font-mono text-[11px]">.env</code> 指定 <code className="font-mono text-[11px] break-all [overflow-wrap:anywhere]">DEVICE_TOKEN_SDK_DIR=&lt;安装目录&gt;\resources\app.asar.unpacked\native\turing-sdk</code>。
                     </li>
                   </ul>
                   <div className="mt-2 flex flex-wrap items-center gap-2">

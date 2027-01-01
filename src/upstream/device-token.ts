@@ -71,11 +71,21 @@ export interface DeviceTokenAutoStatus {
 /** 宿主机运行环境（用于界面准确展示当前部署形态并适配刷票引导）。 */
 export type DeviceTokenHostRuntime = 'windows' | 'macos' | 'linux' | 'docker' | 'android-chroot' | 'workers'
 
+/** Windows 自动探测国服 WorkBuddy SDK 的脱敏诊断原因。 */
+export type DeviceTokenWinSdkIssue =
+  | ''
+  | 'not_found'
+  | 'overseas_only'
+  | 'arch_unsupported'
+  | 'disabled_by_file'
+  | 'disabled_by_auto'
+
 /** 脱敏宿主机运行环境快照。 */
 export interface DeviceTokenHostInfo {
   runtime: DeviceTokenHostRuntime
   canAutoDetectWin: boolean
   sdkDetected: boolean
+  sdkIssue?: DeviceTokenWinSdkIssue
 }
 
 /** 自动供给器控制接口（由 Node 侧注册）。 */
