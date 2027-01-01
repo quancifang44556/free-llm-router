@@ -28,7 +28,12 @@ export function UsagePage() {
   const usage = useUsage(days)
   const accounts = useAccounts()
   const u = usage.data
-  const nick = (uid: string) => accounts.data?.find((a) => a.uid === uid)?.nickname
+  const nick = (uid: string) => {
+    const a = accounts.data?.find((x) => x.uid === uid)
+    if (!a) return undefined
+    if (a.note) return a.nickname ? `${a.note} (${a.nickname})` : a.note
+    return a.nickname
+  }
 
   const series =
     days === 1

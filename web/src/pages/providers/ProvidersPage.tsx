@@ -12,6 +12,7 @@ import {
   List,
   Loader2,
   MoreHorizontal,
+  Pencil,
   Pin,
   PinOff,
   Plus,
@@ -57,6 +58,7 @@ import {
   useProviders,
   useRefreshBalance,
   useRemoveAccount,
+  useSetAccountNote,
   useSetPin,
   useToggleAccount,
 } from '@/lib/queries'
@@ -75,6 +77,7 @@ import {
 import type { Account, PinMode, Provider, Realm } from '@/lib/types'
 import { cn, fmtInt, fmtRelative } from '@/lib/utils'
 import { AddAccountDialog } from './AddAccountDialog'
+import { DeviceTokenBanner } from './DeviceTokenSection'
 import type { SheetTab } from './ProviderSheet'
 
 const ProviderSheet = lazy(() => import('./ProviderSheet').then((m) => ({ default: m.ProviderSheet })))
@@ -209,7 +212,7 @@ export function ProvidersPage() {
     )
       return false
     if (filter === 'disabled' && s !== 'disabled') return false
-    return !kw || `${a.nickname} ${a.uid} ${a.provider} ${providerName(a.provider)}`.toLowerCase().includes(kw)
+    return !kw || `${a.note ?? ''} ${a.nickname} ${a.uid} ${a.provider} ${providerName(a.provider)}`.toLowerCase().includes(kw)
   }, [filter, providerName])
 
   /** 按当前状态与搜索词统计每个供应商的账号分布（供分类胶囊展示）。 */
@@ -367,6 +370,14 @@ export function ProvidersPage() {
         />
       </div>
 
+      <DeviceTokenBanner
+        visible={Boolean(providerMap.has('buddy'))}
+        onOpenDetail={() => {
+          const buddy = providerMap.get('buddy')
+          if (buddy) openSheet(buddy, 'accounts')
+        }}
+      />
+
       {/*
         栅格：账号表占满宽度，供应商卡放到下面一行（2026-11-07 桌面端修复）。
 
@@ -417,8 +428,8 @@ export function ProvidersPage() {
                   autoComplete="off"
                   value={q}
                   onChange={(e) => setQ(e.target.value)}
-                  aria-label="搜索昵称、UID 或供应商"
-                  placeholder="搜索昵称 / UID / 供应商"
+                  aria-label="搜索备注、昵称、UID 或供应商"
+                  placeholder="备注 / 昵称 / UID / 供应商"
                   className="h-8 pl-8 text-[16px] sm:text-[13px]"
                 />
               </div>
@@ -847,6 +858,8 @@ export function AccountsTable({
   const [safetyFor, setSafetyFor] = useState<Account | null>(null)
   /** 正在查看逐日过期积分明细的账号（null = 弹窗关闭）。 */
   const [expiryFor, setExpiryFor] = useState<Account | null>(null)
+  /** 正在编辑持久化备注的账号（null = 弹窗关闭）。 */
+  const [noteFor, setNoteFor] = useState<Account | null>(null)
   const [selected, setSelected] = useState<Set<string>>(new Set())
   const [collapsed, setCollapsed] = useState<Set<string>>(new Set())
   /** 点击积分表头 `?` 展开/收起余额口径说明（照顾移动端无法 hover title 的场景）。 */
@@ -1160,8 +1173,30 @@ export function AccountsTable({
                   </TD>
                 )}
                 <TD>
-                  <div className="flex max-w-48 min-w-0 items-center gap-1.5 font-medium">
-                    <span className="min-w-0 truncate" title={a.nickname}>{a.nickname || '未命名'}</span>
+                  <div className="flex max-w-60 min-w-0 items-center gap-1.5 font-medium">
+                    {a.note ? (
+                      <>
+                        <span className="min-w-0 truncate text-foreground" title={`备注：${a.note}`}>
+                          {a.note}
+                        </span>
+                        <span className="text-muted-foreground max-w-20 min-w-0 shrink truncate text-[12px] font-normal" title={`原昵称：${a.nickname || '未命名'}`}>
+                          {a.nickname || '未命名'}
+                        </span>
+                      </>
+                    ) : (
+                      <span className="min-w-0 truncate" title={a.nickname}>
+                        {a.nickname || '未命名'}
+                      </span>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => setNoteFor(a)}
+                      aria-label={a.note ? `编辑备注：${a.note}` : `添加备注：${a.nickname || a.uid}`}
+                      title={a.note ? '编辑备注' : '添加备注（删号重登不丢）'}
+                      className="text-muted-foreground hover:text-foreground inline-flex size-5 shrink-0 cursor-pointer items-center justify-center rounded transition hover:bg-black/[0.05] sm:opacity-0 sm:group-hover:opacity-100 sm:focus-visible:opacity-100 dark:hover:bg-white/[0.08]"
+                    >
+                      <Pencil className="size-3.5" strokeWidth={1.75} />
+                    </button>
                     {mode && (
                       <PinBadge
                         mode={mode}
@@ -1365,6 +1400,10 @@ export function AccountsTable({
                       </Button>
                     </MenuTrigger>
                     <MenuContent className="min-w-56">
+                      <MenuItem onSelect={() => setNoteFor(a)}>
+                        <Pencil strokeWidth={1.75} /> {a.note ? '编辑备注' : '添加备注'}
+                      </MenuItem>
+                      <MenuSeparator />
                       <MenuLabel>指定账号</MenuLabel>
                       <MenuItem active={mode === 'only'} onSelect={() => pinTo(a, mode === 'only' ? null : 'only')}>
                         <Pin strokeWidth={1.75} />
@@ -1527,7 +1566,88 @@ export function AccountsTable({
 
       <AccountSafetyDialog account={safetyFor} onClose={() => setSafetyFor(null)} />
       <AccountExpiryDialog account={expiryFor} onClose={() => setExpiryFor(null)} />
+      <AccountNoteDialog account={noteFor} onClose={() => setNoteFor(null)} />
     </>
+  )
+}
+
+/** 轻量账号备注编辑弹窗（按 realm+uid 独立保存，删号重登自动保留）。 */
+function AccountNoteDialog({ account, onClose }: { account: Account | null; onClose: () => void }) {
+  const [value, setValue] = useState('')
+  const saveNote = useSetAccountNote()
+
+  useEffect(() => {
+    setValue(account?.note ?? '')
+  }, [account?.uid, account?.realm, account?.note])
+
+  const trimmedLen = Array.from(value.trim()).length
+  const handleSubmit = (e: React.FormEvent) => {
+    e.preventDefault()
+    if (!account) return
+    saveNote.mutate(
+      { uid: account.uid, realm: account.realm, note: value },
+      { onSuccess: () => onClose() },
+    )
+  }
+
+  return (
+    <Dialog
+      open={account !== null}
+      onOpenChange={(o) => !o && onClose()}
+      title={account ? `备注 · ${account.nickname || account.uid}` : '编辑账号备注'}
+      description="备注按分片与 UID 独立保存，删除账号后重新登录同一账号仍会自动保留。"
+    >
+      {account && (
+        <form onSubmit={handleSubmit} className="space-y-4">
+          <div className="space-y-1.5">
+            <Input
+              autoFocus
+              value={value}
+              onChange={(e) => setValue(e.target.value)}
+              placeholder="例如：开发主号、测试备用、手机 A"
+              aria-label="账号备注"
+              className="text-[16px] sm:text-sm"
+            />
+            <div className="text-muted-foreground flex items-center justify-between gap-2 text-[11.5px]">
+              <span className="truncate font-mono" title={account.uid}>
+                UID：{account.uid}
+              </span>
+              <span className={cn('shrink-0 font-sans tabular-nums', trimmedLen > 64 && 'text-warning')}>
+                {trimmedLen > 64 ? `${trimmedLen} / 64（保存时自动截取）` : `${trimmedLen} / 64`}
+              </span>
+            </div>
+          </div>
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            {account.note ? (
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                disabled={saveNote.isPending}
+                onClick={() =>
+                  saveNote.mutate(
+                    { uid: account.uid, realm: account.realm, note: '' },
+                    { onSuccess: () => onClose() },
+                  )
+                }
+              >
+                清除备注
+              </Button>
+            ) : (
+              <span />
+            )}
+            <div className="flex items-center gap-2">
+              <Button type="button" variant="ghost" size="sm" onClick={onClose} disabled={saveNote.isPending}>
+                取消
+              </Button>
+              <Button type="submit" size="sm" disabled={saveNote.isPending}>
+                {saveNote.isPending ? '保存中…' : '保存'}
+              </Button>
+            </div>
+          </div>
+        </form>
+      )}
+    </Dialog>
   )
 }
 

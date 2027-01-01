@@ -238,6 +238,43 @@ const PERMANENT_LOCKS_KEY = 'permanentLocks'
 const ACCOUNT_PINS_KEY = 'accountPins'
 
 /**
+ * **账号备注**（per-uid，按分片隔离）的存储键，形如 `{ "<uid>": "开发主号" }`。
+ *
+ * ⚠️ 独立于 `accounts` 表存储：**删除账号时不清除对应备注**，
+ * 确保同一账号删除后重新扫码/导入登录（同 uid）时备注自动原地保留。
+ * 只有用户显式清空备注（传入空字符串）时才删除该键。
+ */
+const ACCOUNT_NOTES_KEY = 'accountNotes'
+const ACCOUNT_NOTES_AT_KEY = 'accountNotesAt'
+const MAX_ACCOUNT_NOTES = 2048
+const MAX_ACCOUNT_NOTE_LEN = 64
+const MAX_ACCOUNT_NOTE_INPUT_LEN = 4096
+const FORBIDDEN_NOTE_KEYS = new Set(['__proto__', 'constructor', 'prototype'])
+
+function isValidNoteUid(uid: unknown): uid is string {
+  return (
+    typeof uid === 'string' &&
+    uid !== '' &&
+    uid.length <= 128 &&
+    !FORBIDDEN_NOTE_KEYS.has(uid) &&
+    !/[\u0000-\u001f\u007f]/.test(uid)
+  )
+}
+
+/** 清洗账号备注：预截断、剔除控制/BiDi 字符、折叠空白并按 Unicode 码点截断至 64 字符。 */
+function sanitizeAccountNote(raw: unknown): string {
+  if (typeof raw !== 'string') return ''
+  const bounded = raw.length > MAX_ACCOUNT_NOTE_INPUT_LEN ? raw.slice(0, MAX_ACCOUNT_NOTE_INPUT_LEN) : raw
+  const cleaned = bounded
+    .replace(/[\u0000-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+  if (cleaned === '') return ''
+  const chars = Array.from(cleaned)
+  return chars.length > MAX_ACCOUNT_NOTE_LEN ? chars.slice(0, MAX_ACCOUNT_NOTE_LEN).join('').trim() : cleaned
+}
+
+/**
  * 规范化一条用量记录（读库时用）。
  *
  * ⚠️ 字段缺失不能抛错、也不能算出 `NaN`：`NaN` 会让面板显示 `NaN`
@@ -1222,6 +1259,7 @@ export class AccountPoolDO extends DurableObject<Env> {
       }
     }
     if (changed) await this.ctx.storage.put(ACCOUNT_PINS_KEY, pins)
+    // ⚠️ 刻意保留 accountNotes[uid]：同一账号删除后重新扫码/导入登录（同 uid）时自动恢复备注。
   }
 
   /** 指定账号和会话优先命中；普通候选按付费档、近期使用情况、路由策略依次比较。 */
@@ -4411,6 +4449,100 @@ export class AccountPoolDO extends DurableObject<Env> {
       await this.ctx.storage.put(ACCOUNT_PINS_KEY, pins)
     }
     return pins
+  }
+
+  /** 读取本分片全部账号备注（uid → note）。独立存储，不随删号清除。 */
+  async getAccountNotes(): Promise<Record<string, string>> {
+    const raw = await this.ctx.storage.get<unknown>(ACCOUNT_NOTES_KEY)
+    if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) return {}
+    const out: Record<string, string> = {}
+    for (const [uid, val] of Object.entries(raw as Record<string, unknown>)) {
+      if (!isValidNoteUid(uid)) continue
+      const note = sanitizeAccountNote(val)
+      if (note !== '') out[uid] = note
+    }
+    return out
+  }
+
+  /** 读取本分片备注更新时间表（uid → 单调时间戳，用于可靠 LRU 淘汰）。 */
+  private async getAccountNotesAt(): Promise<Record<string, number>> {
+    const raw = await this.ctx.storage.get<unknown>(ACCOUNT_NOTES_AT_KEY)
+    if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) return {}
+    const out: Record<string, number> = {}
+    for (const [uid, val] of Object.entries(raw as Record<string, unknown>)) {
+      if (!isValidNoteUid(uid)) continue
+      if (typeof val === 'number' && Number.isFinite(val) && val > 0) out[uid] = val
+    }
+    return out
+  }
+
+  /** 设置或清除某个 uid 的持久化备注（传空串即显式删除）。 */
+  async setAccountNote(
+    uid: string,
+    rawNote: unknown,
+  ): Promise<{ ok: true; uid: string; note: string } | { ok: false; error: string }> {
+    const cleanUid = typeof uid === 'string' ? uid.trim() : ''
+    if (!isValidNoteUid(cleanUid)) {
+      return { ok: false, error: 'uid 非法' }
+    }
+    if (rawNote !== undefined && rawNote !== null && typeof rawNote !== 'string') {
+      return { ok: false, error: 'note 必须是字符串' }
+    }
+    const note = sanitizeAccountNote(rawNote ?? '')
+    const [notes, notesAt] = await Promise.all([this.getAccountNotes(), this.getAccountNotesAt()])
+    const hasExisting = Object.prototype.hasOwnProperty.call(notes, cleanUid)
+    const hasExistingAt = Object.prototype.hasOwnProperty.call(notesAt, cleanUid)
+
+    if (note === '') {
+      if (hasExisting) {
+        delete notes[cleanUid]
+        await this.ctx.storage.put(ACCOUNT_NOTES_KEY, notes)
+      }
+      if (hasExistingAt) {
+        delete notesAt[cleanUid]
+        await this.ctx.storage.put(ACCOUNT_NOTES_AT_KEY, notesAt)
+      }
+      return { ok: true, uid: cleanUid, note: '' }
+    }
+
+    // 单调递增时间戳：规避 JS 纯数字键重排及同毫秒连续写入导致的 LRU 误淘汰
+    let maxAt = 0
+    for (const ts of Object.values(notesAt)) {
+      if (ts > maxAt) maxAt = ts
+    }
+    const nextAt = Math.max(Date.now(), maxAt + 1)
+
+    notes[cleanUid] = note
+    notesAt[cleanUid] = nextAt
+
+    // 超上限时 O(N log N) 淘汰：优先删离线历史备注，再按更新时间升序淘汰最旧条目
+    const keys = Object.keys(notes)
+    if (keys.length > MAX_ACCOUNT_NOTES) {
+      const liveRows = await this.listAccounts(this.realm, Date.now())
+      const liveSet = new Set(liveRows.map((a) => a.uid))
+      const candidates = keys
+        .filter((k) => k !== cleanUid)
+        .map((k) => ({
+          uid: k,
+          live: liveSet.has(k) ? 1 : 0,
+          at: Object.prototype.hasOwnProperty.call(notesAt, k) ? notesAt[k]! : 0,
+        }))
+        .sort((a, b) => a.live - b.live || a.at - b.at || (a.uid < b.uid ? -1 : a.uid > b.uid ? 1 : 0))
+
+      let remaining = keys.length
+      for (const c of candidates) {
+        if (remaining <= MAX_ACCOUNT_NOTES) break
+        delete notes[c.uid]
+        delete notesAt[c.uid]
+        remaining -= 1
+      }
+    }
+
+    await Promise.all([
+      this.ctx.storage.put(ACCOUNT_NOTES_KEY, notes),
+      this.ctx.storage.put(ACCOUNT_NOTES_AT_KEY, notesAt),
+    ])
+    return { ok: true, uid: cleanUid, note }
   }
 
   /**

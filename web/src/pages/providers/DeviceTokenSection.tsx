@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react'
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
 import {
   ChevronDown,
+  ChevronRight,
   ChevronUp,
   ExternalLink,
   Monitor,
@@ -244,6 +245,99 @@ function computeHealthMeter(status: DeviceTokenStatus | undefined, now: number):
     stateLabel: status.downgraded ? '离线降级' : status.stale ? '已陈旧' : isSoon ? '即将陈旧' : '已就绪',
     isSoon,
   }
+}
+
+/**
+ * 「供应商与账号」主页面顶部的 `X-Device-Token` 单行紧凑摘要条。
+ * 与抽屉内 `DeviceTokenSection` 共用 `['device-token-status']` 查询缓存（零重复请求）。
+ */
+export function DeviceTokenBanner({
+  visible,
+  onOpenDetail,
+}: {
+  visible: boolean
+  onOpenDetail: () => void
+}) {
+  const [now, setNow] = useState(() => Date.now())
+  const q = useQuery({
+    queryKey: ['device-token-status'],
+    queryFn: () => api<{ ok: boolean; status: DeviceTokenStatus }>('/admin/device-token'),
+    enabled: visible,
+    staleTime: 10_000,
+    refetchInterval: (q) => {
+      const current = q.state.data?.status
+      if (!current) return false
+      if (!current.ready || !current.expiresAt) {
+        return current.updatedAt || current.issuedAt || current.pushedAccountCount || current.fileConfigured || current.auto.enabled ? 60_000 : false
+      }
+      return Math.max(1000, Math.min(60_000, current.expiresAt - Date.now()))
+    },
+  })
+
+  useEffect(() => {
+    if (!visible) return
+    const id = window.setInterval(() => setNow(Date.now()), 15_000)
+    return () => window.clearInterval(id)
+  }, [visible])
+
+  if (!visible) return null
+  const status = q.data?.status
+  const meter = computeHealthMeter(status, now)
+  const [dotClass, stateLabel] = q.isError ? ['bg-zinc-400', '读取失败'] : [meter.dotClass, meter.stateLabel]
+
+  const metaParts: string[] = []
+  if (status) {
+    if (status.ready) {
+      metaParts.push(SOURCE_LABELS[status.source])
+      if (status.updatedAt > 0) metaParts.push(`${fmtRelativeTime(status.updatedAt)}更新`)
+      if (status.expiresAt > now) metaParts.push(`剩余 ${fmtCountdown(status.expiresAt - now)}`)
+      else if (status.auto.enabled && status.auto.nextAttemptAt > now) {
+        metaParts.push(`下次刷新 ${fmtCountdown(status.auto.nextAttemptAt - now)}后`)
+      }
+    } else if (status.host?.runtime === 'windows') {
+      const issue = status.host.sdkIssue
+      if (issue === 'overseas_only') metaParts.push('仅检测到国际版 SDK，请改安装国服 www.workbuddy.cn')
+      else if (issue === 'arch_unsupported') metaParts.push('Node.js 架构非 x64，无法加载原生库')
+      else if (issue === 'disabled_by_file') metaParts.push('已配置 DEVICE_TOKEN_FILE 跳过自动探测')
+      else if (issue === 'disabled_by_auto') metaParts.push('已设 DEVICE_TOKEN_AUTO=0 关闭探测')
+      else if (!status.host.sdkDetected) metaParts.push('安装国服 WorkBuddy（www.workbuddy.cn）即可免配置自动刷票')
+      else metaParts.push('已检测到国服 SDK，等待刷新或点详情排查')
+    } else if (status.host?.runtime === 'android-chroot') {
+      metaParts.push('使用手机 Token 助手 / Root 模块推送至 127.0.0.1:11451')
+    } else {
+      metaParts.push('建议通过手机 Token 助手 / Root 模块或 Windows 电脑定时推票')
+    }
+  }
+
+  return (
+    <div className="mt-3 flex min-w-0 flex-wrap items-center justify-between gap-2 rounded-xl border border-black/[0.06] bg-white px-3.5 py-2.5 shadow-xs dark:border-white/[0.07] dark:bg-[#121215]">
+      <div className="flex min-w-0 flex-1 flex-wrap items-center gap-x-2.5 gap-y-1 text-xs">
+        <span className="inline-flex shrink-0 items-center gap-1.5 font-medium text-foreground">
+          <ShieldCheck className="text-muted-foreground size-4 shrink-0" strokeWidth={1.75} />
+          <span>X-Device-Token</span>
+        </span>
+        <span className="inline-flex shrink-0 items-center gap-1.5 rounded-full border border-black/[0.06] bg-black/[0.02] px-2 py-0.5 text-[11px] font-medium dark:border-white/[0.08] dark:bg-white/[0.05]">
+          <span className={cn('size-1.5 rounded-full', dotClass)} />
+          {stateLabel}
+        </span>
+        {metaParts.length > 0 && (
+          <span className="text-muted-foreground min-w-0 font-sans tabular-nums break-words">
+            {metaParts.join(' · ')}
+          </span>
+        )}
+      </div>
+      <Button
+        type="button"
+        variant="outline"
+        size="sm"
+        className="h-7 shrink-0 px-2.5 text-xs"
+        onClick={onOpenDetail}
+      >
+        <span>详情</span>
+        <ChevronRight className="size-3.5 shrink-0" strokeWidth={1.75} />
+      </Button>
+    </div>
+  )
 }
 
 /**

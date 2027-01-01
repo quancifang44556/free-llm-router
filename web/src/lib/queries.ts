@@ -693,6 +693,35 @@ export function usePins() {
   })
 }
 
+/** 账号显示名称：有备注优先显示备注，否则回退原昵称，最后 UID。 */
+export function formatAccountLabel(a: { note?: string; nickname?: string; uid: string }): string {
+  const note = a.note?.trim()
+  if (note) return note
+  const nick = a.nickname?.trim()
+  if (nick) return nick
+  return a.uid
+}
+
+/** 保存或清空（note=''）账号持久化备注（按 realm+uid 独立保存，删号重登不丢）。 */
+export function useSetAccountNote() {
+  const qc = useQueryClient()
+  return useMutation<
+    { ok: boolean; realm: Realm; uid: string; note: string },
+    Error,
+    { uid: string; realm: Realm; note: string }
+  >({
+    mutationFn: ({ uid, realm, note }) =>
+      api('/admin/accounts/note', { json: { uid, realm, note } }),
+    onSuccess: (res) => {
+      qc.invalidateQueries({ queryKey: ['accounts'] })
+      qc.invalidateQueries({ queryKey: ['pins'] })
+      qc.invalidateQueries({ queryKey: ['credits-expiry-schedule'] })
+      toast.success(res.note ? '已保存备注' : '已清除备注')
+    },
+    onError: (e) => toast.error('保存备注失败', { description: e.message }),
+  })
+}
+
 /** 账号当前的指定模式（未被指定时为 undefined）。 */
 export function pinModeOf(a: Pick<Account, 'uid' | 'realm' | 'provider'>, pins: AccountPin[] | undefined): PinMode | undefined {
   return pins?.find((p) => p.realm === a.realm && p.provider === a.provider && p.uid === a.uid)?.mode
@@ -705,7 +734,7 @@ export function useSetPin() {
     unknown,
     Error,
     {
-      account: Pick<Account, 'uid' | 'realm' | 'provider' | 'nickname'>
+      account: Pick<Account, 'uid' | 'realm' | 'provider' | 'nickname' | 'note'>
       mode: PinMode | null
       providerName: string
       warn?: string
@@ -717,7 +746,7 @@ export function useSetPin() {
       }),
     onSuccess: (_r, { account: a, mode, providerName, warn }) => {
       qc.invalidateQueries({ queryKey: ['pins'] })
-      const who = a.nickname || a.uid
+      const who = formatAccountLabel(a)
       if (mode === null) toast.success(`已取消指定，${providerName} 恢复自动选号`)
       else if (mode === 'only')
         toast[warn ? 'warning' : 'success'](`${providerName} 的请求只用「${who}」`, {

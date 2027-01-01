@@ -1787,6 +1787,13 @@ async function handle(request: Request, env: Env, ctx: ExecutionContext): Promis
 }
 
 /** 真正的业务路由（异常由上面的 {@link handle} 统一兜住）。 */
+/** 安全读取账号备注，避免命中 Object.prototype 保留属性或方法。 */
+function lookupAccountNote(notes: Record<string, string>, uid: string): string | undefined {
+  if (!Object.prototype.hasOwnProperty.call(notes, uid)) return undefined
+  const val = notes[uid]
+  return typeof val === 'string' && val !== '' ? val : undefined
+}
+
 async function handleInner(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
   if (env && typeof env === 'object') {
     configureDeviceTokenEnv({
@@ -3601,16 +3608,44 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
   if (path === '/admin/pins' && request.method === 'GET') {
     const requested = url.searchParams.get('realm') ?? ''
     const realms = requested === '' ? ['cn', 'global'] : [requested]
-    const out: Array<{ realm: string; provider: string; uid: string; mode: string; nickname: string }> = []
+    const out: Array<{ realm: string; provider: string; uid: string; mode: string; nickname: string; note?: string }> = []
     for (const realm of realms) {
       const pool = env.ACCOUNT_POOL.get(env.ACCOUNT_POOL.idFromName(realm))
-      const pins = await pool.getPins()
+      const [pins, notes] = await Promise.all([pool.getPins(), pool.getAccountNotes()])
       for (const [provider, pin] of Object.entries(pins)) {
         const account = await pool.getAccount(pin.uid)
-        out.push({ realm, provider, uid: pin.uid, mode: pin.mode, nickname: account?.nickname ?? '' })
+        const note = lookupAccountNote(notes, pin.uid)
+        out.push({
+          realm,
+          provider,
+          uid: pin.uid,
+          mode: pin.mode,
+          nickname: account?.nickname ?? '',
+          ...(note ? { note } : {}),
+        })
       }
     }
     return json({ pins: out })
+  }
+
+  // ── 持久化账号备注（按 realm + uid 独立存储，删号重登自动保留） ──
+  //
+  // POST /admin/accounts/note { realm?, uid, note } → 保存或清空（note=''）备注
+  if (path === '/admin/accounts/note' && request.method === 'POST') {
+    const body = (await request.json().catch(() => ({}))) as {
+      realm?: unknown; uid?: unknown; note?: unknown
+    }
+    const realm = typeof body.realm === 'string' && body.realm !== '' ? body.realm : 'cn'
+    if (realm !== 'cn' && realm !== 'global') return jsonError(400, 'realm 只能是 cn 或 global', 'invalid_request_error')
+    const uid = typeof body.uid === 'string' ? body.uid.trim() : ''
+    if (uid === '') return jsonError(400, 'uid 必填', 'invalid_request_error')
+    if (body.note !== undefined && body.note !== null && typeof body.note !== 'string') {
+      return jsonError(400, 'note 必须是字符串', 'invalid_request_error')
+    }
+    const pool = env.ACCOUNT_POOL.get(env.ACCOUNT_POOL.idFromName(realm))
+    const res = await pool.setAccountNote(uid, body.note ?? '')
+    if (!res.ok) return jsonError(400, res.error, 'invalid_request_error')
+    return json({ ok: true, realm, uid: res.uid, note: res.note })
   }
 
   if (path === '/admin/pins' && request.method === 'POST') {
@@ -5146,7 +5181,7 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
         day: string
         daysLeft: number
         total: number
-        accounts: Array<{ uid: string; provider: string; realm: 'cn' | 'global'; nickname: string; amount: number }>
+        accounts: Array<{ uid: string; provider: string; realm: 'cn' | 'global'; nickname: string; note?: string; amount: number }>
       }
     >()
     const accountSet = new Set<string>()
@@ -5157,7 +5192,7 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
 
     for (const r of realms) {
       const stub = env.ACCOUNT_POOL.get(env.ACCOUNT_POOL.idFromName(r))
-      const rows = await stub.listAccounts(r, now)
+      const [rows, notes] = await Promise.all([stub.listAccounts(r, now), stub.getAccountNotes()])
       for (const a of rows) {
         if (a.disabled) continue
         if (normalizeBalanceUnit(a.balanceUnit, a.provider) !== 'credit') continue
@@ -5200,11 +5235,13 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
               allDays.set(day, entry)
             }
             entry.total = round6(entry.total + amount)
+            const note = lookupAccountNote(notes, a.uid)
             entry.accounts.push({
               uid: a.uid,
               provider: a.provider,
               realm: r,
               nickname: a.nickname || a.uid,
+              ...(note ? { note } : {}),
               amount,
             })
           }
@@ -6212,7 +6249,7 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
   if (path === '/admin/accounts' && request.method === 'GET') {
     const realm = url.searchParams.get('realm') ?? 'cn'
     const stub = env.ACCOUNT_POOL.get(env.ACCOUNT_POOL.idFromName(realm))
-    const accounts = await stub.listAccounts(realm, Date.now())
+    const [accounts, notes] = await Promise.all([stub.listAccounts(realm, Date.now()), stub.getAccountNotes()])
     // ⚠️ **凭据过期时刻**（epoch ms）—— 用户报「动不动就掉登录」时，
     // 这是**唯一**能回答「是凭据过期了还是账号被限流了」的观测口。
     // 不暴露它就只能靠猜，而这两者的处置完全不同：
@@ -6251,6 +6288,7 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
         // 表现为「点开供应商看不到自己的账号」（实测踩到）。
         provider: a.provider ?? DEFAULT_PROVIDER,
         nickname: a.nickname,
+        ...(lookupAccountNote(notes, a.uid) ? { note: lookupAccountNote(notes, a.uid)! } : {}),
         disabled: a.disabled,
         ...(a.needsRelogin === true ? { needsRelogin: true } : {}),
         ...(typeof a.reloginReason === 'string' && a.reloginReason !== ''

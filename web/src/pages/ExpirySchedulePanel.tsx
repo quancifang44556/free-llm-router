@@ -203,8 +203,13 @@ export function ExpirySchedulePanel() {
                             className="flex min-w-0 items-center justify-between gap-2 rounded-lg border border-black/[0.05] bg-white px-3 py-2 text-xs dark:border-white/[0.06] dark:bg-[#141418]"
                           >
                             <div className="min-w-0 flex-1">
-                              <div className="truncate font-medium" title={acc.nickname}>
-                                {acc.nickname}
+                              <div className="flex min-w-0 items-baseline gap-1.5" title={acc.note ? `${acc.note} (${acc.nickname})` : acc.nickname}>
+                                <span className="truncate font-medium">{acc.note || acc.nickname}</span>
+                                {acc.note && acc.nickname && acc.note !== acc.nickname && (
+                                  <span className="text-muted-foreground max-w-20 shrink-0 truncate text-[11px] font-normal">
+                                    {acc.nickname}
+                                  </span>
+                                )}
                               </div>
                               <div className="mt-0.5 flex min-w-0 items-center gap-1.5 text-[11px] text-muted-foreground">
                                 <span className="truncate">{providerName(acc.provider)}</span>

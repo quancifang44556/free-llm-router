@@ -21,7 +21,7 @@ import { Dialog, Sheet } from '@/components/ui/dialog'
 import { Input } from '@/components/ui/input'
 import { Empty, Segmented, Skeleton } from '@/components/ui/misc'
 import { Table, TD, TH, THead, TR } from '@/components/ui/table'
-import { useClearLogs, useLogs, useProviders } from '@/lib/queries'
+import { useAccounts, useClearLogs, useLogs, useProviders } from '@/lib/queries'
 import { navigateToPlayground } from '@/lib/router'
 import type { LogEntry } from '@/lib/types'
 import { cn, fmtDateTime, fmtInt, fmtMs } from '@/lib/utils'
@@ -71,11 +71,28 @@ export function LogsPage() {
   const [liveTail, setLiveTail] = useState(false)
   const logs = useLogs({ refetchInterval: liveTail ? 3_000 : false })
   const providers = useProviders()
+  const accounts = useAccounts()
   const clear = useClearLogs()
   const [f, setF] = useState<F>('all')
   const [query, setQuery] = useState('')
   const [confirm, setConfirm] = useState(false)
   const [selected, setSelected] = useState<LogEntry | null>(null)
+
+  const { accountLabelMap, accountSearchMap } = useMemo(() => {
+    const labelMap = new Map<string, string>()
+    const searchMap = new Map<string, string[]>()
+    for (const a of accounts.data ?? []) {
+      const label = a.note ? (a.nickname ? `${a.note} · ${a.nickname}` : a.note) : a.nickname
+      if (label) {
+        // 与 UsagePage 保持一致：跨分片同 UID 时优先保留 cn 分片展示标签，但搜索索引合并双分片
+        if (!labelMap.has(a.uid)) labelMap.set(a.uid, label)
+        const list = searchMap.get(a.uid) ?? []
+        list.push(label)
+        searchMap.set(a.uid, list)
+      }
+    }
+    return { accountLabelMap: labelMap, accountSearchMap: searchMap }
+  }, [accounts.data])
 
   const providerName = (id?: string) => {
     if (!id) return '—'
@@ -92,10 +109,11 @@ export function LogsPage() {
         return false
       }
       if (!kw) return true
-      const hay = `${l.model ?? ''} ${l.uid ?? ''} ${l.provider ?? ''} ${l.status ?? ''} ${l.error ?? ''} ${l.type}`.toLowerCase()
+      const alias = l.uid ? (accountSearchMap.get(l.uid) ?? []).join(' ') : ''
+      const hay = `${l.model ?? ''} ${l.uid ?? ''} ${alias} ${l.provider ?? ''} ${l.status ?? ''} ${l.error ?? ''} ${l.type}`.toLowerCase()
       return hay.includes(kw)
     })
-  }, [logs.data, f, query])
+  }, [logs.data, f, query, accountSearchMap])
 
   return (
     <>
@@ -219,7 +237,7 @@ export function LogsPage() {
               </THead>
               <tbody>
                 {rows.map((l, i) => (
-                  <LogRow key={`${l.id}-${i}`} entry={l} onSelect={setSelected} />
+                  <LogRow key={`${l.id}-${i}`} entry={l} label={l.uid ? accountLabelMap.get(l.uid) : undefined} onSelect={setSelected} />
                 ))}
               </tbody>
             </Table>
@@ -296,7 +314,17 @@ export function LogsPage() {
                   label="执行供应商"
                   value={selected.provider ? `${providerName(selected.provider)} (${selected.provider})` : '—'}
                 />
-                <DetailRow label="命中账号 UID" value={selected.uid ?? '—'} mono />
+                <DetailRow
+                  label="命中账号"
+                  value={
+                    selected.uid
+                      ? accountLabelMap.get(selected.uid)
+                        ? `${accountLabelMap.get(selected.uid)} (${selected.uid})`
+                        : selected.uid
+                      : '—'
+                  }
+                  mono={!selected.uid || !accountLabelMap.get(selected.uid)}
+                />
                 <DetailRow label="请求模型 ID" value={selected.model ?? '—'} mono />
                 {selected.fallbackFrom && (
                   <DetailRow label="降级来源模型" value={selected.fallbackFrom} mono />
@@ -401,7 +429,15 @@ export function LogsPage() {
   )
 }
 
-const LogRow = memo(function LogRow({ entry: l, onSelect }: { entry: LogEntry; onSelect: (entry: LogEntry) => void }) {
+const LogRow = memo(function LogRow({
+  entry: l,
+  label,
+  onSelect,
+}: {
+  entry: LogEntry
+  label?: string
+  onSelect: (entry: LogEntry) => void
+}) {
   return (
     <TR
       onClick={() => onSelect(l)}
@@ -434,8 +470,14 @@ const LogRow = memo(function LogRow({ entry: l, onSelect }: { entry: LogEntry; o
           )}
         </div>
       </TD>
-      <TD className="text-muted-foreground hidden max-w-[180px] truncate font-mono text-[12px] whitespace-nowrap md:table-cell" title={l.uid}>
-        {l.uid ?? '—'}
+      <TD
+        className={cn(
+          'text-muted-foreground hidden max-w-[180px] truncate text-[12px] whitespace-nowrap md:table-cell',
+          !label && 'font-mono',
+        )}
+        title={label ? `${label} (${l.uid ?? ''})` : l.uid}
+      >
+        {label ?? l.uid ?? '—'}
       </TD>
       <TD className="tabular text-muted-foreground hidden text-right font-sans text-xs whitespace-nowrap tabular-nums sm:table-cell">
         {l.tokens ? fmtInt(l.tokens.total) : '—'}

@@ -457,8 +457,19 @@ function PinSection({ provider, accounts }: { provider: Provider; accounts: Acco
           </span>
           <div className="min-w-0 flex-1">
             <div className="text-muted-foreground text-xs">已指定账号</div>
-            <div className="truncate text-[13.5px] font-medium" title={`${account.nickname || '未命名'} (${account.uid})`}>
-              {account.nickname || '未命名'} <span className="text-muted-foreground font-mono text-[11.5px] font-normal">{account.uid}</span>
+            <div
+              className="truncate text-[13.5px] font-medium"
+              title={`${account.note ? `${account.note} · ` : ''}${account.nickname || '未命名'} (${account.uid})`}
+            >
+              {account.note ? (
+                <>
+                  <span>{account.note}</span>{' '}
+                  <span className="text-muted-foreground text-[12px] font-normal">{account.nickname || '未命名'}</span>
+                </>
+              ) : (
+                account.nickname || '未命名'
+              )}{' '}
+              <span className="text-muted-foreground font-mono text-[11.5px] font-normal">{account.uid}</span>
             </div>
           </div>
           <Button variant="ghost" size="sm" className="shrink-0" onClick={() => change(null)} disabled={setPin.isPending}>

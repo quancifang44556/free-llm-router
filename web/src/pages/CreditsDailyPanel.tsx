@@ -180,7 +180,9 @@ export function CreditsDailyPanel() {
   const accountMeta = useMemo(() => {
     const m = new Map<string, { nickname: string; provider: string }>()
     for (const a of accounts.data ?? []) {
-      m.set(a.uid, { nickname: a.nickname || a.uid, provider: a.provider })
+      if (m.has(a.uid)) continue
+      const label = a.note ? (a.nickname ? `${a.note} · ${a.nickname}` : a.note) : a.nickname || a.uid
+      m.set(a.uid, { nickname: label, provider: a.provider })
     }
     return m
   }, [accounts.data])
