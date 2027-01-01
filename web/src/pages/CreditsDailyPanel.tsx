@@ -717,9 +717,16 @@ export function CreditsDailyPanel() {
             {!d ? '--' : fmtOfficialMoney(officialCostSummary.totalUsd, currency)}
           </span>
           {d && (
-            <span className="text-muted-foreground min-w-0 text-xs font-sans tabular-nums break-words">
+            <span
+              className="text-muted-foreground min-w-0 text-xs font-sans tabular-nums break-words"
+              title={
+                officialCostSummary.unmatchedModels.length > 0
+                  ? `未收录参考价的模型：${officialCostSummary.unmatchedModels.join(', ')}（零 Token 媒体/工具调用未计入）`
+                  : '全部有 Token 调用的模型均已收录（零 Token 媒体/工具调用未计入）'
+              }
+            >
               {officialCostSummary.totalModels === 0
-                ? '当前周期暂无模型调用'
+                ? '当前周期暂无有 Token 模型调用'
                 : `已覆盖 ${officialCostSummary.matchedModels}/${officialCostSummary.totalModels} 模型 · ${officialCoveragePct.toFixed(1)}% Token`}
               {' · '}
               按官网标准 API 挂牌价估算（{PRICING_UPDATED_AT}），未计缓存折扣

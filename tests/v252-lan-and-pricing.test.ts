@@ -91,7 +91,7 @@ test('startServer: LAN ACL 豁免回环并真实拦截非白名单请求', async
     const okRes = await fetch(url)
     assert.equal(okRes.status, 200)
     const okBody = await okRes.json() as { version: string }
-    assert.equal(okBody.version, '2.5.2')
+    assert.equal(okBody.version, '2.5.3')
 
     // 即使伪造 X-Forwarded-For，也只依据真实 TCP remoteAddress 校验（此处本机回环仍允许，
     // 非回环拦截由上方单测与 HTTP handler emit 直接覆盖）
@@ -181,7 +181,28 @@ test('start-local: listLanIpv4Addresses 物理网卡优先并过滤回环/链路
 test('official-pricing: 模型归一化、精确边界匹配与覆盖率汇总', () => {
   assert.equal(normalizeModelIdForPricing('workbuddy/claude-opus-4.6-thinking'), 'claude-opus-4-6')
   assert.equal(normalizeModelIdForPricing('openrouter/anthropic/claude-sonnet-4-20250514'), 'claude-sonnet-4')
-  assert.equal(normalizeModelIdForPricing('deepseek/deepseek-r1-0528'), 'deepseek-r1-0528')
+  assert.equal(normalizeModelIdForPricing('deepseek/deepseek-r1-0528'), 'deepseek-r1')
+  assert.equal(normalizeModelIdForPricing('raccoon/sn-deepseek-v4-1-flash-1214'), 'deepseek-v4-1-flash')
+  assert.equal(normalizeModelIdForPricing('workbuddy/hy4flash-free'), 'hy4flash')
+  assert.equal(normalizeModelIdForPricing('mcp:web_search'), '')
+
+  // 2027-01 真实线上模型名全覆盖断言
+  assert.equal(lookupOfficialPrice('workbuddy/hy4flash-free')?.label, 'Hunyuan HY4 Flash')
+  assert.equal(lookupOfficialPrice('loomy/Hy4-Flash')?.label, 'Hunyuan HY4 Flash')
+  assert.equal(lookupOfficialPrice('workbuddy/kimi-k3.2-flash')?.label, 'Kimi K3.2 Flash')
+  assert.equal(lookupOfficialPrice('workbuddy/kimi-k3')?.label, 'Kimi K3 / K3.1')
+  assert.equal(lookupOfficialPrice('raccoon/sn-kimi-k3-1-pro')?.label, 'Kimi K3.1 Pro')
+  assert.equal(lookupOfficialPrice('workbuddy/deepseek-v4.1-flash')?.label, 'DeepSeek V4/V4.1 Flash')
+  assert.equal(lookupOfficialPrice('workbuddy/deepseek-v4.1-flash-sg')?.label, 'DeepSeek V4/V4.1 Flash')
+  assert.equal(lookupOfficialPrice('raccoon/sn-deepseek-v4-1-flash-1214')?.label, 'DeepSeek V4/V4.1 Flash')
+  assert.equal(lookupOfficialPrice('loomy/deepseek-v4.1-flash-1214')?.label, 'DeepSeek V4/V4.1 Flash')
+  assert.equal(lookupOfficialPrice('croli/claude-opus-5.5')?.label, 'Claude Opus 5 / 5.5')
+  assert.equal(lookupOfficialPrice('zcode/GLM-5.4')?.label, 'GLM-5.x')
+  assert.equal(lookupOfficialPrice('buddy/glm-5.3-flash')?.label, 'GLM-5.3 Flash')
+  assert.equal(lookupOfficialPrice('minimax/MiniMax-M3')?.label, 'MiniMax M3')
+  assert.equal(lookupOfficialPrice('minimax/MiniMax-M3.1-Flash')?.label, 'MiniMax M3.1 Flash')
+  assert.equal(lookupOfficialPrice('raccoon/sn-minimax-m4')?.label, 'MiniMax M4')
+  assert.equal(lookupOfficialPrice('doubaowork/seed-lite-7b')?.label, 'Doubao Seed Lite')
 
   // 边界匹配：gpt-5-mini / o1-mini / o3-pro / gpt-5-pro / glm-4.5-flash 各自精准命中；未收录变体拒绝误套父价
   assert.equal(lookupOfficialPrice('gpt-5-mini')?.label, 'GPT-5 mini')
@@ -193,6 +214,8 @@ test('official-pricing: 模型归一化、精确边界匹配与覆盖率汇总',
   assert.equal(lookupOfficialPrice('gemini-2.5-flash-lite')?.label, 'Gemini Flash-Lite')
   assert.equal(lookupOfficialPrice('gemini-2.5-flash')?.label, 'Gemini Flash')
   assert.equal(lookupOfficialPrice('deepseek-r1-0528')?.label, 'DeepSeek R1')
+  assert.equal(lookupOfficialPrice('buddy/auto'), null)
+  assert.equal(lookupOfficialPrice('mcp:web_search'), null)
   assert.equal(lookupOfficialPrice('deepseek-r1-distill-qwen-7b'), null)
   assert.equal(lookupOfficialPrice('claude-opus-4.7'), null)
   // 未收录模型必须返回 null
@@ -203,9 +226,12 @@ test('official-pricing: 模型归一化、精确边界匹配与覆盖率汇总',
   const sonnetUsd = estimateModelOfficialCostUsd('claude-sonnet-4-thinking', 1_000_000, 200_000)
   assert.ok(sonnetUsd !== null && Math.abs(sonnetUsd - 6.0) < 1e-9)
 
+  // 0 Token 媒体/工具调用不得计入 totalModels 分母
   const summary = summarizeOfficialCost([
     { model: 'claude-sonnet-4', inputTokens: 1_000_000, outputTokens: 200_000 },
     { model: 'unknown-xyz', inputTokens: 300_000, outputTokens: 0 },
+    { model: 'kling-video-v3', inputTokens: 0, outputTokens: 0 },
+    { model: 'mcp:web_search', inputTokens: 0, outputTokens: 0 },
   ])
   assert.equal(summary.matchedModels, 1)
   assert.equal(summary.totalModels, 2)
