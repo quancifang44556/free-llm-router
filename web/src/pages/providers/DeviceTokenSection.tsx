@@ -734,6 +734,10 @@ export function DeviceTokenSection() {
                       <span className="text-foreground font-medium">无需登录：</span>
                       官方 WorkBuddy 只需保持安装（无需打开、无需登录），Token 助手本身也不需登录。首次推送成功后，如网关内国内号已失效请重新微信扫码登录一次。
                     </li>
+                    <li>
+                      <span className="text-foreground font-medium">推给本地电脑网关：</span>
+                      桌面版默认仅监听 <code className="font-mono text-[11px]">127.0.0.1</code>。请用 <code className="font-mono text-[11px]">node start-local.mjs --lan</code> 启动（或在 <code className="font-mono text-[11px]">.env</code> 设置 <code className="font-mono text-[11px]">HOST=0.0.0.0</code> 与 <code className="font-mono text-[11px]">LAN_ALLOW_CIDR=private</code>），手机端填写窗口打印的电脑局域网 IP（如 <code className="font-mono text-[11px]">http://192.168.x.x:11451</code>）。
+                    </li>
                   </ul>
                   <div className="mt-2 flex flex-wrap items-center gap-2">
                     <a

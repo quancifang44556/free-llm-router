@@ -32,6 +32,7 @@ import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { randomBytes } from 'node:crypto'
 import { spawn, spawnSync } from 'node:child_process'
+import { networkInterfaces } from 'node:os'
 import net from 'node:net'
 
 // 屏蔽 Node 加载内置 node:sqlite 时的 ExperimentalWarning 刷屏（保留其他真正的告警）
@@ -342,6 +343,11 @@ export function loadOrCreateEnv(envFile = ENV_FILE) {
       '# CREDENTIAL_KEY = 加密账号凭据的主密钥',
       '# PORT           = 可选，取消注释可固定端口（默认 11451）',
       '#',
+      '# 允许同局域网设备（如手机 Token 助手）访问时，改为 0.0.0.0 或直接用 --lan 启动',
+      '# HOST=0.0.0.0',
+      '# 限制允许访问的来源网段：private（仅局域网私网+本机），或自定义 CIDR 如 192.168.2.0/24（逗号分隔）',
+      '# LAN_ALLOW_CIDR=private',
+      '#',
       '# 重要提示：请勿随意修改 CREDENTIAL_KEY，否则已保存的账号凭据将无法解密。',
       '# 迁移备份：将 .env 与 data/ 文件夹一起复制即可完整迁移。',
       `API_KEY=${values.API_KEY}`,
@@ -376,14 +382,47 @@ export function loadOrCreateEnv(envFile = ENV_FILE) {
   return values
 }
 
+const VIRTUAL_IFACE_RE =
+  /(vEthernet|WSL|Hyper-V|Docker|VMware|VirtualBox|Tailscale|Clash|Mihomo|Meta|utun|tun\d*|tap\d*|wg\d*|ZeroTier|Loopback|Pseudo|Bluetooth)/i
+
+/**
+ * 枚举本机可用的局域网 IPv4 地址，物理网卡（WLAN / 以太网 / en0 / eth0）排在前，
+ * 虚拟/隧道网卡（WSL / Docker / Hyper-V / Clash 等）降权排在后。
+ */
+export function listLanIpv4Addresses(ifaces = networkInterfaces()) {
+  const real = []
+  const virt = []
+  const seen = new Set()
+  if (!ifaces || typeof ifaces !== 'object') return []
+
+  for (const [name, entries] of Object.entries(ifaces)) {
+    if (!Array.isArray(entries)) continue
+    const isVirtual = VIRTUAL_IFACE_RE.test(name)
+    for (const info of entries) {
+      if (!info || info.internal) continue
+      const isV4 = info.family === 'IPv4' || info.family === 4
+      if (!isV4 || typeof info.address !== 'string') continue
+      const addr = info.address.trim()
+      if (!addr || addr.startsWith('127.') || addr.startsWith('169.254.')) continue
+      if (seen.has(addr)) continue
+      seen.add(addr)
+      const item = { name, address: addr, virtual: isVirtual }
+      if (isVirtual) virt.push(item)
+      else real.push(item)
+    }
+  }
+  return [...real, ...virt]
+}
+
 /**
  * 解析命令行与环境配置。
  *
- * 优先级：`命令行 --port/--host` > `系统环境变量 process.env` > `.env 文件` > `默认值`。
+ * 优先级：`命令行 --port/--host/--lan` > `系统环境变量 process.env` > `.env 文件` > `默认值`。
  */
 export function resolveLaunchConfig(argv, sysEnv, dotEnv) {
   let cliPort
   let cliHost
+  let lanMode = false
   let noOpen = false
   let help = false
 
@@ -391,6 +430,8 @@ export function resolveLaunchConfig(argv, sysEnv, dotEnv) {
     const a = argv[i]
     if (a === '--no-open') {
       noOpen = true
+    } else if (a === '--lan') {
+      lanMode = true
     } else if (a === '--help' || a === '-h') {
       help = true
     } else if (a === '--port') {
@@ -435,9 +476,20 @@ export function resolveLaunchConfig(argv, sysEnv, dotEnv) {
 
   const sysHost = typeof sysEnv.HOST === 'string' && sysEnv.HOST.trim() !== '' ? sysEnv.HOST.trim() : undefined
   const fileHost = typeof dotEnv.HOST === 'string' && dotEnv.HOST.trim() !== '' ? dotEnv.HOST.trim() : undefined
-  const host = (cliHost ?? sysHost ?? fileHost ?? '127.0.0.1').trim() || '127.0.0.1'
+  const cleanCliHost = typeof cliHost === 'string' && cliHost.trim() !== '' ? cliHost.trim() : undefined
+  const host = (cleanCliHost ?? (lanMode ? '0.0.0.0' : (sysHost ?? fileHost)) ?? '127.0.0.1').trim() || '127.0.0.1'
 
-  return { ok: true, port, hasCliPort, host, noOpen, help }
+  const sysAcl =
+    typeof sysEnv.LAN_ALLOW_CIDR === 'string' && sysEnv.LAN_ALLOW_CIDR.trim() !== ''
+      ? sysEnv.LAN_ALLOW_CIDR.trim()
+      : undefined
+  const fileAcl =
+    typeof dotEnv.LAN_ALLOW_CIDR === 'string' && dotEnv.LAN_ALLOW_CIDR.trim() !== ''
+      ? dotEnv.LAN_ALLOW_CIDR.trim()
+      : undefined
+  const lanAllowCidr = sysAcl ?? fileAcl ?? (lanMode ? 'private' : '')
+
+  return { ok: true, port, hasCliPort, host, lanMode, lanAllowCidr, noOpen, help }
 }
 
 function toConnectHost(host) {
@@ -637,10 +689,11 @@ async function main() {
 
   if (parsed.help) {
     console.log(
-      '\n用法：node start-local.mjs [--port <1-65535>] [--host <地址>] [--no-open]\n\n' +
+      '\n用法：node start-local.mjs [--port <1-65535>] [--host <地址>] [--lan] [--no-open]\n\n' +
         '选项：\n' +
         '  --port <端口>   指定监听端口（默认读取 .env 中的 PORT，未设则为 11451）\n' +
         '  --host <地址>   指定监听网卡（默认 127.0.0.1，局域网共享可传 0.0.0.0）\n' +
+        '  --lan           一键局域网模式（等效 --host 0.0.0.0 且默认 LAN_ALLOW_CIDR=private）\n' +
         '  --no-open       启动后不自动打开浏览器\n',
     )
     process.exit(0)
@@ -741,11 +794,16 @@ async function main() {
   const databasePath = resolve(join(DATA_DIR, 'router.db'))
   process.env.PORT = String(finalPort)
   process.env.HOST = finalHost
+  if (parsed.lanAllowCidr) {
+    process.env.LAN_ALLOW_CIDR = parsed.lanAllowCidr
+  }
   process.env.DATABASE_PATH = databasePath
   if (!process.env.NODE_ENV) process.env.NODE_ENV = 'production'
   process.env.LOCAL_MODE = '1'
 
   const panelUrl = `http://${toConnectHost(finalHost)}:${finalPort}/panel/`
+  const isWildcardBind = finalHost === '0.0.0.0' || finalHost === '::' || finalHost === '[::]'
+  const isLoopbackBind = finalHost === '127.0.0.1' || finalHost === 'localhost' || finalHost === '::1' || finalHost === '[::1]'
 
   console.log('')
   console.log('  ┌─────────────────────────────────────────────────┐')
@@ -757,9 +815,25 @@ async function main() {
   }
   console.log('')
   console.log(`  面板地址   ${panelUrl}`)
+  if (isWildcardBind) {
+    const lanAddrs = listLanIpv4Addresses()
+    const realAddrs = lanAddrs.filter((x) => !x.virtual)
+    const showAddrs = realAddrs.length > 0 ? realAddrs : lanAddrs
+    for (const item of showAddrs) {
+      const tag = item.virtual ? `${item.name}, 虚拟/隧道` : item.name
+      console.log(`  局域网     http://${item.address}:${finalPort}/panel/  (${tag})`)
+    }
+    const aclLabel = parsed.lanAllowCidr || '不限制（建议配置 LAN_ALLOW_CIDR=private）'
+    console.log(`  网段限制   ${aclLabel}`)
+  }
   console.log(`  登录口令   ${effectiveApiKey}`)
   console.log(`  数据目录   ${DATA_DIR}`)
   console.log('')
+  if (isLoopbackBind) {
+    console.log('  提示：如需手机推 Token 或局域网设备访问，请用 node start-local.mjs --lan 启动或在 .env 设置 HOST=0.0.0.0')
+  } else if (isWildcardBind && process.platform === 'win32') {
+    console.log(`  提示：若同局域网设备无法连接，请在 Windows 防火墙放行 TCP 入站端口 ${finalPort}（专用网络）。`)
+  }
   console.log('  保持本窗口开启即可使用；按 Ctrl+C 可安全停止并保存数据。')
   console.log('')
 
@@ -809,6 +883,7 @@ async function main() {
       host: finalHost,
       databasePath,
       localMode: true,
+      lanAllowCidr: parsed.lanAllowCidr || undefined,
     })
     if (started?.server) {
       started.server.once('close', () => {

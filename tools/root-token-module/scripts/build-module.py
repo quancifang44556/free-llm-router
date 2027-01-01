@@ -10,6 +10,7 @@
 import hashlib
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -152,7 +153,26 @@ staged_apk = STAGE_DIR / "plugin" / "worker.apk"
 aapt2_bin = BT / ("aapt2.exe" if os.name == "nt" else "aapt2")
 badging = subprocess.run([str(aapt2_bin), "dump", "badging", str(staged_apk)], check=True, capture_output=True, text=True, encoding="utf-8", errors="replace").stdout
 assert "package: name='com.free.llmrouter.wkroot'" in badging, f"worker.apk 包名不正确: {badging[:200]}"
-assert "versionCode='3'" in badging and "versionName='1.0.2'" in badging, f"worker.apk 版本不匹配 v1.0.2: {badging[:200]}"
+plugin_manifest_txt = (ROOT / "plugin" / "src" / "AndroidManifest.xml").read_text(encoding="utf-8")
+vc_m = re.search(r'android:versionCode="(\d+)"', plugin_manifest_txt)
+vn_m = re.search(r'android:versionName="([^"]+)"', plugin_manifest_txt)
+assert vc_m and vn_m, "plugin AndroidManifest.xml 缺少 versionCode 或 versionName"
+expected_vc = vc_m.group(1)
+expected_vn = vn_m.group(1)
+assert f"versionCode='{expected_vc}'" in badging and f"versionName='{expected_vn}'" in badging, (
+    f"worker.apk 版本不匹配 v{expected_vn}({expected_vc}) —— 请先重跑 plugin/scripts/build-plugin.py: {badging[:200]}"
+)
+staged_worker_sh = (STAGE_DIR / "bin" / "worker.sh").read_text(encoding="utf-8")
+assert re.search(rf'^MIN_PLUGIN_VC={re.escape(expected_vc)}\s*$', staged_worker_sh, re.M), (
+    f"worker.sh MIN_PLUGIN_VC 必须严格等于插件 versionCode {expected_vc}"
+)
+module_prop_txt = (STAGE_DIR / "module.prop").read_text(encoding="utf-8")
+assert re.search(rf'^versionCode={re.escape(expected_vc)}\s*$', module_prop_txt, re.M), (
+    f"module.prop versionCode 必须等于插件 versionCode {expected_vc}"
+)
+assert re.search(rf'^version=v{re.escape(expected_vn)}\s*$', module_prop_txt, re.M), (
+    f"module.prop version 必须等于 v{expected_vn}"
+)
 APKSIGNER_JAR = BT / "lib" / "apksigner.jar"
 subprocess.run([str(JAVA), "-jar", str(APKSIGNER_JAR), "verify", str(staged_apk)], check=True)
 

@@ -186,8 +186,28 @@ writeFileSync(
 
   常用命令参数：
     node start-local.mjs --port 8080      # 指定固定端口（也可在 .env 中写 PORT=8080）
-    node start-local.mjs --host 0.0.0.0   # 允许局域网其他设备访问
+    node start-local.mjs --lan            # 一键局域网共享（绑定 0.0.0.0 且默认 LAN_ALLOW_CIDR=private）
+    node start-local.mjs --host 0.0.0.0   # 手动指定监听网卡
     node start-local.mjs --no-open        # 启动后不自动弹出浏览器
+
+
+局域网访问与手机推 Token
+------------------------
+  本地版默认仅监听本机回环（127.0.0.1），保障单机安全。如需用手机 Token 助手、平板或
+  同局域网其他电脑访问面板 / 推送 X-Device-Token，任选其一即可：
+
+  ◆ 方式一（推荐）：直接带 --lan 启动
+      node start-local.mjs --lan
+      启动时会自动打印本机真实局域网 IPv4 地址（如 http://192.168.x.x:11451/panel/），
+      并默认开启 LAN_ALLOW_CIDR=private（仅放行本机回环与局域网私有网段）。
+
+  ◆ 方式二：写入 .env 长期生效（推荐指定子网更安全）
+      HOST=0.0.0.0
+      LAN_ALLOW_CIDR=private            # 或指定网段，例如 192.168.2.0/24（支持逗号分隔多条 CIDR）
+
+  注意事项：
+    - 手机推送时请填写启动窗口打印的电脑局域网 IP（切勿填 127.0.0.1）；
+    - 若 Windows 下仍连不上，请在「Windows Defender 防火墙 → 入站规则」放行对应 TCP 端口（专用网络）。
 
 
 国内版 Buddy 设备令牌（X-Device-Token）说明

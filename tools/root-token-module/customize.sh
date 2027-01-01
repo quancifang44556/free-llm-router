@@ -1,5 +1,5 @@
 #!/system/bin/sh
-# WorkBuddy Token Module Installer v1.0.2 — by 酷安 @Enki_Ng (MIT License)
+# WorkBuddy Token Module Installer v1.1.0 — by 酷安 @Enki_Ng (MIT License)
 # 安全红线：纯用户态后台守护模块，SKIPMOUNT=true 绝不挂载/覆盖任何 /system 文件，不改 build.prop，不改 SELinux 状态。
 
 SKIPMOUNT=true
@@ -9,7 +9,7 @@ LATESTARTSERVICE=true
 
 ui_print "--------------------------------"
 ui_print "  WorkBuddy 设备令牌守护 (Root版)"
-ui_print "  版本：v1.0.2  |  作者：酷安 @Enki_Ng"
+ui_print "  版本：v1.1.0  |  作者：酷安 @Enki_Ng"
 ui_print "--------------------------------"
 
 ARCH=$(getprop ro.product.cpu.abi)
@@ -46,7 +46,7 @@ if [ "${BOOTMODE:-true}" = "true" ] && [ -f "$APK" ]; then
     INSTALL_OUT="invalid apk size"
   fi
   if pm path "$PKG" >/dev/null 2>&1; then
-    ui_print "√ 工作组件已就绪（v1.0.2）"
+    ui_print "√ 工作组件已就绪（v1.1.0）"
     cmd deviceidle whitelist "+$PKG" >/dev/null 2>&1 || true
     cmd appops set "$PKG" RUN_IN_BACKGROUND allow >/dev/null 2>&1 || true
     cmd appops set "$PKG" RUN_ANY_IN_BACKGROUND allow >/dev/null 2>&1 || true

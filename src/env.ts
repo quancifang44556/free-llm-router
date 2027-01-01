@@ -129,6 +129,15 @@ export interface Env {
   SELF_UPDATE_REPO?: string
   SELF_UPDATE_MIRROR?: string
   SELF_UPDATE_PUBKEY?: string
+
+  /**
+   * 允许访问网关的来源 IP/网段白名单（仅 Node.js 服务端生效，基于真实 TCP `remoteAddress`）。
+   * - 未设置/空串：不限制（兼容 VPS 默认行为）；
+   * - `private`（或 `lan`）：仅放行本机回环 + 局域网私有网段（RFC1918 / CGNAT / 链路本地 / IPv6 ULA）；
+   * - 逗号/空白分隔的 CIDR 列表：如 `192.168.2.0/24, 10.0.0.0/8`。
+   * 若非空但全部无效则 fail-closed（仅放行本机回环）。
+   */
+  LAN_ALLOW_CIDR?: string
 }
 
 /** CN 域默认上游（主对话、计费、Web 与登录统一走官方 WorkBuddy 桌面端主入口 `www.workbuddy.cn`）。 */

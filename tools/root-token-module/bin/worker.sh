@@ -18,7 +18,7 @@ case "$NEXT_ALARM_MS" in ''|*[!0-9]*) NEXT_ALARM_MS=0 ;; esac
 if [ "$NEXT_ALARM_MS" -gt 3600000 ]; then NEXT_ALARM_MS=3600000; fi
 
 PKG="com.free.llmrouter.wkroot"
-MIN_PLUGIN_VC=3
+MIN_PLUGIN_VC=4
 SVC="$PKG/.WorkerService"
 MODDIR=$(cd "$(dirname "$0")/.." 2>/dev/null && pwd)
 PERSIST_DIR="/data/adb/flr_wb_token"

@@ -167,6 +167,7 @@ export function createNodeRuntime(databasePath?: string): NodeRuntimeContext {
     SELF_UPDATE_REPO: process.env.SELF_UPDATE_REPO?.trim(),
     SELF_UPDATE_MIRROR: process.env.SELF_UPDATE_MIRROR?.trim(),
     SELF_UPDATE_PUBKEY: process.env.SELF_UPDATE_PUBKEY?.trim(),
+    LAN_ALLOW_CIDR: process.env.LAN_ALLOW_CIDR?.trim(),
   }
 
   const accountPoolNamespace = new NodeDurableObjectNamespace<AccountPoolDO>(

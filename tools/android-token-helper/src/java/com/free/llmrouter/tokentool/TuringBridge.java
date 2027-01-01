@@ -3,6 +3,7 @@ package com.free.llmrouter.tokentool;
 import android.content.Context;
 import android.content.pm.ApplicationInfo;
 import android.content.pm.PackageManager;
+import android.os.Build;
 
 import java.io.ByteArrayOutputStream;
 import java.io.File;
@@ -17,6 +18,8 @@ import java.util.Enumeration;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipFile;
 
@@ -103,8 +106,7 @@ public final class TuringBridge {
     private final String wbPackage = "com.tencent.workbuddy.app";
     private ClassLoader bridgeClassLoader;
     private DexScanResult cachedScan;
-    private String loadedSourceDir = "";
-    private long loadedLastModified = 0L;
+    private String loadedApkSignature = "";
     private Class<?> bridgeClass;
     private Object bridgeInstance;
     private Method initMethod;
@@ -112,6 +114,9 @@ public final class TuringBridge {
     private int initMode = INIT_MODE_LEGACY;
     private boolean initialized = false;
     private String lastInitError = "";
+    private String bridgeInfo = "";
+    private String injectedContextInfo = "";
+    private final AtomicBoolean inFlight = new AtomicBoolean(false);
 
     private TuringBridge(Context ctx) {
         this.appContext = ctx.getApplicationContext();
@@ -181,30 +186,30 @@ public final class TuringBridge {
     }
 
     private synchronized boolean ensureReady() {
-        if (initialized) return true;
         try {
             PackageManager pm = appContext.getPackageManager();
             ApplicationInfo wbAi = pm.getApplicationInfo(wbPackage, 0);
-            final File wbApkFile = new File(wbAi.sourceDir);
-            final String nativeLibDir = wbAi.nativeLibraryDir;
-            if (!wbApkFile.exists()) {
+            final List<File> apkFiles = collectApkFiles(wbAi);
+            if (apkFiles.isEmpty()) {
                 lastInitError = "找不到官方 WorkBuddy 安装包（base.apk）";
+                initialized = false;
                 return false;
             }
-            if (nativeLibDir == null || !new File(nativeLibDir).isDirectory()) {
+
+            final String curSig = buildApkSignature(apkFiles);
+            // 禁止在同一进程内用第二个 PathClassLoader 重复加载同一个 libturingbase.so（含已初始化态覆盖升级检测）
+            if (bridgeClassLoader != null && !curSig.equals(loadedApkSignature)) {
+                lastInitError = "检测到官方 WorkBuddy 已更新，请重启一次 Token 助手以重新加载原生库";
+                initialized = false;
+                return false;
+            }
+            if (initialized) return true;
+
+            final String dexPath = buildDexPath(apkFiles);
+            final String nativeLibPath = buildNativeLibraryPath(wbAi, apkFiles);
+            if (nativeLibPath.isEmpty()) {
                 lastInitError = "未找到官方 WorkBuddy 原生库目录（请确认安装的是 64 位国内版）";
                 return false;
-            }
-
-            final String curPath = wbApkFile.getAbsolutePath();
-            final long curMtime = wbApkFile.lastModified();
-
-            // 禁止在同一进程内用第二个 PathClassLoader 重复加载同一个 libturingbase.so
-            if (bridgeClassLoader != null) {
-                if (!curPath.equals(loadedSourceDir) || curMtime != loadedLastModified) {
-                    lastInitError = "检测到官方 WorkBuddy 已更新，请重启一次 Token 助手以重新加载原生库";
-                    return false;
-                }
             }
 
             // 本应用私有存储目录，供图灵盾写缓存文件使用
@@ -233,14 +238,13 @@ public final class TuringBridge {
 
             if (bridgeClassLoader == null) {
                 ClassLoader parentCl = getClass().getClassLoader().getParent();
-                bridgeClassLoader = new dalvik.system.PathClassLoader(curPath, nativeLibDir, parentCl);
-                loadedSourceDir = curPath;
-                loadedLastModified = curMtime;
+                bridgeClassLoader = new dalvik.system.PathClassLoader(dexPath, nativeLibPath, parentCl);
+                loadedApkSignature = curSig;
             }
             final ClassLoader ucl = bridgeClassLoader;
 
             if (bridgeClass == null || initMethod == null || tokenMethod == null) {
-                cachedScan = scanApkDex(wbApkFile);
+                cachedScan = scanApkDex(apkFiles);
                 ResolvedBridge resolved = resolveBridge(ucl, cachedScan);
                 if (resolved == null) {
                     lastInitError = "未能在官方 WorkBuddy 中定位图灵桥接类（App 版本可能结构变动）";
@@ -251,10 +255,13 @@ public final class TuringBridge {
                 tokenMethod = resolved.tokenMethod;
                 initMode = resolved.initMode;
                 bridgeInstance = null;
+                bridgeInfo = bridgeClass.getName() + "#" + initMethod.getName()
+                        + "/" + tokenMethod.getName()
+                        + "(mode=" + (initMode == INIT_MODE_LEGACY ? "v1" : "v2:" + initMode) + ")";
             }
 
             // 动态注入国内完整版 turingbase / pri_mini 全局静态 Context（兼容 f2 -> g2 漂移）
-            injectStaticContexts(ucl, cachedScan, wrapper);
+            injectedContextInfo = injectStaticContexts(ucl, cachedScan, wrapper);
 
             if (bridgeInstance == null) {
                 bridgeInstance = obtainBridgeInstance(bridgeClass);
@@ -268,7 +275,8 @@ public final class TuringBridge {
 
             Integer rc = invokeInit(initMethod, bridgeInstance, initMode, wrapper);
             if (rc == null || rc != 0) {
-                lastInitError = "国内图灵盾初始化返回非零错误码: " + rc;
+                lastInitError = "国内图灵盾初始化返回非零错误码: " + rc
+                        + " [bridge=" + bridgeInfo + ", ctx=" + injectedContextInfo + "]";
                 return false;
             }
             Thread.sleep(2000);
@@ -276,15 +284,77 @@ public final class TuringBridge {
             lastInitError = "";
             return true;
         } catch (UnsatisfiedLinkError ule) {
-            lastInitError = "原生库加载失败（请确认已安装 64 位国内版 WorkBuddy，必要时重启本应用）: " + String.valueOf(ule.getMessage());
+            lastInitError = "原生库加载失败（请确认已安装 64 位国内版 WorkBuddy，必要时重启本应用）: " + String.valueOf(ule.getMessage())
+                    + " [bridge=" + bridgeInfo + "]";
             initialized = false;
             return false;
         } catch (Throwable t) {
             Throwable cause = t.getCause() != null ? t.getCause() : t;
-            lastInitError = cause.getClass().getSimpleName() + ": " + String.valueOf(cause.getMessage());
+            lastInitError = cause.getClass().getSimpleName() + ": " + String.valueOf(cause.getMessage())
+                    + " [bridge=" + bridgeInfo + ", ctx=" + injectedContextInfo + "]";
             initialized = false;
             return false;
         }
+    }
+
+    /** 合并 base.apk 与全部 split APKs（去重、判空、判存在）。 */
+    static List<File> collectApkFiles(ApplicationInfo wbAi) {
+        List<File> out = new ArrayList<>();
+        Set<String> seen = new HashSet<>();
+        if (wbAi.sourceDir != null) {
+            File f = new File(wbAi.sourceDir);
+            if (f.exists() && seen.add(f.getAbsolutePath())) out.add(f);
+        }
+        if (wbAi.splitSourceDirs != null) {
+            for (String s : wbAi.splitSourceDirs) {
+                if (s == null) continue;
+                File f = new File(s);
+                if (f.exists() && seen.add(f.getAbsolutePath())) out.add(f);
+            }
+        }
+        return out;
+    }
+
+    static String buildApkSignature(List<File> apkFiles) {
+        StringBuilder sb = new StringBuilder();
+        for (File f : apkFiles) {
+            sb.append(f.getAbsolutePath())
+              .append(':')
+              .append(f.length())
+              .append(':')
+              .append(f.lastModified())
+              .append(';');
+        }
+        return sb.toString();
+    }
+
+    private static String buildDexPath(List<File> apkFiles) {
+        StringBuilder sb = new StringBuilder();
+        for (File f : apkFiles) {
+            if (sb.length() > 0) sb.append(File.pathSeparator);
+            sb.append(f.getAbsolutePath());
+        }
+        return sb.toString();
+    }
+
+    /** 构建兼容 extractNativeLibs=false 的 nativeLibraryPath：优先 nativeLibraryDir，并追加 apk!/lib/<abi>。 */
+    private static String buildNativeLibraryPath(ApplicationInfo wbAi, List<File> apkFiles) {
+        StringBuilder sb = new StringBuilder();
+        if (wbAi.nativeLibraryDir != null && new File(wbAi.nativeLibraryDir).isDirectory()) {
+            sb.append(wbAi.nativeLibraryDir);
+        }
+        String[] abis = (Build.SUPPORTED_ABIS != null && Build.SUPPORTED_ABIS.length > 0)
+                ? Build.SUPPORTED_ABIS
+                : new String[]{"arm64-v8a"};
+        for (File f : apkFiles) {
+            String abs = f.getAbsolutePath();
+            for (String abi : abis) {
+                if (abi == null || abi.isEmpty()) continue;
+                if (sb.length() > 0) sb.append(File.pathSeparator);
+                sb.append(abs).append("!/lib/").append(abi);
+            }
+        }
+        return sb.toString();
     }
 
     private static ResolvedBridge resolveBridge(ClassLoader ucl, DexScanResult scan) {
@@ -328,6 +398,7 @@ public final class TuringBridge {
             boolean hasNum = false;
             boolean hasStr = false;
             for (Field f : rt.getDeclaredFields()) {
+                if (Modifier.isStatic(f.getModifiers())) continue;
                 if (f.getType() == long.class || f.getType() == int.class) hasNum = true;
                 else if (f.getType() == String.class) hasStr = true;
             }
@@ -366,13 +437,15 @@ public final class TuringBridge {
         return (Integer) initM.invoke(recv, TURING_CHANNEL, new String[0]);
     }
 
-    private static void injectStaticContexts(ClassLoader ucl, DexScanResult scan, Context wrapper) {
+    private static String injectStaticContexts(ClassLoader ucl, DexScanResult scan, Context wrapper) {
         Set<String> tried = new HashSet<>();
+        StringBuilder injected = new StringBuilder();
         if (scan != null) {
             for (ContextHolder h : scan.contextHolders) {
                 String key = h.className + "#" + h.fieldName;
-                if (tried.add(key)) {
-                    tryInjectStaticContext(ucl, h.className, h.fieldName, wrapper);
+                if (tried.add(key) && tryInjectStaticContext(ucl, h.className, h.fieldName, wrapper)) {
+                    if (injected.length() > 0) injected.append(',');
+                    injected.append(key);
                 }
             }
         }
@@ -384,43 +457,55 @@ public final class TuringBridge {
         };
         for (String[] pair : fallbacks) {
             String key = pair[0] + "#" + pair[1];
-            if (tried.add(key)) {
-                tryInjectStaticContext(ucl, pair[0], pair[1], wrapper);
+            if (tried.add(key) && tryInjectStaticContext(ucl, pair[0], pair[1], wrapper)) {
+                if (injected.length() > 0) injected.append(',');
+                injected.append(key);
             }
         }
+        return injected.toString();
     }
 
-    private static void tryInjectStaticContext(ClassLoader ucl, String className, String fieldName, Context wrapper) {
+    private static boolean tryInjectStaticContext(ClassLoader ucl, String className, String fieldName, Context wrapper) {
         try {
             Class<?> cls = Class.forName(className, true, ucl);
             Field f = cls.getDeclaredField(fieldName);
             if (Modifier.isStatic(f.getModifiers()) && f.getType() == Context.class) {
                 f.setAccessible(true);
                 f.set(null, wrapper);
+                return true;
             }
         } catch (Throwable ignore) {}
+        return false;
     }
 
-    /** 解析 APK 内全部 classes*.dex，一次扫描完成国内桥接类与静态 Context 持有类发现（零 Hidden API 依赖）。 */
+    /** 解析单个或多个 APK（base.apk + split APKs）内全部 classes*.dex，一次扫描完成桥接类与静态 Context 持有类发现。 */
     static DexScanResult scanApkDex(File wbApkFile) {
+        List<File> single = new ArrayList<>(1);
+        single.add(wbApkFile);
+        return scanApkDex(single);
+    }
+
+    static DexScanResult scanApkDex(List<File> apkFiles) {
         DexScanResult result = new DexScanResult();
-        ZipFile zf = null;
-        try {
-            zf = new ZipFile(wbApkFile);
-            Enumeration<? extends ZipEntry> entries = zf.entries();
-            while (entries.hasMoreElements()) {
-                ZipEntry entry = entries.nextElement();
-                String ename = entry.getName();
-                if (ename == null || !ename.startsWith("classes") || !ename.endsWith(".dex")) continue;
-                if (entry.getSize() > MAX_DEX_BYTES) continue;
-                byte[] dexBytes = readEntryBytes(zf, entry, MAX_DEX_BYTES);
-                if (dexBytes == null) continue;
-                scanSingleDex(dexBytes, result);
-            }
-        } catch (Throwable ignore) {
-        } finally {
-            if (zf != null) {
-                try { zf.close(); } catch (Throwable ignore) {}
+        for (File apkFile : apkFiles) {
+            ZipFile zf = null;
+            try {
+                zf = new ZipFile(apkFile);
+                Enumeration<? extends ZipEntry> entries = zf.entries();
+                while (entries.hasMoreElements()) {
+                    ZipEntry entry = entries.nextElement();
+                    String ename = entry.getName();
+                    if (ename == null || !ename.startsWith("classes") || !ename.endsWith(".dex")) continue;
+                    if (entry.getSize() > MAX_DEX_BYTES) continue;
+                    byte[] dexBytes = readEntryBytes(zf, entry, MAX_DEX_BYTES);
+                    if (dexBytes == null) continue;
+                    scanSingleDex(dexBytes, result);
+                }
+            } catch (Throwable ignore) {
+            } finally {
+                if (zf != null) {
+                    try { zf.close(); } catch (Throwable ignore) {}
+                }
             }
         }
         return result;
@@ -444,7 +529,7 @@ public final class TuringBridge {
         int classDefsSize = readLeInt(dex, 96);
         int classDefsOff = readLeInt(dex, 100);
 
-        if (stringIdsSize <= 0 || typeIdsSize <= 0 || classDefsSize <= 0) return;
+        if (stringIdsSize <= 0 || typeIdsSize <= 0 || typeIdsSize > 65535 || classDefsSize <= 0) return;
         if (stringIdsOff < 112 || typeIdsOff < 112 || classDefsOff < 112) return;
         if (!inRange(dex, stringIdsOff, (long) stringIdsSize * 4)) return;
         if (!inRange(dex, typeIdsOff, (long) typeIdsSize * 4)) return;
@@ -539,7 +624,7 @@ public final class TuringBridge {
             for (int sf = 0; sf < staticFieldsSize; sf++) {
                 int diff = readUleb128(dex, posRef);
                 int fAcc = readUleb128(dex, posRef);
-                if (diff < 0 || fAcc < 0) break;
+                if (diff < 0 || fAcc < 0 || diff > Integer.MAX_VALUE - fIdx) break;
                 fIdx += diff;
                 if (isTuringSdkPkg && fIdx >= 0 && fIdx < fieldIdsSize) {
                     int fOff = fieldIdsOff + fIdx * 8;
@@ -573,7 +658,7 @@ public final class TuringBridge {
                     int diff = readUleb128(dex, posRef);
                     int mAcc = readUleb128(dex, posRef);
                     int codeOff = readUleb128(dex, posRef);
-                    if (diff < 0 || mAcc < 0 || codeOff < 0) break;
+                    if (diff < 0 || mAcc < 0 || codeOff < 0 || diff > Integer.MAX_VALUE - mIdx) break;
                     mIdx += diff;
                     if (mIdx < 0 || mIdx >= methodIdsSize || codeOff == 0) continue;
 
@@ -652,12 +737,16 @@ public final class TuringBridge {
             // 跳过 switch / fill-array-data 伪指令载荷，避免把数据表误当成 opcode
             if (word == 0x0100 && u + 2 <= insnsSize) {
                 int size = readLeU16(dex, insnsBase + (u + 1) * 2);
-                u += 4 + size * 2;
+                long next = (long) u + 4L + (long) size * 2L;
+                if (next > insnsSize) break;
+                u = (int) next;
                 continue;
             }
             if (word == 0x0200 && u + 2 <= insnsSize) {
                 int size = readLeU16(dex, insnsBase + (u + 1) * 2);
-                u += 2 + size * 4;
+                long next = (long) u + 2L + (long) size * 4L;
+                if (next > insnsSize) break;
+                u = (int) next;
                 continue;
             }
             if (word == 0x0300 && u + 4 <= insnsSize) {
@@ -665,8 +754,9 @@ public final class TuringBridge {
                 int count = readLeInt(dex, insnsBase + (u + 2) * 2);
                 if (count < 0 || elemWidth <= 0) break;
                 long payloadUnits = ((long) elemWidth * count + 1L) / 2L;
-                if (payloadUnits > insnsSize) break;
-                u += 4 + (int) payloadUnits;
+                long next = (long) u + 4L + payloadUnits;
+                if (payloadUnits > insnsSize || next > insnsSize) break;
+                u = (int) next;
                 continue;
             }
 
@@ -792,13 +882,20 @@ public final class TuringBridge {
         return new String(dex, start, p - start, StandardCharsets.UTF_8);
     }
 
-    /** 任意线程调用均受 35s 独立子线程硬超时保护。 */
+    /** 任意线程调用均受单飞并发保护与 35s 独立子线程硬超时保护。 */
     public Result generate() {
-        final Result[] out = new Result[1];
+        if (!inFlight.compareAndSet(false, true)) {
+            return new Result(false, -9999, null, "上次图灵盾生成仍在执行或已阻塞，请稍候或重启应用");
+        }
+        final AtomicReference<Result> outRef = new AtomicReference<>();
         Thread worker = new Thread(new Runnable() {
             @Override
             public void run() {
-                out[0] = generateInternal();
+                try {
+                    outRef.set(generateInternal());
+                } finally {
+                    inFlight.set(false);
+                }
             }
         }, "turing-gen-exec");
         worker.setDaemon(true);
@@ -809,10 +906,11 @@ public final class TuringBridge {
             Thread.currentThread().interrupt();
             return new Result(false, -9999, null, "生成过程被中断");
         }
-        if (out[0] == null) {
+        Result res = outRef.get();
+        if (res == null) {
             return new Result(false, -9999, null, "图灵盾生成超时（35s）");
         }
-        return out[0];
+        return res;
     }
 
     private Result generateInternal() {
@@ -834,6 +932,7 @@ public final class TuringBridge {
                 Long zeroCode = null;
                 Long firstCode = null;
                 for (Field f : ec.getDeclaredFields()) {
+                    if (Modifier.isStatic(f.getModifiers())) continue;
                     f.setAccessible(true);
                     Class<?> ft = f.getType();
                     if (ft == long.class || ft == int.class) {
@@ -866,7 +965,7 @@ public final class TuringBridge {
             }
             String safePrefix = token == null ? "null" : token.trim().substring(0, Math.min(3, token.trim().length()));
             int len = token == null ? 0 : token.trim().length();
-            return new Result(false, -10002, null, "令牌格式/长度校验未通过（len=" + len + ", prefix=" + safePrefix + "）");
+            return new Result(false, -10002, null, "令牌格式/长度校验未通过（len=" + len + ", prefix=" + safePrefix + ", bridge=" + bridgeInfo + "）");
         } catch (Throwable t) {
             Throwable c = t.getCause() != null ? t.getCause() : t;
             return new Result(false, -9998, null, "异常: " + c.getClass().getSimpleName() + " " + String.valueOf(c.getMessage()));
