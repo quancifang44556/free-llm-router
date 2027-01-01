@@ -31,7 +31,14 @@ import {
   stepSessionDeadCircuit,
 } from '../src/pool/state.ts'
 import { createNodeRuntime } from '../src/server/env.ts'
-import { createFileReader, detectWindowsWorkBuddySdk, installNodeDeviceTokenRuntime, validateTuringSdkVariant } from '../src/server/device-token-node.ts'
+import {
+  createFileReader,
+  detectWindowsWorkBuddySdk,
+  installNodeDeviceTokenRuntime,
+  listWorkBuddySdkCandidates,
+  resolveWorkBuddySdkFromRoots,
+  validateTuringSdkVariant,
+} from '../src/server/device-token-node.ts'
 import { runWarmBalanceSweep } from '../src/server/index.ts'
 import {
   DEVICE_TOKEN_MAX_LEN,
@@ -1049,5 +1056,71 @@ test('Windows 本机国服 WorkBuddy 未安装时给出明确提示且热探测�
     if (savedProgramFilesX86 === undefined) delete process.env['ProgramFiles(x86)']
     else process.env['ProgramFiles(x86)'] = savedProgramFilesX86
     fs.rmSync(emptyDir, { recursive: true, force: true })
+  }
+})
+
+test('WorkBuddy SDK 探测兼容 5.13.2+ versions/<ver> 子目录布局、版本倒序与旧版扁平回退', () => {
+  const seedSdk = (sdkDir: string, variant?: 'domestic' | 'overseas'): void => {
+    const releaseDir = path.join(sdkDir, 'build', 'Release')
+    fs.mkdirSync(releaseDir, { recursive: true })
+    fs.writeFileSync(path.join(releaseDir, 'turing_sdk.node'), 'fake-native', 'utf8')
+    if (variant) {
+      fs.writeFileSync(path.join(releaseDir, 'turing-sdk-variant.json'), JSON.stringify({ variant }), 'utf8')
+    }
+  }
+
+  const root = makeTempDir('flr-wb-versions-')
+  try {
+    // 1. 空目录返回 not_found
+    assert.deepEqual(resolveWorkBuddySdkFromRoots([root]), { issue: 'not_found' })
+
+    // 2. WorkBuddy 5.13.2 新版 versions/<ver> 目录结构命中，且忽略 versions 下的普通文件
+    fs.mkdirSync(path.join(root, 'versions'), { recursive: true })
+    fs.writeFileSync(path.join(root, 'versions', 'current.txt'), '5.13.2', 'utf8')
+    const sdk5132 = path.join(root, 'versions', '5.13.2', 'resources', 'app.asar.unpacked', 'native', 'turing-sdk')
+    seedSdk(sdk5132, 'domestic')
+    assert.deepEqual(resolveWorkBuddySdkFromRoots([root]), { sdkDir: sdk5132, issue: '' })
+
+    // 3. 多版本共存时按数值版本号倒序优先命中最新国服版（5.13.10 > 5.13.2 > 5.13.2-beta.1 > 5.9.0）
+    const sdk590 = path.join(root, 'versions', '5.9.0', 'resources', 'app.asar.unpacked', 'native', 'turing-sdk')
+    const sdk5132Beta = path.join(root, 'versions', '5.13.2-beta.1', 'resources', 'app.asar.unpacked', 'native', 'turing-sdk')
+    const sdk51310 = path.join(root, 'versions', '5.13.10', 'resources', 'app.asar.unpacked', 'native', 'turing-sdk')
+    seedSdk(sdk590, 'domestic')
+    seedSdk(sdk5132Beta, 'domestic')
+    seedSdk(sdk51310, 'domestic')
+
+    const candidates = listWorkBuddySdkCandidates(root)
+    assert.equal(candidates[0], sdk51310)
+    assert.equal(candidates[1], sdk5132)
+    assert.equal(candidates[2], sdk5132Beta)
+    assert.equal(candidates[3], sdk590)
+    assert.equal(candidates[4], path.join(root, 'resources', 'app.asar.unpacked', 'native', 'turing-sdk'))
+    assert.deepEqual(resolveWorkBuddySdkFromRoots([root]), { sdkDir: sdk51310, issue: '' })
+
+    // 4. 最新版本为 overseas 时自动跳过并命中次新 domestic 版本
+    seedSdk(sdk51310, 'overseas')
+    assert.deepEqual(resolveWorkBuddySdkFromRoots([root]), { sdkDir: sdk5132, issue: '' })
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true })
+  }
+
+  // 5. 仅存在新版 overseas 时明确返回 overseas_only
+  const overseasRoot = makeTempDir('flr-wb-overseas-')
+  try {
+    const overseasSdk = path.join(overseasRoot, 'versions', '5.13.4', 'resources', 'app.asar.unpacked', 'native', 'turing-sdk')
+    seedSdk(overseasSdk, 'overseas')
+    assert.deepEqual(resolveWorkBuddySdkFromRoots([overseasRoot]), { issue: 'overseas_only' })
+  } finally {
+    fs.rmSync(overseasRoot, { recursive: true, force: true })
+  }
+
+  // 6. 旧版扁平布局仍向后兼容
+  const legacyRoot = makeTempDir('flr-wb-legacy-')
+  try {
+    const legacySdk = path.join(legacyRoot, 'resources', 'app.asar.unpacked', 'native', 'turing-sdk')
+    seedSdk(legacySdk, 'domestic')
+    assert.deepEqual(resolveWorkBuddySdkFromRoots([legacyRoot]), { sdkDir: legacySdk, issue: '' })
+  } finally {
+    fs.rmSync(legacyRoot, { recursive: true, force: true })
   }
 })
