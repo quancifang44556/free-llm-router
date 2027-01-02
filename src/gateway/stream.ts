@@ -21,6 +21,7 @@
  * （通过 `error` 帧），绝不静默吞掉。
  */
 
+import { validCachedTokens, validTokenCount } from '../store/usage.js'
 import { chatFramesFromText, detectErrorFrame } from './sse-core.js'
 export { detectErrorFrame, parseSseLine, type FrameKind, type ParsedFrame } from './sse-core.js'
 
@@ -1159,6 +1160,12 @@ export function cachedInputTokenCount(usage: Record<string, unknown>): number | 
   return cacheCount(usage, CACHE_READ_FIELDS)
 }
 
+/** 仅统计已含在输入总量中的缓存读取，避免从原生未命中输入里再扣一次。 */
+export function includedCachedTokens(usage: Record<string, unknown>): number {
+  const input = validTokenCount(inputTokenCount(usage))
+  return input !== undefined && inputIncludesCache(usage) ? validCachedTokens(cachedInputTokenCount(usage), input) : 0
+}
+
 export function cacheWriteTokenCount(usage: Record<string, unknown>): number | undefined {
   return cacheCount(usage, CACHE_WRITE_FIELDS)
 }
@@ -1185,8 +1192,8 @@ export function alignInputUsage(base: Record<string, unknown>, patch: Record<str
 
   // 原生输入已扣缓存。补报的读写数转入原生字段，音频等互补明细仍留在原处。
   const detailKey = patch.prompt_tokens_details !== undefined ? 'prompt_tokens_details' : 'input_tokens_details'
-  const details = patch[detailKey]
-  if (native && isRecord(details)) {
+  if (native && isRecord(patch[detailKey])) {
+    const details = { ...patch[detailKey] }
     const read = firstCount(details, CACHE_READ_FIELDS)
     const write = firstCount(details, CACHE_WRITE_FIELDS)
     if (read !== undefined) patch.cache_read_input_tokens = read
@@ -1194,6 +1201,7 @@ export function alignInputUsage(base: Record<string, unknown>, patch: Record<str
     for (const key of CACHE_READ_FIELDS) delete details[key]
     for (const key of CACHE_WRITE_FIELDS) delete details[key]
     if (Object.keys(details).length === 0) delete patch[detailKey]
+    else patch[detailKey] = details
   }
   // Chat 的顶层缓存可能在计数之后才到，裸计数始终沿用已确立的含缓存口径。
   if (base.prompt_tokens !== undefined && patch.input_tokens !== undefined) {
@@ -1236,7 +1244,7 @@ export function syncUsageAliases(
 export function sumTokenCounts(usage: Record<string, unknown>): number | undefined {
   const input = inputTokenCount(usage)
   const output = outputTokenCount(usage)
-  return input !== undefined && output !== undefined ? finiteCount(input + output) : undefined
+  return input !== undefined && output !== undefined ? validTokenCount(input + output) : undefined
 }
 
 export function updateUsageTotal(usage: Record<string, unknown>): void {
@@ -1250,35 +1258,70 @@ function mergeDetails(previous: unknown, current: unknown): Record<string, unkno
   if (!isRecord(current)) return out
   for (const [key, value] of Object.entries(current)) {
     if (value === undefined || value === null) continue
-    if ((typeof value === 'number' || key.endsWith('_tokens')) && finiteCount(value) === undefined) continue
+    // 在别名归一和覆盖前逐项过滤，包含嵌套的缓存、推理等明细。积分允许小数。
+    if (key.endsWith('_tokens')) {
+      if (validTokenCount(value) === undefined) continue
+    } else if (typeof value === 'number' && !Number.isFinite(value)) continue
     out[key] = isRecord(value) ? mergeDetails(out[key], value) : value
   }
   return out
 }
 
-/** 单帧先消除别名冲突。双写时 Chat 字段优先，互补的明细子字段都保留。 */
-export function normalizeUsageAliases(raw: Record<string, unknown>): Record<string, unknown> {
-  const out = mergeDetails(undefined, raw)
-  const credit = finiteCount(raw.credit) ?? finiteCount(raw.credits)
-  if (credit === undefined) {
-    delete out.credit
-    delete out.credits
-  } else {
-    out.credit = credit
-    if (raw.credits !== undefined) out.credits = credit
+/** 先逐个检查命中别名，避免一个越界值遮住同帧或上一帧的合法值。 */
+function filterUsageDetails(usage: Record<string, unknown>, input?: number, allowNativeRead = false): void {
+  const checkReads = (fields: Record<string, unknown>) => {
+    if (input === undefined) return
+    for (const key of CACHE_READ_FIELDS) {
+      if (allowNativeRead && fields === usage && key === 'cache_read_input_tokens') continue
+      if (typeof fields[key] === 'number' && fields[key] > input) delete fields[key]
+    }
   }
+  checkReads(usage)
+  // 仅含非法计数的空明细不能把已有的有效快照切换到另一个别名。
+  for (const keys of DETAIL_ALIASES) {
+    for (const key of keys) {
+      const details = usage[key]
+      if (keys === INPUT_DETAILS && isRecord(details)) checkReads(details)
+      if (!isRecord(details) || Object.keys(details).length === 0) delete usage[key]
+    }
+  }
+}
+
+/** 出站只过滤无效字段，保留原协议的字段名。 */
+function cleanUsageFrame(raw: Record<string, unknown>, previous?: Record<string, unknown>): Record<string, unknown> {
+  const out = mergeDetails(undefined, raw)
+  const source = inputTokenCount(out) === undefined ? previous : out
+  // Anthropic 原生输入只计未命中，不能用它限制单列的缓存读取。
+  const native = source && hasNativeCache(source) && !inputIncludesCache(source)
+  // 裸 input_tokens 先到时，仅放行后补的原生读取。两帧中已有含缓存证据时仍检查上限。
+  const lateRead = source === previous && previous?.input_tokens !== undefined && out.cache_read_input_tokens !== undefined
+    && !inputIncludesCache(previous) && !inputIncludesCache(out)
+    && !CACHE_READ_FIELDS.some(key => key !== 'cache_read_input_tokens'
+      && (previous[key] !== undefined || out[key] !== undefined))
+  filterUsageDetails(out, source && !native ? inputTokenCount(source) : undefined, lateRead)
+  for (const key of ['credit', 'credits']) {
+    if (finiteCount(out[key]) === undefined) delete out[key]
+  }
+  return out
+}
+
+/** 单帧先消除别名冲突。双写时 Chat 字段优先，互补的明细子字段都保留。 */
+function normalizeAliases(out: Record<string, unknown>): Record<string, unknown> {
+  if (out.credits !== undefined) out.credit = out.credits = out.credit ?? out.credits
   for (const [chat, alt] of TOKEN_ALIASES) {
     if (out[chat] !== undefined && out[alt] !== undefined) out[alt] = out[chat]
   }
   for (const [chat, alt] of DETAIL_ALIASES) {
-    if (!isRecord(out[chat])) delete out[chat]
-    if (!isRecord(out[alt])) delete out[alt]
     if (out[chat] && out[alt]) {
       out[chat] = mergeDetails(out[alt], out[chat])
       delete out[alt]
     }
   }
   return out
+}
+
+export function normalizeUsageAliases(raw: Record<string, unknown>): Record<string, unknown> {
+  return normalizeAliases(cleanUsageFrame(raw))
 }
 
 /**
@@ -1289,9 +1332,20 @@ export function mergeUsageObjects(prev: unknown, next: Record<string, unknown>):
 export function mergeUsageObjects(prev: unknown, next: unknown): unknown
 export function mergeUsageObjects(prev: unknown, next: unknown): unknown {
   if (!isRecord(next)) return prev !== undefined ? prev : next
-  const patch = normalizeUsageAliases(next)
+  return mergeUsageFrame(prev, next).usage
+}
+
+/** 直出流只发送本帧有效字段，记账和协议转换使用同一份补报合并后的快照。 */
+export function mergeUsageFrame(prev: unknown, next: Record<string, unknown>) {
   const base = isRecord(prev) ? normalizeUsageAliases(prev) : {}
+  const frame = cleanUsageFrame(next, base)
+  const patch = normalizeAliases({ ...frame })
   alignInputUsage(base, patch)
+  // 明细可早于输入到达。输入首次出现或更新时，也检查之前留存的命中。
+  const input = inputTokenCount(patch)
+  if (input !== undefined && (inputIncludesCache(base) || inputIncludesCache(patch))) {
+    filterUsageDetails(base, input)
+  }
   for (const [chat, alt] of TOKEN_ALIASES) {
     if (patch[chat] !== undefined || patch[alt] !== undefined) {
       delete base[chat]
@@ -1317,7 +1371,7 @@ export function mergeUsageObjects(prev: unknown, next: unknown): unknown {
       updateUsageTotal(base)
     }
   }
-  return base
+  return { usage: base, frame }
 }
 
 export function aggregateSse(

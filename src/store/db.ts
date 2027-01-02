@@ -23,6 +23,7 @@ import {
   type BalanceUnit,
   type ExpiryBucket,
 } from '../pool/expiry.js'
+import { validCachedTokens, validTokenCount } from './usage.js'
 
 /**
  * DO SQLite 的类型别名。
@@ -268,6 +269,7 @@ export function migrate(sql: SqlStorage, storage?: Pick<DurableObjectStorage, 't
       credit_requests INTEGER NOT NULL DEFAULT 0,
       requests        INTEGER NOT NULL DEFAULT 0,
       input_tokens    INTEGER NOT NULL DEFAULT 0,
+      cached_tokens   INTEGER NOT NULL DEFAULT 0,
       output_tokens   INTEGER NOT NULL DEFAULT 0,
       updated_at      INTEGER NOT NULL DEFAULT 0,
       usage_topup     TEXT,
@@ -283,6 +285,10 @@ export function migrate(sql: SqlStorage, storage?: Pick<DurableObjectStorage, 't
   }
   if (!dailyCols.includes('usage_topup')) {
     sql.exec('ALTER TABLE credit_usage_daily ADD COLUMN usage_topup TEXT')
+  }
+  if (!dailyCols.includes('cached_tokens')) {
+    // 旧账没有缓存明细，只对新记录中明确上报的命中量打折。
+    sql.exec('ALTER TABLE credit_usage_daily ADD COLUMN cached_tokens INTEGER NOT NULL DEFAULT 0')
   }
   sql.exec(`CREATE INDEX IF NOT EXISTS idx_credit_daily_realm_day ON credit_usage_daily(realm, day)`)
 
@@ -601,6 +607,7 @@ export interface RequestLogFields {
   duration_ms?: number
   tokens?: { input?: number; output?: number; total?: number }
   inputTokens?: number
+  cachedTokens?: number
   outputTokens?: number
   input_tokens?: number
   output_tokens?: number
@@ -661,6 +668,7 @@ export interface CreditCrossRow {
   creditRequests: number
   requests: number
   inputTokens: number
+  cachedTokens?: number
   outputTokens: number
 }
 
@@ -695,6 +703,7 @@ export interface CreditsPeriodQueryResult {
     creditRequests: number
     requests: number
     inputTokens: number
+    cachedTokens?: number
     outputTokens: number
   }>
   byAccount: Array<{
@@ -704,6 +713,7 @@ export interface CreditsPeriodQueryResult {
     creditRequests: number
     requests: number
     inputTokens: number
+    cachedTokens?: number
     outputTokens: number
   }>
   deltas: {
@@ -782,26 +792,28 @@ export function accumulateCreditDaily(
     provider: string
     credits: number
     inputTokens?: number
+    cachedTokens?: number
     outputTokens?: number
   },
 ): void {
   ensureUsageMigrated(sql, input.realm)
   const safeCredits = Math.max(0, roundCredit(input.credits))
-  const safeIn = Math.max(0, Math.trunc(input.inputTokens ?? 0))
-  const safeOut = Math.max(0, Math.trunc(input.outputTokens ?? 0))
+  const safeIn = validTokenCount(input.inputTokens) ?? 0
+  const safeOut = validTokenCount(input.outputTokens) ?? 0
   // 成功调用即计一次请求，是否返回积分或令牌用量不影响请求数。
   const creditReqInc = safeCredits > 0 ? 1 : 0
   const day = utc8DayString(input.atMs)
   sql.exec(
     `INSERT INTO credit_usage_daily (
-       realm, day, model, uid, provider, credits, credit_requests, requests, input_tokens, output_tokens, updated_at
-     ) VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?)
+       realm, day, model, uid, provider, credits, credit_requests, requests, input_tokens, cached_tokens, output_tokens, updated_at
+     ) VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?)
      ON CONFLICT(realm, day, model, uid) DO UPDATE SET
        provider = CASE WHEN excluded.provider <> '' THEN excluded.provider ELSE provider END,
        credits = ROUND(credits + excluded.credits, 6),
        credit_requests = credit_requests + excluded.credit_requests,
        requests = requests + 1,
        input_tokens = input_tokens + excluded.input_tokens,
+       cached_tokens = cached_tokens + excluded.cached_tokens,
        output_tokens = output_tokens + excluded.output_tokens,
        updated_at = MAX(credit_usage_daily.updated_at, excluded.updated_at)`,
     input.realm,
@@ -812,6 +824,7 @@ export function accumulateCreditDaily(
     safeCredits,
     creditReqInc,
     safeIn,
+    validCachedTokens(input.cachedTokens, safeIn),
     safeOut,
     Math.trunc(input.atMs),
   )
@@ -1023,7 +1036,7 @@ export function insertRequestLog(
 
 type RequestUsage = {
   realm: string; time: number; type: string; status: number; model: string; uid: string
-  provider: string; credit: number; inputTokens: number; outputTokens: number
+  provider: string; credit: number; inputTokens: number; cachedTokens: number; outputTokens: number
 }
 
 /** 返回原记录及实际写入的统计字段，明细与实时日账共用同一时间、请求类型及用量口径。 */
@@ -1052,8 +1065,9 @@ export function insertRequestLogRow(
     raw.tokens !== null && typeof raw.tokens === 'object' && !Array.isArray(raw.tokens)
       ? (raw.tokens as Record<string, unknown>)
       : undefined
-  const inputTokens = toNonNegInt(tokensObj?.input ?? raw.inputTokens ?? raw.input_tokens, 0)
-  const outputTokens = toNonNegInt(tokensObj?.output ?? raw.outputTokens ?? raw.output_tokens, 0)
+  const inputTokens = validTokenCount(tokensObj?.input ?? raw.inputTokens ?? raw.input_tokens) ?? 0
+  const cachedTokens = validCachedTokens(raw.cachedTokens, inputTokens)
+  const outputTokens = validTokenCount(tokensObj?.output ?? raw.outputTokens ?? raw.output_tokens) ?? 0
   const credit = roundCredit(toFiniteNumber(raw.credit, 0))
   const fallbackFrom =
     typeof raw.fallbackFrom === 'string'
@@ -1069,27 +1083,31 @@ export function insertRequestLogRow(
     if (REQUEST_LOG_CORE_KEYS.has(k) || k === 'stream' || v === undefined) continue
     extra[k] = v
   }
+  // 明细复用 payload，同一 id 覆盖时按原值回冲日账，不依赖已裁剪的历史日志。
+  if (cachedTokens > 0 || raw.cachedTokens === 0) extra.cachedTokens = cachedTokens
+  else delete extra.cachedTokens
   let payload = '{}'
   try {
     payload = JSON.stringify(extra)
   } catch {
-    payload = JSON.stringify({ stream: Boolean(raw.stream) })
+    payload = JSON.stringify({ stream: Boolean(raw.stream), cachedTokens })
   }
 
   // 主键只有 id。共库中同一条日志也可能从其他分片迁入，必须以原行的 realm 回冲。
   ensureUsageMigrated(sql, realm)
   const readPrevious = () => firstRow(sql.exec<RequestUsage & { accounted: number }>(
     `SELECT realm, time, type, status, model, uid, provider, credit,
-            input_tokens AS inputTokens, output_tokens AS outputTokens, usage_accounted AS accounted
+            ${USAGE_INPUT_SQL} AS inputTokens, ${USAGE_OUTPUT_SQL} AS outputTokens, usage_accounted AS accounted,
+            ${USAGE_CACHED_SQL} AS cachedTokens
      FROM request_logs WHERE id = ?`, id,
   ))
   const found = readPrevious()
   const previous = found && found.realm !== realm && ensureUsageMigrated(sql, found.realm) ? readPrevious() : found
-  const usage = { realm, time, type, status, model, uid, provider, credit, inputTokens, outputTokens }
+  const usage = { realm, time, type, status, model, uid, provider, credit, inputTokens, cachedTokens, outputTokens }
   const replay = previous && previous.realm === realm && utc8DayString(previous.time) === utc8DayString(time) &&
     previous.uid === uid && previous.model === model && previous.provider === provider && previous.type === type &&
     previous.status === status && previous.credit === credit && previous.inputTokens === inputTokens &&
-    previous.outputTokens === outputTokens
+    previous.outputTokens === outputTokens && previous.cachedTokens === cachedTokens
   sql.exec(
     `INSERT INTO request_logs (
        id, realm, time, type, model, provider, uid, status,
@@ -1156,6 +1174,8 @@ export function insertRequestLogRow(
     counts.set(realm, total)
   }
 
+  // 直接导入不走实时日账。即使本进程已查过汇总，下一次查询也要补齐新增明细。
+  if (!accountUsage && countsForUsage(usage)) creditLedgerBackfillDone.get(accountVersionKey(sql))?.delete(realm)
   return { id, ...usage, previous, replay }
 }
 
@@ -1174,20 +1194,21 @@ function updateRequestUsage(sql: SqlStorage, row: ReturnType<typeof insertReques
     const model = previous.model || 'unknown'
     const key = [previous.realm, day, model, previous.uid]
     const current = firstRow(sql.exec<{
-      requests: number; paid: number; credits: number; input: number; output: number; topup: string | null
+      requests: number; paid: number; credits: number; input: number; output: number; cached: number; topup: string | null
     }>(
-      `SELECT requests, credit_requests AS paid, credits, input_tokens AS input, output_tokens AS output, usage_topup AS topup
+      `SELECT requests, credit_requests AS paid, credits, input_tokens AS input, output_tokens AS output,
+              cached_tokens AS cached, usage_topup AS topup
        FROM credit_usage_daily WHERE realm = ? AND day = ? AND model = ? AND uid = ?`, ...key,
     ))
     if (current && previous.accounted) {
       // 新明细已写入，下面单独累加。原贡献的各维度独立撤销，不能从付费推断令牌也已入账。
       const { startMs, endMs } = utc8DayBounds(day)
       const remaining = sql.exec<{
-        requests: number; paid: number; micros: number; input: number; output: number
+        requests: number; paid: number; micros: number; input: number; output: number; cached: number
       }>(
         `SELECT COUNT(*) AS requests, COUNT(CASE WHEN credit > 0 THEN 1 END) AS paid,
                 ${CREDIT_MICRO_SUM_SQL} AS micros,
-                TOTAL(MAX(input_tokens, 0)) AS input, TOTAL(MAX(output_tokens, 0)) AS output
+                TOTAL(${USAGE_INPUT_SQL}) AS input, TOTAL(${USAGE_OUTPUT_SQL}) AS output, TOTAL(${USAGE_CACHED_SQL}) AS cached
          FROM request_logs
          WHERE realm = ? AND uid = ? AND time >= ? AND time < ? AND id <> ?
            AND ${USAGE_MODEL_SQL} = ? AND ${USAGE_FILTER_SQL}`,
@@ -1195,16 +1216,19 @@ function updateRequestUsage(sql: SqlStorage, row: ReturnType<typeof insertReques
       ).one()
       const bounds: { floor: number[]; extra: number[] } | null = current.topup ? JSON.parse(current.topup) : null
       const revoke = (index: number, bit: number, value: number, amount: number, retained: number) => {
-        let debit = Math.max(0, amount)
-        if (!(previous.accounted & bit)) {
-          debit = Math.min(debit, bounds?.extra[index] ?? 0)
-          if (bounds) bounds.extra[index] = bounds.extra[index]! - debit
-        }
-        return Math.max(bounds?.floor[index] ?? 0, retained, value - debit)
+        const confirmed = previous.accounted & bit
+        const extra = bounds?.extra[index] ?? 0
+        const debit = Math.max(0, confirmed ? amount : Math.min(amount, extra))
+        const next = Math.max(bounds?.floor[index] ?? 0, retained, value - debit)
+        // 其余明细或历史下界限制了回冲时，只消耗实际撤销的补差。
+        if (!confirmed && bounds && next < value) bounds.extra[index] = extra - (value - next)
+        return next
       }
       const paid = revoke(1, USAGE_CREDIT, current.paid, Number(previous.credit > 0), remaining.paid)
       const input = revoke(3, USAGE_INPUT, current.input, previous.inputTokens, remaining.input)
       const output = revoke(4, USAGE_OUTPUT, current.output, previous.outputTokens, remaining.output)
+      // 缓存和输入共用入账标记，撤销时各自保护已裁剪的历史下界以及其余可见贡献。
+      const cached = Math.min(input, revoke(5, USAGE_INPUT, current.cached, previous.cachedTokens, remaining.cached))
       // 已无计费请求时清掉旧版舍入尾差。计费明细完整时逐笔复算。
       const corrected = revoke(2, USAGE_CREDIT, toMicroCredits(current.credits), toMicroCredits(previous.credit), remaining.micros)
       const micros = paid === 0 ? 0 : paid === remaining.paid && !bounds?.floor[1] ? remaining.micros : corrected
@@ -1215,8 +1239,8 @@ function updateRequestUsage(sql: SqlStorage, row: ReturnType<typeof insertReques
       } else {
         sql.exec(
           `UPDATE credit_usage_daily SET requests = ?, credit_requests = ?, credits = ?, input_tokens = ?, output_tokens = ?,
-             usage_topup = ? WHERE realm = ? AND day = ? AND model = ? AND uid = ?`,
-          requests, paid, micros / MICRO, input, output, bounds ? JSON.stringify(bounds) : null, ...key,
+             cached_tokens = ?, usage_topup = ? WHERE realm = ? AND day = ? AND model = ? AND uid = ?`,
+          requests, paid, micros / MICRO, input, output, cached, bounds ? JSON.stringify(bounds) : null, ...key,
         )
       }
     }
@@ -1224,7 +1248,7 @@ function updateRequestUsage(sql: SqlStorage, row: ReturnType<typeof insertReques
   if (countsForUsage(row)) {
     accumulateCreditDaily(sql, {
       realm: row.realm, atMs: row.time, model: row.model, uid: row.uid, provider: row.provider,
-      credits: row.credit, inputTokens: row.inputTokens, outputTokens: row.outputTokens,
+      credits: row.credit, inputTokens: row.inputTokens, cachedTokens: row.cachedTokens, outputTokens: row.outputTokens,
     })
   }
 }
@@ -2198,10 +2222,24 @@ function utc8DayBounds(day: string): { startMs: number; endMs: number } {
   return { startMs, endMs: startMs + 86_400_000 }
 }
 
-const USAGE_MIGRATION = 'usage_accounting_migrated_v2'
+const USAGE_MASK_MIGRATION = 'usage_accounting_migrated_v2'
+const USAGE_MIGRATION = 'usage_accounting_migrated_v3'
 const USAGE_DAY_SQL = "strftime('%Y-%m-%d', time / 1000 + 28800, 'unixepoch')"
 const USAGE_MODEL_SQL = "CASE WHEN model = '' THEN 'unknown' ELSE model END"
 const USAGE_FILTER_SQL = "type IN ('api', 'mcp') AND status >= 200 AND status < 300"
+
+// 导入的 SQLite 明细也要遵守实时写入的计数约束。只有有效 JSON 中的数值才是命中数。
+function tokenCountSql(field: 'input_tokens' | 'output_tokens'): string {
+  return `CASE WHEN typeof(${field}) = 'integer' AND ${field} BETWEEN 0 AND ${Number.MAX_SAFE_INTEGER} THEN ${field} ELSE 0 END`
+}
+const USAGE_INPUT_SQL = tokenCountSql('input_tokens')
+const USAGE_OUTPUT_SQL = tokenCountSql('output_tokens')
+const CACHE_VALUE_SQL = "json_extract(payload, '$.cachedTokens')"
+const USAGE_CACHED_SQL = `CASE WHEN json_valid(payload) THEN
+  CASE WHEN json_type(payload, '$.cachedTokens') IN ('integer', 'real')
+         AND ${CACHE_VALUE_SQL} BETWEEN 1 AND (${USAGE_INPUT_SQL})
+         AND ${CACHE_VALUE_SQL} = CAST(${CACHE_VALUE_SQL} AS INTEGER)
+       THEN ${CACHE_VALUE_SQL} ELSE 0 END ELSE 0 END`
 
 type LegacyUsageRow = {
   rowId: string; time: number; credit: number; input: number; output: number; accounted: number
@@ -2376,7 +2414,7 @@ function migrateRequestUsage(sql: SqlStorage, realm: string, initial = true): vo
       d.credit_requests AS paid, ROUND(d.credits * 1000000) AS micros,
       d.input_tokens AS oldInput, d.output_tokens AS oldOutput
     FROM (
-      SELECT CAST(rowid AS TEXT) AS rowId, time, credit, input_tokens AS input, output_tokens AS output,
+      SELECT CAST(rowid AS TEXT) AS rowId, time, credit, ${USAGE_INPUT_SQL} AS input, ${USAGE_OUTPUT_SQL} AS output,
              usage_accounted AS accounted, realm, ${USAGE_DAY_SQL} AS day, ${USAGE_MODEL_SQL} AS m, uid
       FROM request_logs WHERE realm = ? AND ${USAGE_FILTER_SQL}
     ) l LEFT JOIN credit_usage_daily d ON d.realm = l.realm AND d.day = l.day AND d.model = l.m AND d.uid = l.uid
@@ -2384,7 +2422,10 @@ function migrateRequestUsage(sql: SqlStorage, realm: string, initial = true): vo
   const flags: Record<string, number> = {}
   // 旧布尔值 1 和三位掩码 7 均表示全额入账，旧 8 只允许撤销补差。
   // 新掩码中的 1 仅代表计次，后续导入明细触发补账时不能再次转换。
-  if (initial) for (const r of rows) {
+  const upgradeMasks = initial && !firstRow(sql.exec(
+    'SELECT 1 FROM credit_ledger_meta WHERE realm = ? AND key = ?', realm, USAGE_MASK_MIGRATION,
+  ))
+  if (upgradeMasks) for (const r of rows) {
     if (r.accounted === 1 || r.accounted === 7) flags[r.rowId] = r.accounted = USAGE_ALL
     if (r.accounted === 8) flags[r.rowId] = r.accounted = USAGE_TOPUP_ONLY
   }
@@ -2401,15 +2442,18 @@ function migrateRequestUsage(sql: SqlStorage, realm: string, initial = true): vo
 function installUsageMigration(sql: SqlStorage): void {
   // 视图只接收本次核对结果，不存储中间数据。两种 SQLite 均在同一语句内提交掩码、日账和分片标志。
   sql.exec('CREATE VIEW IF NOT EXISTS request_usage_migration (realm, flags, done_at) AS SELECT NULL, NULL, NULL WHERE 0')
-  // 旧触发器内嵌了三位掩码，不能与新版同时执行。
+  // 旧触发器内嵌了旧掩码或不含缓存的补账 SQL，升级时必须替换。
   sql.exec('DROP TRIGGER IF EXISTS apply_request_usage')
+  sql.exec('DROP TRIGGER IF EXISTS apply_request_usage_v2')
+  sql.exec('DROP TRIGGER IF EXISTS apply_request_usage_v3')
   // 分片列显式转换以便按 rowid 逐条定位，避免先扫分片索引再为每条日志遍历整个掩码表。
-  sql.exec(`CREATE TRIGGER IF NOT EXISTS apply_request_usage_v2 INSTEAD OF INSERT ON request_usage_migration
+  sql.exec(`CREATE TRIGGER IF NOT EXISTS apply_request_usage_v4 INSTEAD OF INSERT ON request_usage_migration
     BEGIN
       UPDATE request_logs SET usage_accounted = f.value FROM json_each(NEW.flags) f
         WHERE request_logs.rowid = CAST(f.key AS INTEGER) AND CAST(request_logs.realm AS TEXT) = NEW.realm;
       ${usageRollupSql('NEW.realm')};
-      INSERT OR REPLACE INTO credit_ledger_meta (realm, key, done_at) VALUES (NEW.realm, '${USAGE_MIGRATION}', NEW.done_at);
+      INSERT OR IGNORE INTO credit_ledger_meta (realm, key, done_at) VALUES
+        (NEW.realm, '${USAGE_MASK_MIGRATION}', NEW.done_at), (NEW.realm, '${USAGE_MIGRATION}', NEW.done_at);
     END`)
   const pending = sql.exec<{ realm: string }>(`SELECT DISTINCT realm FROM request_logs
     WHERE realm NOT IN (SELECT realm FROM credit_ledger_meta WHERE key = ?)`, USAGE_MIGRATION).toArray()
@@ -2425,34 +2469,40 @@ function ensureUsageMigrated(sql: SqlStorage, realm: string): boolean {
 }
 
 /**
- * 每个向量依次为请求数、计费次数、微积分、输入令牌、输出令牌。
- * 原日账减已确认贡献是历史下界，留存合计超过原日账的部分才是可撤销的补差。
- * 两者均在第一次 MAX 补齐前确定，之后的重启、裁剪、新请求都不能扩大旧明细的撤销额度。
+ * 每个向量依次为请求数、计费次数、微积分、输入令牌、输出令牌、缓存读取。
+ * 旧版只有前五项。历史下界仅在首次补齐时确定，后续导入只追加未确认命中实际抬高日账的差额。
+ * 每次都与更新前的日账比较，重复查询或已实时入账的请求不会扩大回冲额度。
  */
 function usageRollupSql(realm: 'NEW.realm' | '?'): string {
   return `INSERT INTO credit_usage_daily (
-    realm, day, model, uid, provider, credits, credit_requests, requests, input_tokens, output_tokens, updated_at, usage_topup
+    realm, day, model, uid, provider, credits, credit_requests, requests, input_tokens, output_tokens, cached_tokens, updated_at, usage_topup
   )
-  SELECT r.realm, r.day, r.m, r.uid, r.provider, r.micros / 1000000.0, r.paid, r.n, r.input, r.output, r.latest,
+  SELECT r.realm, r.day, r.m, r.uid, r.provider, r.micros / 1000000.0, r.paid, r.n, r.input, r.output, r.cached, r.latest,
          CASE WHEN d.realm IS NOT NULL AND r.partial THEN json_object(
            'floor', json_array(MAX(0, d.requests - r.known_n), MAX(0, d.credit_requests - r.known_paid),
              CASE WHEN d.credit_requests > r.known_paid THEN MAX(0, ROUND(d.credits * 1000000) - r.known_micros) ELSE 0 END,
-             MAX(0, d.input_tokens - r.known_input), MAX(0, d.output_tokens - r.known_output)),
+             MAX(0, d.input_tokens - r.known_input), MAX(0, d.output_tokens - r.known_output), MAX(0, d.cached_tokens - r.known_cached)),
            'extra', json_array(MAX(0, r.n - d.requests), MAX(0, r.paid - d.credit_requests),
              MAX(0, r.micros - ROUND(d.credits * 1000000)),
-             MAX(0, r.input - d.input_tokens), MAX(0, r.output - d.output_tokens))
+             MAX(0, r.input - d.input_tokens), MAX(0, r.output - d.output_tokens),
+             MAX(0, r.cached - MAX(d.cached_tokens, r.known_cached)))
          ) END
   FROM (
     SELECT realm, ${USAGE_DAY_SQL} AS day, ${USAGE_MODEL_SQL} AS m, uid, MAX(provider) AS provider,
            MAX(time) AS latest, COUNT(*) AS n, COUNT(CASE WHEN credit > 0 THEN 1 END) AS paid,
-           ${CREDIT_MICRO_SUM_SQL} AS micros, TOTAL(input_tokens) AS input, TOTAL(output_tokens) AS output,
+           ${CREDIT_MICRO_SUM_SQL} AS micros, TOTAL(input_tokens) AS input, TOTAL(output_tokens) AS output, TOTAL(cached_tokens) AS cached,
            MAX(usage_accounted <> ${USAGE_ALL}) AS partial,
            COUNT(CASE WHEN usage_accounted & ${USAGE_REQUEST} THEN 1 END) AS known_n,
            COUNT(CASE WHEN (usage_accounted & ${USAGE_CREDIT}) AND credit > 0 THEN 1 END) AS known_paid,
            TOTAL(CASE WHEN usage_accounted & ${USAGE_CREDIT} THEN ${CREDIT_MICRO_SQL} END) AS known_micros,
            TOTAL(CASE WHEN usage_accounted & ${USAGE_INPUT} THEN input_tokens END) AS known_input,
-           TOTAL(CASE WHEN usage_accounted & ${USAGE_OUTPUT} THEN output_tokens END) AS known_output
-    FROM request_logs WHERE realm = ${realm} AND ${USAGE_FILTER_SQL}
+           TOTAL(CASE WHEN usage_accounted & ${USAGE_OUTPUT} THEN output_tokens END) AS known_output,
+           TOTAL(CASE WHEN usage_accounted & ${USAGE_INPUT} THEN cached_tokens END) AS known_cached
+    FROM (
+      SELECT realm, time, model, uid, provider, credit, usage_accounted,
+             ${USAGE_INPUT_SQL} AS input_tokens, ${USAGE_OUTPUT_SQL} AS output_tokens, ${USAGE_CACHED_SQL} AS cached_tokens
+      FROM request_logs WHERE realm = ${realm} AND ${USAGE_FILTER_SQL}
+    )
     GROUP BY realm, day, m, uid
   ) r LEFT JOIN credit_usage_daily d ON d.realm = r.realm AND d.day = r.day AND d.model = r.m AND d.uid = r.uid
   WHERE 1
@@ -2462,10 +2512,15 @@ function usageRollupSql(realm: 'NEW.realm' | '?'): string {
                         AND COALESCE(json_extract(excluded.usage_topup, '$.floor[1]'), 0) = 0 THEN excluded.credits
                    ELSE MAX(credit_usage_daily.credits, excluded.credits) END,
     usage_topup = CASE WHEN json_type(credit_usage_daily.usage_topup) = 'object'
-                       THEN credit_usage_daily.usage_topup ELSE excluded.usage_topup END,
+      THEN json_set(json_insert(credit_usage_daily.usage_topup,
+        '$.floor[5]', COALESCE(json_extract(excluded.usage_topup, '$.floor[5]'), 0)),
+        '$.extra[5]', COALESCE(json_extract(credit_usage_daily.usage_topup, '$.extra[5]'), 0)
+                    + COALESCE(json_extract(excluded.usage_topup, '$.extra[5]'), 0))
+      ELSE excluded.usage_topup END,
     credit_requests = MAX(credit_usage_daily.credit_requests, excluded.credit_requests),
     requests = MAX(credit_usage_daily.requests, excluded.requests),
     input_tokens = MAX(credit_usage_daily.input_tokens, excluded.input_tokens),
+    cached_tokens = MAX(credit_usage_daily.cached_tokens, excluded.cached_tokens),
     output_tokens = MAX(credit_usage_daily.output_tokens, excluded.output_tokens),
     updated_at = MAX(credit_usage_daily.updated_at, excluded.updated_at)`
 }
@@ -2791,6 +2846,7 @@ export function queryCreditsPeriodSummary(
       credit_requests: number | null
       requests: number | null
       input_tokens: number | null
+      cached_tokens: number | null
       output_tokens: number | null
     }>(
       `SELECT model,
@@ -2800,6 +2856,7 @@ export function queryCreditsPeriodSummary(
               SUM(credit_requests) AS credit_requests,
               SUM(requests) AS requests,
               SUM(input_tokens) AS input_tokens,
+              SUM(cached_tokens) AS cached_tokens,
               SUM(output_tokens) AS output_tokens
        FROM credit_usage_daily
        WHERE realm = ? AND day >= ? AND day <= ?
@@ -2819,33 +2876,13 @@ export function queryCreditsPeriodSummary(
     creditRequests: Number(r.credit_requests) || 0,
     requests: Number(r.requests) || 0,
     inputTokens: Number(r.input_tokens) || 0,
+    ...(r.cached_tokens ? { cachedTokens: r.cached_tokens } : {}),
     outputTokens: Number(r.output_tokens) || 0,
   }))
 
   // 2) 按模型汇总
-  const byModelMap = new Map<
-    string,
-    {
-      model: string
-      credits: number
-      creditRequests: number
-      requests: number
-      inputTokens: number
-      outputTokens: number
-    }
-  >()
-  const byAccountMap = new Map<
-    string,
-    {
-      uid: string
-      provider: string
-      credits: number
-      creditRequests: number
-      requests: number
-      inputTokens: number
-      outputTokens: number
-    }
-  >()
+  const byModelMap = new Map<string, CreditsPeriodQueryResult['byModel'][number]>()
+  const byAccountMap = new Map<string, CreditsPeriodQueryResult['byAccount'][number]>()
 
   for (const r of rows) {
     const m = byModelMap.get(r.model) ?? {
@@ -2860,6 +2897,7 @@ export function queryCreditsPeriodSummary(
     m.creditRequests += r.creditRequests
     m.requests += r.requests
     m.inputTokens += r.inputTokens
+    if (r.cachedTokens) m.cachedTokens = (m.cachedTokens ?? 0) + r.cachedTokens
     m.outputTokens += r.outputTokens
     byModelMap.set(r.model, m)
 
@@ -2877,6 +2915,7 @@ export function queryCreditsPeriodSummary(
     a.creditRequests += r.creditRequests
     a.requests += r.requests
     a.inputTokens += r.inputTokens
+    if (r.cachedTokens) a.cachedTokens = (a.cachedTokens ?? 0) + r.cachedTokens
     a.outputTokens += r.outputTokens
     byAccountMap.set(r.uid, a)
   }

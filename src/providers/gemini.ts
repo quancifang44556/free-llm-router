@@ -52,6 +52,7 @@
  * `lobsterai` / `trae` 同类。**用户只能导入凭据**。
  */
 
+import { validCachedTokens, validTokenCount } from '../store/usage.js'
 import { ProviderError } from './types.js'
 import type {
   ChatRequest,
@@ -1571,24 +1572,26 @@ export interface GeminiStreamState {
   finishReason: string | undefined
   /** 归一后的用量（本地口径）。 */
   usage: GeminiUsageCounts | undefined
-  /** 见过的最大的 `totalTokenCount`（用于挑选「最完整」的那一份用量）。 */
+  /** 见过的最大归一化总量，用于挑选最完整的用量快照。 */
   usageTotal: number
+  /** 区分显式零命中和未上报。 */
+  cacheReported?: boolean
   /** 上游是否已显式报错（错误帧已下发，收尾不得再补 `[DONE]` 伪装成功）。 */
   failed: boolean
 }
 
 /** 归一后的用量（本地口径，不含 OpenAI 的字段名）。 */
 export interface GeminiUsageCounts {
-  /** `promptTokenCount - cachedContentTokenCount`，**下限 0**。 */
+  /** `promptTokenCount`，包含缓存读取。 */
   input: number | undefined
-  /** `candidatesTokenCount`（**不含** thoughts）。 */
+  /** 候选输出与思考 Token 之和。 */
   output: number | undefined
-  /** `thoughtsTokenCount`（output 的**子集**，不叠加）。 */
+  /** `thoughtsTokenCount`，已计入 output。 */
   reasoning: number | undefined
   /** `cachedContentTokenCount`。 */
   cached: number
-  /** 上游自报的 `totalTokenCount`。 */
-  total: number | undefined
+  /** 至少覆盖已知输入和输出的总量。 */
+  total: number
 }
 
 /** 新建一份流转换状态。 */
@@ -1630,55 +1633,66 @@ function chunkEnvelope(
   })
 }
 
-function nonNegativeInt(value: unknown): number | undefined {
-  return typeof value === 'number' && Number.isFinite(value) && value >= 0
-    ? Math.trunc(value)
-    : undefined
-}
-
 /**
  * 上游 `usageMetadata` → 本地口径。
  *
- * ⚠️ OpenAI 的 `input` 只含**未缓存**输入，缓存走 `prompt_tokens_details.cached_tokens`
- * （计费输入 = 两者之和）。而上游的 `promptTokenCount` 是**含缓存**的总量，
- * 故必须减掉 `cachedContentTokenCount` —— 否则缓存命中的那部分会被**双重计费**。
- * ⚠️ `thoughtsTokenCount` 是 output 的**子集**，映射到 `reasoning_tokens`，
- * **不加**到 `output`。
+ * Gemini 的 `promptTokenCount` 和 OpenAI 的 `prompt_tokens` 都含缓存读取。
+ * 命中数只作为明细，提前扣除会让计价和 Anthropic 转换再扣一次。
+ * Gemini 单列候选和思考用量，OpenAI 的输出包含两者，推理明细只标注其中的思考量。
  */
 export function readGeminiUsage(raw: GeminiUsageMetadata | undefined): GeminiUsageCounts | undefined {
   if (raw === undefined || raw === null || typeof raw !== 'object') return undefined
-  const prompt = nonNegativeInt(raw.promptTokenCount)
-  const cached = nonNegativeInt(raw.cachedContentTokenCount) ?? 0
-  const candidates = nonNegativeInt(raw.candidatesTokenCount)
-  const thoughts = nonNegativeInt(raw.thoughtsTokenCount)
-  const total = nonNegativeInt(raw.totalTokenCount)
-  if (prompt === undefined && candidates === undefined && thoughts === undefined
-    && total === undefined && cached === 0) {
-    return undefined
-  }
+  const prompt = validTokenCount(raw.promptTokenCount)
+  const candidates = validTokenCount(raw.candidatesTokenCount)
+  const thoughts = validTokenCount(raw.thoughtsTokenCount)
+  const reported = validTokenCount(raw.totalTokenCount)
+  const output = candidates === undefined && thoughts === undefined ? undefined : (candidates ?? 0) + (thoughts ?? 0)
+  if (prompt === undefined && output === undefined && reported === undefined) return undefined
+
+  // 上游总量可能另含工具用量，也可能漏计思考。各项非负，校验总和同时防住输出相加溢出。
+  const total = validTokenCount(Math.max(reported ?? 0, (prompt ?? 0) + (output ?? 0)))
+  if (total === undefined) return undefined
   return {
-    input: prompt === undefined ? undefined : Math.max(0, prompt - cached),
-    output: candidates,
+    input: prompt,
+    output,
     reasoning: thoughts,
-    cached,
+    cached: validCachedTokens(raw.cachedContentTokenCount, prompt ?? 0),
     total,
   }
 }
 
-/**
- * 记用量：**只保留「最大的 `totalTokenCount`」那一份**。
- *
- * ⚠️ 上游会在多个帧里重复播报 usage，早期帧的数字偏小 —— 后到的小帧会
- * 把已拿到的完整用量冲掉（参考实现踩过，故有此判据）。
- * 相同 total 时后者覆盖（与参考实现一致：收尾帧通常更完整）。
- */
+/** 完整快照比较总量，局部补报逐项合并，避免迟到的旧帧冲掉已确认用量。 */
 export function noteGeminiUsage(state: GeminiStreamState, raw: GeminiUsageMetadata | undefined): void {
-  if (raw === undefined || raw === null) return
-  const total = nonNegativeInt(raw.totalTokenCount) ?? -1
-  if (total < state.usageTotal) return
-  const counts = readGeminiUsage(raw)
-  if (counts === undefined) return
-  state.usageTotal = total
+  if (!raw || typeof raw !== 'object') return
+  const prev = state.usage
+  const reported = validTokenCount(raw.totalTokenCount)
+  const prompt = validTokenCount(raw.promptTokenCount)
+  const candidateCount = validTokenCount(raw.candidatesTokenCount)
+  const complete = prompt !== undefined && candidateCount !== undefined
+  const older = !complete && reported !== undefined && reported < state.usageTotal
+  const merge = (next: number | undefined, known: number | undefined) =>
+    next === undefined || (older && known !== undefined && next < known) ? known : next
+  const input = merge(prompt, prev?.input)
+  const cached = validTokenCount(raw.cachedContentTokenCount)
+  const hasCache = cached !== undefined && cached <= (input ?? 0)
+  // 候选数与思考数分别替换，避免重复累计。仅补报明细时保留上游另计的工具用量。
+  const candidates = prev?.output === undefined ? undefined : prev.output - (prev.reasoning ?? 0)
+  const counts = readGeminiUsage({
+    promptTokenCount: input,
+    cachedContentTokenCount: merge(hasCache ? cached : undefined, prev?.cached),
+    candidatesTokenCount: merge(candidateCount, candidates),
+    thoughtsTokenCount: merge(validTokenCount(raw.thoughtsTokenCount), prev?.reasoning),
+    totalTokenCount: reported,
+  })
+  if (!counts) return
+  if (complete && prev) {
+    // 未带总量的快照只能比较已知分项，不能用它抹去先报的思考或工具用量。
+    const minimum = reported === undefined ? (prev.input ?? 0) + (prev.output ?? 0) : state.usageTotal
+    if (counts.total < minimum) return
+  }
+  counts.total = Math.max(state.usageTotal, counts.total)
+  if (hasCache) state.cacheReported = true
+  state.usageTotal = counts.total
   state.usage = counts
 }
 
@@ -1813,13 +1827,12 @@ export function finishGeminiStream(state: GeminiStreamState): string[] {
     const block: Record<string, unknown> = {
       prompt_tokens: input,
       completion_tokens: output,
-      // 上游自报的 total 优先（那是它自己的账）；没有就用 OpenAI 口径相加。
-      total_tokens: usage.total ?? input + output,
+      total_tokens: usage.total,
     }
     if (usage.reasoning !== undefined) {
       block['completion_tokens_details'] = { reasoning_tokens: usage.reasoning }
     }
-    if (usage.cached > 0) {
+    if (state.cacheReported || usage.cached > 0) {
       block['prompt_tokens_details'] = { cached_tokens: usage.cached }
     }
     frames.push(sseFrame(JSON.stringify({

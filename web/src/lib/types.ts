@@ -74,6 +74,7 @@ export interface UsageRow {
   count: number
   failed: number
   input: number
+  cached?: number
   output: number
 }
 
@@ -137,6 +138,7 @@ export interface CreditCrossRow {
   creditRequests: number
   requests: number
   inputTokens: number
+  cachedTokens?: number
   outputTokens: number
 }
 
@@ -169,6 +171,7 @@ export interface CreditsPeriodModelRow {
   creditRequests: number
   requests: number
   inputTokens: number
+  cachedTokens?: number
   outputTokens: number
 }
 
@@ -179,6 +182,7 @@ export interface CreditsPeriodAccountRow {
   creditRequests: number
   requests: number
   inputTokens: number
+  cachedTokens?: number
   outputTokens: number
 }
 

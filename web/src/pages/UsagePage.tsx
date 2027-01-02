@@ -1,14 +1,17 @@
 import { Activity, AlertCircle, ArrowDownToLine, ArrowUpFromLine, BarChart3, CircleAlert, Clock, Coins, RefreshCw } from 'lucide-react'
-import { startTransition, useState, ViewTransition } from 'react'
+import { startTransition, useMemo, useState, ViewTransition } from 'react'
 import { PageHeader } from '@/components/layout/PageHeader'
+import { OfficialCostHero } from '@/components/OfficialCostHero'
 import { StatCard } from '@/components/StatCard'
 import { UsageAreaChart, UsageBarChart } from '@/components/UsageCharts'
 import { Button } from '@/components/ui/button'
 import { Card, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
 import { Empty, Progress, Segmented, Skeleton } from '@/components/ui/misc'
 import { Table, TableSkeleton, TD, TH, THead, TR } from '@/components/ui/table'
+import { readLocal, writeLocal } from '@/lib/local-storage'
 import { useAccounts, useUsage } from '@/lib/queries'
 import type { UsageRow } from '@/lib/types'
+import { useOfficialCostPreferences } from '@/lib/useOfficialCostPreferences'
 import { cn, fmtCompact, fmtInt, fmtMs, pct } from '@/lib/utils'
 import { CreditsDailyPanel } from './CreditsDailyPanel'
 import { ExpirySchedulePanel } from './ExpirySchedulePanel'
@@ -23,12 +26,22 @@ type RangeValue = (typeof RANGES)[number]['value']
 type ViewMode = 'tokens' | 'credits' | 'expiry'
 
 export function UsagePage() {
-  const [view, setView] = useState<ViewMode>(() => (localStorage.getItem('wb_usage_view') as ViewMode) || 'credits')
-  const [range, setRange] = useState<RangeValue>(() => (localStorage.getItem('wb_usage_range') as RangeValue) || '7')
+  const prefs = useOfficialCostPreferences()
+  const [view, setView] = useState<ViewMode>(() => {
+    const saved = readLocal('wb_usage_view')
+    return saved === 'tokens' || saved === 'expiry' ? saved : 'credits'
+  })
+  const [range, setRange] = useState<RangeValue>(() => {
+    const saved = readLocal('wb_usage_range')
+    return RANGES.find(r => r.value === saved)?.value ?? '7'
+  })
   const days = Number(range)
   const usage = useUsage(days)
   const accounts = useAccounts()
   const u = usage.data
+  const costRows = useMemo(() => u?.byModel.map(({ model, input, cached, output }) => ({
+    model, inputTokens: input, cachedTokens: cached, outputTokens: output,
+  })), [u])
   const nick = (uid: string) => {
     const a = accounts.data?.find((x) => x.uid === uid)
     if (!a) return undefined
@@ -69,7 +82,7 @@ export function UsagePage() {
             <Segmented<ViewMode>
               value={view}
               onChange={(v) => {
-                localStorage.setItem('wb_usage_view', v)
+                writeLocal('wb_usage_view', v)
                 startTransition(() => setView(v))
               }}
               options={[
@@ -82,7 +95,7 @@ export function UsagePage() {
               <Segmented<RangeValue>
                 value={range}
                 onChange={(v) => {
-                  localStorage.setItem('wb_usage_range', v)
+                  writeLocal('wb_usage_range', v)
                   setRange(v)
                 }}
                 className="h-auto min-h-8 max-w-full flex-wrap"
@@ -96,7 +109,7 @@ export function UsagePage() {
       <ViewTransition key={view} enter="vt-fade" exit="vt-fade" default="none">
         <div className="min-w-0">
           {view === 'credits' ? (
-            <CreditsDailyPanel />
+            <CreditsDailyPanel prefs={prefs} />
           ) : view === 'expiry' ? (
             <ExpirySchedulePanel />
           ) : usage.isError ? (
@@ -163,6 +176,10 @@ export function UsagePage() {
           loading={!u}
           sub="首包到结束"
         />
+      </div>
+
+      <div className="mt-4">
+        <OfficialCostHero rows={costRows} prefs={prefs} />
       </div>
 
       {/* `min-w-0`：Grid 子项默认 min-width:auto，内部宽内容（图表/表格）会把整页顶出视口。 */}

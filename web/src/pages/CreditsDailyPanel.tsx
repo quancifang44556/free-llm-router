@@ -2,7 +2,6 @@ import {
   Activity,
   AlertCircle,
   ArrowLeftRight,
-  Banknote,
   Calendar,
   ChevronDown,
   ChevronLeft,
@@ -33,15 +32,9 @@ import {
   useAccounts,
   useCreditsSummary,
 } from '@/lib/queries'
-import {
-  PRICING_UPDATED_AT,
-  USD_TO_CNY,
-  estimateModelOfficialCostUsd,
-  fmtOfficialMoney,
-  lookupOfficialPrice,
-  summarizeOfficialCost,
-  type OfficialCostCurrency,
-} from '@/lib/official-pricing'
+import { OfficialCostHero, OfficialModelAmount } from '@/components/OfficialCostHero'
+import { readLocal, writeLocal } from '@/lib/local-storage'
+import type { CostPreferences } from '@/lib/useOfficialCostPreferences'
 import { effectiveAvailableCredits, isStandardCreditAccount } from '@/lib/status'
 import type {
   BalanceUnit,
@@ -100,17 +93,17 @@ interface MergedAccountView {
   models: CreditCrossRow[]
 }
 
-export function CreditsDailyPanel() {
+export function CreditsDailyPanel({ prefs }: { prefs: CostPreferences }) {
   const [today, setToday] = useState(() => currentCstDate())
   const prevTodayRef = useRef(today)
   const thisMonth = today.slice(0, 7)
 
   const [period, setPeriod] = useState<CreditsPeriodMode>(() => {
-    const saved = localStorage.getItem('wb_credits_period')
+    const saved = readLocal('wb_credits_period')
     return saved === 'day' || saved === 'week' || saved === 'month' || saved === 'all' ? saved : 'day'
   })
   const [winKind, setWinKind] = useState<CreditsWindowKind>(() => {
-    const saved = localStorage.getItem('wb_credits_window')
+    const saved = readLocal('wb_credits_window')
     return saved === 'rolling' || saved === 'calendar' ? saved : 'rolling'
   })
   const [dayAnchor, setDayAnchor] = useState<string>(() => currentCstDate())
@@ -120,10 +113,6 @@ export function CreditsDailyPanel() {
 
   const [metric, setMetric] = useState<CreditsMetric>('credits')
   const [groupBy, setGroupBy] = useState<'account' | 'model'>('account')
-  const [currency, setCurrency] = useState<OfficialCostCurrency>(() => {
-    const saved = localStorage.getItem('wb_official_price_currency')
-    return saved === 'usd' || saved === 'cny' ? saved : 'cny'
-  })
   const [search, setSearch] = useState('')
   const [expandedKeys, setExpandedKeys] = useState<Set<string>>(() => new Set())
 
@@ -209,17 +198,13 @@ export function CreditsDailyPanel() {
   // 切换周期或分组时清空展开项，防止残留旧键
   const switchPeriod = (next: CreditsPeriodMode) => {
     setPeriod(next)
-    localStorage.setItem('wb_credits_period', next)
+    writeLocal('wb_credits_period', next)
     setExpandedKeys(new Set())
   }
   const switchWindow = (next: CreditsWindowKind) => {
     setWinKind(next)
-    localStorage.setItem('wb_credits_window', next)
+    writeLocal('wb_credits_window', next)
     setExpandedKeys(new Set())
-  }
-  const switchCurrency = (next: OfficialCostCurrency) => {
-    setCurrency(next)
-    localStorage.setItem('wb_official_price_currency', next)
   }
   const toggleExpand = (key: string) => {
     setExpandedKeys((prev) => {
@@ -264,12 +249,6 @@ export function CreditsDailyPanel() {
       totalTokens: inputTokens + outputTokens,
     }
   }, [d])
-
-  const officialCostSummary = useMemo(() => summarizeOfficialCost(d?.byModel ?? []), [d])
-  const officialCoveragePct =
-    officialCostSummary.totalTokens > 0
-      ? (officialCostSummary.coveredTokens / officialCostSummary.totalTokens) * 100
-      : 0
 
   // 组装趋势图数据
   const trendData = useMemo<CreditsTrendDatum[]>(() => {
@@ -499,7 +478,7 @@ export function CreditsDailyPanel() {
                         const v = e.target.value
                         if (/^\d{4}-\d{2}-\d{2}$/.test(v) && v <= today) setDayAnchor(v)
                       }}
-                      className="h-8 w-[144px] pl-8 text-base font-medium tabular-nums sm:text-xs"
+                      className="h-8 w-[156px] pl-8 text-base font-medium tabular-nums max-sm:pr-1 sm:w-[144px] sm:text-xs"
                     />
                   </div>
                   <Button
@@ -719,50 +698,7 @@ export function CreditsDailyPanel() {
         />
       </div>
 
-      {/* 折合官网价（参考）紧凑摘要条 */}
-      <div className="flex min-w-0 flex-wrap items-center justify-between gap-2.5 rounded-xl border border-black/[0.06] bg-white px-3.5 py-2.5 shadow-xs dark:border-white/[0.07] dark:bg-[#121215]">
-        <div className="flex min-w-0 flex-1 flex-wrap items-center gap-x-3 gap-y-1">
-          <span className="inline-flex shrink-0 items-center gap-1.5 text-xs font-medium text-foreground">
-            <Banknote className="text-muted-foreground size-4 shrink-0" strokeWidth={1.75} />
-            <span>折合官网价（参考）</span>
-          </span>
-          <span
-            className="text-foreground font-sans text-base font-semibold tracking-tight tabular-nums"
-            title={
-              currency === 'cny'
-                ? `按固定参考汇率 1 USD = ¥${USD_TO_CNY} 折算（原值 ${fmtOfficialMoney(officialCostSummary.totalUsd, 'usd')}）`
-                : `约合人民币 ${fmtOfficialMoney(officialCostSummary.totalUsd, 'cny')}（参考汇率 ${USD_TO_CNY}）`
-            }
-          >
-            {!d ? '--' : fmtOfficialMoney(officialCostSummary.totalUsd, currency)}
-          </span>
-          {d && (
-            <span
-              className="text-muted-foreground min-w-0 text-xs font-sans tabular-nums break-words"
-              title={
-                officialCostSummary.unmatchedModels.length > 0
-                  ? `未收录参考价的模型：${officialCostSummary.unmatchedModels.join(', ')}（零 Token 媒体/工具调用未计入）`
-                  : '全部有 Token 调用的模型均已收录（零 Token 媒体/工具调用未计入）'
-              }
-            >
-              {officialCostSummary.totalModels === 0
-                ? '当前周期暂无有 Token 模型调用'
-                : `已覆盖 ${officialCostSummary.matchedModels}/${officialCostSummary.totalModels} 模型 · ${officialCoveragePct.toFixed(1)}% Token`}
-              {' · '}
-              按官网标准 API 挂牌价估算（{PRICING_UPDATED_AT}），未计缓存折扣
-            </span>
-          )}
-        </div>
-        <Segmented<OfficialCostCurrency>
-          value={currency}
-          onChange={switchCurrency}
-          className="h-7 shrink-0 [&_button]:h-5 [&_button]:px-2 [&_button]:text-[11px]"
-          options={[
-            { value: 'cny', label: 'CNY ¥' },
-            { value: 'usd', label: 'USD $' },
-          ]}
-        />
-      </div>
+      {(d || !summary.isError) && <OfficialCostHero rows={d?.byModel} prefs={prefs} />}
 
       {/* 多维趋势图卡片 */}
       <Card className="min-w-0 overflow-hidden">
@@ -1031,27 +967,21 @@ export function CreditsDailyPanel() {
                                     </THead>
                                     <tbody>
                                       {acc.models.map((m) => {
-                                        const estUsd = estimateModelOfficialCostUsd(m.model, m.inputTokens, m.outputTokens)
-                                        const price = lookupOfficialPrice(m.model)
                                         return (
                                           <TR key={`${acc.uid}:${m.model}`}>
                                             <TD className="max-w-[200px] sm:max-w-[300px]">
                                               <div className="truncate font-mono text-[12px]" title={m.model}>
                                                 {m.model}
                                               </div>
+                                              <div className="text-muted-foreground text-xs md:hidden">
+                                                <OfficialModelAmount row={m} prefs={prefs} />
+                                              </div>
                                             </TD>
                                             <TD className="text-right font-sans font-semibold tabular-nums">
                                               {fmtCredits(m.credits)}
                                             </TD>
-                                            <TD
-                                              className="text-muted-foreground hidden text-right font-sans tabular-nums md:table-cell"
-                                              title={
-                                                price
-                                                  ? `${price.label} · 输入 $${price.inputPer1M}/1M · 输出 $${price.outputPer1M}/1M`
-                                                  : '暂未收录该模型官网挂牌价'
-                                              }
-                                            >
-                                              {estUsd !== null ? fmtOfficialMoney(estUsd, currency) : '—'}
+                                            <TD className="text-muted-foreground hidden text-right font-sans tabular-nums md:table-cell">
+                                              <OfficialModelAmount row={m} prefs={prefs} />
                                             </TD>
                                             <TD className="text-muted-foreground text-right font-sans tabular-nums">
                                               {fmtInt(m.requests)}
@@ -1122,8 +1052,6 @@ export function CreditsDailyPanel() {
                   ? pct(m.credits, totals.credits)
                   : pct(totalTok, totals.totalTokens)
                 const subAccounts = accountsByModel.get(m.model) ?? []
-                const estUsd = estimateModelOfficialCostUsd(m.model, m.inputTokens, m.outputTokens)
-                const price = lookupOfficialPrice(m.model)
                 return (
                   <Fragment key={rowKey}>
                     <TR
@@ -1154,6 +1082,9 @@ export function CreditsDailyPanel() {
                         <div className="truncate font-mono text-[12.5px]" title={m.model}>
                           {m.model}
                         </div>
+                        <div className="text-muted-foreground text-xs sm:hidden">
+                          <OfficialModelAmount row={m} prefs={prefs} />
+                        </div>
                       </TD>
                       <TD className="hidden md:table-cell">
                         <div className="flex items-center gap-2">
@@ -1166,15 +1097,8 @@ export function CreditsDailyPanel() {
                       <TD className="text-right font-sans font-semibold tabular-nums">
                         {fmtCredits(m.credits)}
                       </TD>
-                      <TD
-                        className="text-muted-foreground hidden text-right font-sans tabular-nums sm:table-cell"
-                        title={
-                          price
-                            ? `${price.label} · 输入 $${price.inputPer1M}/1M · 输出 $${price.outputPer1M}/1M`
-                            : '暂未收录该模型官网挂牌价'
-                        }
-                      >
-                        {estUsd !== null ? fmtOfficialMoney(estUsd, currency) : '—'}
+                      <TD className="text-muted-foreground hidden text-right font-sans tabular-nums sm:table-cell">
+                        <OfficialModelAmount row={m} prefs={prefs} />
                       </TD>
                       <TD className="text-right font-sans tabular-nums">
                         {fmtInt(m.requests)}

@@ -1,9 +1,11 @@
+import { readLocal, writeLocal } from './local-storage'
+
 const KEY = 'wb_api_key'
 
 export const auth = {
-  get: () => localStorage.getItem(KEY) ?? '',
-  set: (k: string) => localStorage.setItem(KEY, k),
-  clear: () => localStorage.removeItem(KEY),
+  get: () => readLocal(KEY) ?? '',
+  set: (k: string) => writeLocal(KEY, k),
+  clear: () => writeLocal(KEY, null),
 }
 
 export class ApiError extends Error {

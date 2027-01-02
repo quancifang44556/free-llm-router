@@ -2093,6 +2093,8 @@ test('Gemini SSE 转换：text + thought + tool_call + usage + finish_reason 全
     'data: {"candidates":[{"content":{"parts":[{"functionCall":{"name":"get_weather","args":{"city":"北京","unit":"c"}}}]}}],"usageMetadata":{"promptTokenCount":100,"candidatesTokenCount":5,"totalTokenCount":105}}',
     // 纯 usage 帧（没有 candidates）—— 必须只记用量、不算内容
     'data: {"usageMetadata":{"promptTokenCount":120,"cachedContentTokenCount":20,"candidatesTokenCount":9,"thoughtsTokenCount":4,"totalTokenCount":129}}',
+    // 延迟到达的较小快照不能覆盖已知 133 个 Token 的完整分项。
+    'data: {"usageMetadata":{"promptTokenCount":120,"candidatesTokenCount":9,"thoughtsTokenCount":3,"totalTokenCount":132}}',
     // 收尾帧
     'data: {"candidates":[{"finishReason":"STOP"}]}',
     'data: [DONE]',
@@ -2162,13 +2164,13 @@ test('Gemini SSE 转换：text + thought + tool_call + usage + finish_reason 全
     '⚠️ 有工具调用时必须报 tool_calls（报 stop 会让工具循环停下来）',
   )
 
-  // ── usage：input 扣掉缓存、reasoning **不叠加**进 output、取 total 最大的那一份 ──
+  // ── usage：输入包含缓存，输出包含思考，按校正后的总量选取快照 ──
   const usageFrame = chunks.find((chunk) => chunk['usage'] !== undefined)
   assert.ok(usageFrame !== undefined, '必须发出 usage 帧（网关据此记账）')
   const usage = usageFrame!['usage'] as Record<string, unknown>
-  assert.equal(usage['prompt_tokens'], 100, '⚠️ input = promptTokenCount - cachedContentTokenCount（120-20）')
-  assert.equal(usage['completion_tokens'], 9, '⚠️ output 只含 candidatesTokenCount，thoughts **不叠加**')
-  assert.equal(usage['total_tokens'], 129, '必须用上游自报的最大 totalTokenCount')
+  assert.equal(usage['prompt_tokens'], 120, 'prompt_tokens 包含 20 个缓存命中，明细只标注其中的命中数')
+  assert.equal(usage['completion_tokens'], 13, '输出包含 9 个候选和 4 个思考 Token')
+  assert.equal(usage['total_tokens'], 133, '上游总量不能低于已知的输入和输出之和')
   assert.deepEqual(usage['prompt_tokens_details'], { cached_tokens: 20 })
   assert.deepEqual(usage['completion_tokens_details'], { reasoning_tokens: 4 })
 })

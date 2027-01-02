@@ -101,6 +101,7 @@ function mergeRows<K extends string>(key: K, lists: (UsageRow & Record<K, string
         hit.count += r.count
         hit.failed += r.failed
         hit.input += r.input
+        if (r.cached !== undefined) hit.cached = (hit.cached ?? 0) + r.cached
         hit.output += r.output
       }
     }
@@ -209,6 +210,7 @@ export function useCreditsSummary(params: {
             hit.creditRequests += r.creditRequests || 0
             hit.requests += r.requests || 0
             hit.inputTokens += r.inputTokens || 0
+            hit.cachedTokens = (hit.cachedTokens ?? 0) + (r.cachedTokens ?? 0)
             hit.outputTokens += r.outputTokens || 0
             if (!hit.provider && r.provider) hit.provider = r.provider
           } else {
@@ -220,6 +222,7 @@ export function useCreditsSummary(params: {
               creditRequests: r.creditRequests || 0,
               requests: r.requests || 0,
               inputTokens: r.inputTokens || 0,
+              cachedTokens: r.cachedTokens,
               outputTokens: r.outputTokens || 0,
             })
           }
@@ -236,6 +239,7 @@ export function useCreditsSummary(params: {
             hit.creditRequests += r.creditRequests || 0
             hit.requests += r.requests || 0
             hit.inputTokens += r.inputTokens || 0
+            hit.cachedTokens = (hit.cachedTokens ?? 0) + (r.cachedTokens ?? 0)
             hit.outputTokens += r.outputTokens || 0
           } else {
             modelMap.set(r.model, {
@@ -244,6 +248,7 @@ export function useCreditsSummary(params: {
               creditRequests: r.creditRequests || 0,
               requests: r.requests || 0,
               inputTokens: r.inputTokens || 0,
+              cachedTokens: r.cachedTokens,
               outputTokens: r.outputTokens || 0,
             })
           }
@@ -260,6 +265,7 @@ export function useCreditsSummary(params: {
             hit.creditRequests += r.creditRequests || 0
             hit.requests += r.requests || 0
             hit.inputTokens += r.inputTokens || 0
+            hit.cachedTokens = (hit.cachedTokens ?? 0) + (r.cachedTokens ?? 0)
             hit.outputTokens += r.outputTokens || 0
             if (!hit.provider && r.provider) hit.provider = r.provider
           } else {
@@ -270,6 +276,7 @@ export function useCreditsSummary(params: {
               creditRequests: r.creditRequests || 0,
               requests: r.requests || 0,
               inputTokens: r.inputTokens || 0,
+              cachedTokens: r.cachedTokens,
               outputTokens: r.outputTokens || 0,
             })
           }

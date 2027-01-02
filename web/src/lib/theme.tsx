@@ -1,11 +1,12 @@
 import { createContext, useCallback, useContext, useEffect, useState, type ReactNode } from 'react'
+import { readLocal, writeLocal } from './local-storage'
 
 export type Theme = 'light' | 'dark' | 'system'
 const KEY = 'wb_theme'
 const media = matchMedia('(prefers-color-scheme: dark)')
 
 function read(): Theme {
-  const t = localStorage.getItem(KEY)
+  const t = readLocal(KEY)
   return t === 'light' || t === 'dark' ? t : 'system' // 兼容旧面板存的 'auto'
 }
 
@@ -32,7 +33,7 @@ export function ThemeProvider({ children }: { children: ReactNode }) {
   }, [resolved])
 
   const setTheme = useCallback((t: Theme) => {
-    localStorage.setItem(KEY, t)
+    writeLocal(KEY, t)
     setThemeState(t)
   }, [])
 

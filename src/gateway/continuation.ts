@@ -23,10 +23,11 @@
  *   提交 `06a401e`、`2827974`、`89c84fb`、`6c50888`）
  */
 
+import { validTokenCount } from '../store/usage.js'
 import { cancelAfterError, SseParser, StreamReader, type ChatFrame } from './sse-core.js'
 import {
-  alignInputUsage, doneFrame, errorFrame, finiteCount, INPUT_CACHE_FIELDS, inputTokenCount, mergeUsageObjects,
-  normalizeUsageAliases, outputTokenCount, reasoningTokenCount, syncUsageAliases, updateUsageTotal,
+  alignInputUsage, cachedInputTokenCount, doneFrame, errorFrame, finiteCount, includedCachedTokens, INPUT_CACHE_FIELDS,
+  inputTokenCount, mergeUsageObjects, normalizeUsageAliases, outputTokenCount, reasoningTokenCount, syncUsageAliases, updateUsageTotal,
 } from './stream.js'
 
 // ─────────────────────────── 常量与提示词 ───────────────────────────
@@ -808,10 +809,11 @@ function addUsageValue(previous: unknown, current: unknown): unknown {
 const billedPromptTokensMap = new WeakMap<Record<string, unknown>, number>()
 
 /**
- * 内部 SSE 帧传递跨段累计真实计费输入 Token 的私有字段名。
+ * 内部 SSE 帧传递跨段累计输入与缓存读取 Token 的私有字段名。
  * `streamResponse` 等出口在记账前读取并 `delete` 剥离，绝不泄露给客户端。
  */
 export const BILLED_PROMPT_TOKENS_FIELD = '_flr_billed_prompt_tokens'
+export const BILLED_CACHED_TOKENS_FIELD = '_flr_billed_cached_tokens'
 
 const INPUT_USAGE_FIELDS = new Set(['prompt_tokens', 'input_tokens', ...INPUT_CACHE_FIELDS])
 
@@ -845,6 +847,9 @@ export function mergeSegmentUsage(
   const out = accumulated !== undefined ? normalizeUsageAliases(accumulated) : {}
   const input = inputTokenCount(segment)
   const output = outputTokenCount(segment)
+  // 跨段增量被过滤后，旧总量不能代表所有段。
+  const invalidCount = (input === undefined && inputTokenCount(segmentUsage) !== undefined)
+    || (output === undefined && outputTokenCount(segmentUsage) !== undefined)
   const prevInput = inputTokenCount(out)
   const prevOutput = outputTokenCount(out)
   const prevReasoning = reasoningTokenCount(out)
@@ -855,7 +860,7 @@ export function mergeSegmentUsage(
   } else {
     alignInputUsage(out, segment)
   }
-  const totalOutput = output === undefined ? prevOutput : finiteCount((prevOutput ?? 0) + output)
+  const totalOutput = output === undefined ? prevOutput : validTokenCount((prevOutput ?? 0) + output)
   if (output !== undefined && totalOutput !== undefined) {
     delete out.completion_tokens
     delete out.output_tokens
@@ -879,18 +884,18 @@ export function mergeSegmentUsage(
     out[k] = addUsageValue(prev, v)
   }
 
-  const totalReasoning = reasoning === undefined ? prevReasoning : finiteCount((prevReasoning ?? 0) + reasoning)
+  const totalReasoning = reasoning === undefined ? prevReasoning : validTokenCount((prevReasoning ?? 0) + reasoning)
   syncUsageAliases(out, segment, totalReasoning ?? prevReasoning)
   // 后段没有总量且计数变化时，首段即使只报了总量也要失效。
   // 后段带总量时，仅在已有前段计数的情况下改用跨段合计。
   const hadCounts = prevInput !== undefined || prevOutput !== undefined
   const changed = prevInput !== inputTokenCount(out) || prevOutput !== totalOutput
-  if (output !== undefined && totalOutput === undefined) {
+  if (invalidCount || (output !== undefined && totalOutput === undefined)) {
     delete out.total_tokens
   } else if (out.total_tokens === undefined || (segment.total_tokens === undefined ? changed : hadCounts)) {
     updateUsageTotal(out)
   }
-  billedPromptTokensMap.set(out, finiteCount(prevBilled + (input ?? 0)) ?? prevBilled)
+  billedPromptTokensMap.set(out, validTokenCount(prevBilled + (input ?? 0)) ?? prevBilled)
   return out
 }
 
@@ -987,6 +992,7 @@ export function wrapContinuationStream(
       let lastEmitAt = Date.now()
       let streamId = ''
       let mergedUsage: Record<string, unknown> | undefined
+      let billedCached: number | undefined
 
       const emitRaw = (raw: string): void => {
         controller.enqueue(encoder.encode(raw))
@@ -1054,8 +1060,6 @@ export function wrapContinuationStream(
           const parser = new SseParser((line) => emitRaw(`${line}\n\n`))
           let segFinishReason: string | null = null
           let segSawDone = false
-          let segCompletionTokens = 0
-          let segReasoningTokens = 0
           let segTextLength = 0
           let segReasoningLength = 0
           let segLatestUsage: Record<string, unknown> | undefined
@@ -1154,9 +1158,6 @@ export function wrapContinuationStream(
             if (isObject(frame.usage)) {
               hasUsage = true
               segLatestUsage = mergeUsageObjects(segLatestUsage, frame.usage)
-              segCompletionTokens = outputTokenCount(frame.usage) ?? segCompletionTokens
-              // 积分尾帧没有推理计数，不能从历史明细回填旧值。
-              segReasoningTokens = reasoningTokenCount(frame.usage) ?? segReasoningTokens
               delete frame.usage
               rebuilt = true
             }
@@ -1276,6 +1277,10 @@ export function wrapContinuationStream(
           if (isClientAborted() || sawError) break
 
           if (segLatestUsage !== undefined) {
+            // 每段只取合并后的快照。客户端仍看末段缓存，内部记账与累计输入同口径。
+            if (cachedInputTokenCount(segLatestUsage) !== undefined) {
+              billedCached = validTokenCount((billedCached ?? 0) + includedCachedTokens(segLatestUsage)) ?? billedCached
+            }
             mergedUsage = mergeSegmentUsage(mergedUsage, segLatestUsage)
           }
 
@@ -1333,6 +1338,9 @@ export function wrapContinuationStream(
           }
 
           if (nextBody === undefined && enableTrunc && !(segmentIndex > 0 && segTextLength === 0 && segReasoningLength === 0)) {
+            // 续写判断与记账共用段内有效快照，异常尾帧不能冲掉已有计数。
+            const segCompletionTokens = outputTokenCount(segLatestUsage ?? {}) ?? 0
+            const segReasoningTokens = reasoningTokenCount(segLatestUsage ?? {}) ?? 0
             const shouldCont = shouldContinueTruncated({
               finishReason: segFinishReason,
               hasToolCalls: sawToolCalls,
@@ -1413,22 +1421,23 @@ export function wrapContinuationStream(
             emitDataPayload(tail)
           }
           if (mergedUsage !== undefined) {
-            // 仅在真实发生多段续写且累计计费输入大于末段展示值时，附带内部私有字段供 streamResponse 记账（出站前必须 delete 剥离）
-            const billedPrompt = getMergedBilledPromptTokens(mergedUsage)
-            const outUsage: Record<string, unknown> =
-              segmentIndex > 0 &&
-              billedPrompt !== undefined &&
-              billedPrompt > 0 &&
-              billedPrompt !== inputTokenCount(mergedUsage)
-                ? { ...mergedUsage, [BILLED_PROMPT_TOKENS_FIELD]: billedPrompt }
-                : mergedUsage
+            if (segmentIndex > 0) {
+              const billedPrompt = getMergedBilledPromptTokens(mergedUsage)
+              if (billedPrompt !== undefined && billedPrompt > 0 && billedPrompt !== inputTokenCount(mergedUsage)) {
+                mergedUsage[BILLED_PROMPT_TOKENS_FIELD] = billedPrompt
+              }
+              // 末段可能只报缓存、未报输入。独立传递累计命中（包括零），不能借前段输入给末段打折。
+              if (billedCached !== undefined) {
+                mergedUsage[BILLED_CACHED_TOKENS_FIELD] = billedCached
+              }
+            }
             // 兼容 Google Antigravity 等严格流式客户端：尾部 usage 帧不得下发空 choices: []，
             // 否则严格解析器会报错 no choices in chunk；保留空 delta 占位项且不影响文本与 finish_reason 聚合。
             const usageFrame: Record<string, unknown> = {
               id: streamId,
               object: 'chat.completion.chunk',
               choices: [{ index: 0, delta: {}, finish_reason: null }],
-              usage: outUsage,
+              usage: mergedUsage,
             }
             emitDataPayload(JSON.stringify(usageFrame))
           }

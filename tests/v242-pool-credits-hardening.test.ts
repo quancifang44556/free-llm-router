@@ -2754,7 +2754,7 @@ async function diskUpgrades() {
         await stage(file, async (pool, sql) => {
           equal(sql.exec<{ n: number }>("SELECT usage_accounted AS n FROM request_logs WHERE id='b'").one().n, flag)
           const topup = sql.exec<{ t: string }>("SELECT usage_topup AS t FROM credit_usage_daily WHERE model='m'").one().t
-          equal(JSON.parse(topup).floor.join(), [1, 0, 0, keptIn, 11].join())
+          equal(JSON.parse(topup).floor.join(), [1, 0, 0, keptIn, 11, 0].join())
           await pool.getCreditsSummary(period)
         })
         await stage(file, async (pool, sql) => {

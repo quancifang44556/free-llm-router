@@ -35,7 +35,6 @@ import {
   cacheWriteTokenCount,
   createToolCallReader,
   findErrorFrameInRaw,
-  finiteCount,
   inputIncludesCache,
   inputTokenCount,
   isEmptyAssistantTurn,
@@ -777,21 +776,17 @@ export function toAnthropicUsage(raw: unknown): Record<string, unknown> {
   const prompt = inputTokenCount(raw) ?? 0
   const completion = outputTokenCount(raw) ?? 0
 
-  const cacheRead = Math.max(0, cachedInputTokenCount(raw) ?? 0)
-  const cacheWrite = Math.max(0, cacheWriteTokenCount(raw) ?? 0)
+  const cacheRead = cachedInputTokenCount(raw)
+  const cacheWrite = cacheWriteTokenCount(raw)
   // Responses 的 input_tokens 含明细中的缓存，Anthropic 原生 input_tokens 已单列缓存。
-  const inputTokens = Math.max(0, inputIncludesCache(raw) ? prompt - cacheRead - cacheWrite : prompt)
+  const inputTokens = Math.max(0, inputIncludesCache(raw) ? prompt - Math.max(0, cacheRead ?? 0) - Math.max(0, cacheWrite ?? 0) : prompt)
 
   const usage: Record<string, unknown> = {
     input_tokens: inputTokens,
     output_tokens: Math.max(0, completion),
   }
-  if (cacheRead > 0 || finiteCount(raw.cache_read_input_tokens) !== undefined) {
-    usage.cache_read_input_tokens = cacheRead
-  }
-  if (cacheWrite > 0 || finiteCount(raw.cache_creation_input_tokens) !== undefined) {
-    usage.cache_creation_input_tokens = cacheWrite
-  }
+  if (cacheRead !== undefined) usage.cache_read_input_tokens = Math.max(0, cacheRead)
+  if (cacheWrite !== undefined) usage.cache_creation_input_tokens = Math.max(0, cacheWrite)
   return usage
 }
 

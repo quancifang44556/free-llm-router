@@ -24,7 +24,7 @@
  *    - `11115`/`11135` 是**请求的问题**，不罚号、也不换号。
  */
 
-import type { UsageRecord } from '../store/usage.js'
+import { validCachedTokens, validTokenCount, type UsageRecord } from '../store/usage.js'
 import { resolveAutoContinuation, resolveUpstream, type Env } from '../env.js'
 import { settleSubkeyUsage, subkeyOf } from './authz.js'
 // ⚠️ 判据本体已迁到 `upstream/client.ts`（与 `shouldRotate`/`shouldPunish` 同源，
@@ -41,7 +41,7 @@ import {
 import { CLI_VERSION, INTL_CLI_VERSION, deriveDeviceId, referenceChatHeaders } from '../upstream/headers.js'
 import { deriveIntlConversationId, newTurnRequestId } from '../upstream/conversation.js'
 import { deriveStickySessionKey, extractCallerScope, isGenericCallerUser } from '../providers/conversation.js'
-import { BILLED_PROMPT_TOKENS_FIELD, KEEPALIVE_FRAME, wrapContinuationStream } from './continuation.js'
+import { BILLED_CACHED_TOKENS_FIELD, BILLED_PROMPT_TOKENS_FIELD, KEEPALIVE_FRAME, wrapContinuationStream } from './continuation.js'
 import { cancelAfterError, SseParser, StreamReader } from './sse-core.js'
 import {
   cleanupToolPairing,
@@ -56,7 +56,11 @@ import {
 import { BodyTooLargeError, readJsonCapped } from './body.js'
 import { resolveSafetyFor, safetyConfigFor } from './safety.js'
 import { throttleUpstream } from './throttle.js'
-import { ERROR_CHECK_FRAMES, ERROR_HINT_PATTERN, aggregateSse, createFrameTranslator, detectErrorFrame, doneFrame, errorFrame, isEmptyAssistantTurn, mayHaveUsage, parseSseLine, sseHeaders, translateFrame } from './stream.js'
+import {
+  ERROR_CHECK_FRAMES, ERROR_HINT_PATTERN, aggregateSse, createFrameTranslator, detectErrorFrame, doneFrame, errorFrame,
+  cachedInputTokenCount, finiteCount, includedCachedTokens, inputTokenCount, isEmptyAssistantTurn, mayHaveUsage, mergeUsageFrame, outputTokenCount,
+  parseSseLine, sseHeaders, translateFrame,
+} from './stream.js'
 import { jsonError, parseRetryAfterMs } from './http.js'
 import {
   ZERO_OUTPUT_COOLDOWN_MS,
@@ -233,6 +237,7 @@ export function recordLog(
     status: number
     durationMs: number
     tokens?: { input: number; output: number; total: number }
+    cachedTokens?: number
     stream?: boolean
     error?: string
     credit?: number
@@ -249,6 +254,7 @@ export function recordLog(
     status: entry.status,
     durationMs: entry.durationMs,
     tokens: entry.tokens ?? { input: 0, output: 0, total: 0 },
+    ...(entry.cachedTokens !== undefined ? { cachedTokens: entry.cachedTokens } : {}),
     ...(typeof entry.credit === 'number' && Number.isFinite(entry.credit)
       ? { credit: entry.credit, creditReported: true }
       : {}),
@@ -2885,7 +2891,7 @@ export async function handleChatCompletions(
             ctx.waitUntil(pool.bindSession(sessionKey, candidate.uid, Date.now()).catch(logPoolError('bindSession')))
           }
         },
-        onFinish: (usage, credit) => {
+        onFinish: (usage, credit, cached) => {
           // 记账用量（面板的「用量」视图靠它）
           //
           // ⚠️ 这里**不能**静默吞错误：第一版写成 `.catch(logPoolError('noteSuccess'))`，
@@ -2906,6 +2912,7 @@ export async function handleChatCompletions(
             model: `buddy/${model}`,
             input: usage?.input ?? 0,
             output: usage?.output ?? 0,
+            cached,
             ok: true,
             ms: Date.now() - startedAt,
           }
@@ -2930,6 +2937,7 @@ export async function handleChatCompletions(
               uid: candidate.uid,
               status: 200,
               durationMs: Date.now() - startedAt,
+              cachedTokens: cached,
               tokens: { input: usage?.input ?? 0, output: usage?.output ?? 0, total: (usage?.input ?? 0) + (usage?.output ?? 0) },
               stream: wantsStream,
               ...(credit !== undefined ? { credit } : {}),
@@ -3048,6 +3056,24 @@ export async function handleChatCompletions(
  */
 export const SSE_IDLE_KEEPALIVE_INTERVAL_MS = 10_000
 
+type FinishUsage = (usage: { input: number; output: number } | undefined, credit?: number, cached?: number) => void
+
+/** 流式和非流式共用记账口径。缓存是输入的子集，单独传给统计，不能再加到配额里。 */
+function finishUsage(usage: Record<string, unknown> | undefined, finish?: FinishUsage): void {
+  if (!usage) return finish?.(undefined)
+  const input = validTokenCount(usage[BILLED_PROMPT_TOKENS_FIELD] ?? inputTokenCount(usage))
+  const output = validTokenCount(outputTokenCount(usage))
+  const cached = validCachedTokens(usage[BILLED_CACHED_TOKENS_FIELD] ?? includedCachedTokens(usage), input ?? 0)
+  const tokens = input === undefined && output === undefined ? undefined : { input: input ?? 0, output: output ?? 0 }
+  const reported = usage[BILLED_CACHED_TOKENS_FIELD] ?? cachedInputTokenCount(usage)
+  finish?.(tokens, finiteCount(usage.credit ?? usage.credits), cached > 0 || reported === 0 ? cached : undefined)
+}
+
+function stripBillingFields(usage: Record<string, unknown>): void {
+  delete usage[BILLED_PROMPT_TOKENS_FIELD]
+  delete usage[BILLED_CACHED_TOKENS_FIELD]
+}
+
 /**
  * 把上游 body 逐帧转换成给客户端的 SSE 流。
  *
@@ -3060,7 +3086,7 @@ export function streamResponse(
     onFirstChunk: () => void
     onError: (message: string) => void
     /** 流结束时回调，带上从流里解析到的 usage（用于面板用量统计与积分扣减）。 */
-    onFinish?: (usage: { input: number; output: number } | undefined, credit?: number) => void
+    onFinish?: FinishUsage
     /**
      * ⚠️ **诊断用**：客户端是否已断开（`request.signal.aborted`）。
      *
@@ -3127,9 +3153,7 @@ export function streamResponse(
       const translator = createFrameTranslator()
       const streamStartedAt = Date.now()
       // 从流里抓 usage（末帧带 include_usage=true 时会有）
-      let usage: { input: number; output: number } | undefined
-      /** 本次消耗的积分（上游 `usage.credit`；未知时 `undefined`，**不得当成 0**）。 */
-      let usageCredit: number | undefined
+      let usage: Record<string, unknown> | undefined
       let lastDownstreamWriteAt = streamStartedAt
 
       /** 写入下游并刷新「最近一次有字节发出」的时间（心跳判据用）。 */
@@ -3154,9 +3178,9 @@ export function streamResponse(
       try {
         for (;;) {
           const { done, value } = await reader.read()
-          if (done || cancelled) break
-          // ⚠️ `{stream:true}` 必需：多字节字符可能跨 chunk，否则解码出乱码
-          buffer += decoder.decode(value, { stream: true })
+          if (cancelled) break
+          // 末行可能是未带换行的完整用量帧，按正常行处理后再退出。
+          buffer += done ? decoder.decode() + '\n' : decoder.decode(value, { stream: true })
 
           let start = 0
           let nl = buffer.indexOf('\n', start)
@@ -3179,6 +3203,9 @@ export function streamResponse(
               }
               sawDone = true
               write(doneFrame())
+              // 首个终帧即封账。立即释放锁，不等待可能仍由另一分支消费的上游。
+              void cancelAfterError(reader, undefined)
+              break
             } else if (frame.kind === 'chunk' && frame.data !== undefined) {
               if (!notified) {
                 notified = true
@@ -3209,36 +3236,13 @@ export function streamResponse(
                     usage?: Record<string, unknown> | null
                   }
                   const u = parsed.usage
-                  if (u !== undefined && u !== null && typeof u === 'object') {
-                    const billedPrompt = u[BILLED_PROMPT_TOKENS_FIELD]
-                    const hasBilledPrompt =
-                      typeof billedPrompt === 'number' && Number.isFinite(billedPrompt)
-                    if (hasBilledPrompt) {
-                      delete u[BILLED_PROMPT_TOKENS_FIELD]
-                      outboundData = JSON.stringify(parsed)
-                    }
-                    const promptRaw =
-                      typeof u.prompt_tokens === 'number'
-                        ? u.prompt_tokens
-                        : typeof u.input_tokens === 'number'
-                          ? u.input_tokens
-                          : undefined
-                    const completionRaw =
-                      typeof u.completion_tokens === 'number'
-                        ? u.completion_tokens
-                        : typeof u.output_tokens === 'number'
-                          ? u.output_tokens
-                          : undefined
-                    if (hasBilledPrompt || promptRaw !== undefined || completionRaw !== undefined) {
-                      usage = {
-                        input: hasBilledPrompt ? billedPrompt : (promptRaw ?? 0),
-                        output: completionRaw ?? 0,
-                      }
-                    }
-                    const rawC = u.credit ?? u.credits
-                    if (typeof rawC === 'number' && Number.isFinite(rawC)) {
-                      usageCredit = rawC
-                    }
+                  if (u !== undefined && u !== null && typeof u === 'object' && !Array.isArray(u)) {
+                    // 输入、缓存明细、输出、积分可分帧上报。只合并 usage，仍逐帧透传正文。
+                    const merged = mergeUsageFrame(usage, u)
+                    usage = merged.usage
+                    stripBillingFields(merged.frame)
+                    parsed.usage = merged.frame
+                    outboundData = JSON.stringify(parsed)
                   }
                 } catch {
                   // usage 解析失败不影响转发
@@ -3263,6 +3267,7 @@ export function streamResponse(
             await cancelAfterError(reader, errorReason)
             break
           }
+          if (sawDone || done) break
           buffer = start > 0 ? buffer.slice(start) : buffer
         }
 
@@ -3300,7 +3305,7 @@ export function streamResponse(
             ` bytes=${sawChunk ? 'has-content' : 'empty'} ms=${Date.now() - streamStartedAt}`,
         )
         if (!errorDetected && (sawChunk || sawDone)) {
-          hooks.onFinish?.(usage, usageCredit)
+          finishUsage(usage, hooks.onFinish)
         }
       } catch (error) {
         await cancelAfterError(reader, error)
@@ -4057,7 +4062,7 @@ export async function handleProviderChat(input: {
                     ctx,
                   )
                 },
-                onFinish: (usage, credit) => {
+                onFinish: (usage, credit, cached) => {
                   // 🔴 子密钥 token 配额（2026-10-21 审查补）：主密钥路径无条目、零开销
                   settleSubkeyUsage(ctx, env, usage?.input ?? 0, usage?.output ?? 0, `${providerId}/${model}`)
                   // ⚠️ `credit` 一并扣减本地额度快照（见 buddy 路径的说明）。
@@ -4069,7 +4074,7 @@ export async function handleProviderChat(input: {
                   const t = pool
                     .recordUsage({
                       at: Date.now(), uid: picked.uid, model: `${providerId}/${model}`,
-                      input: usage?.input ?? 0, output: usage?.output ?? 0, ok: true,
+                      input: usage?.input ?? 0, output: usage?.output ?? 0, cached, ok: true,
                       ms: Date.now() - startedAt2,
                     })
                     .catch(logPoolError('recordUsage'))
@@ -4083,6 +4088,7 @@ export async function handleProviderChat(input: {
                       uid: picked.uid,
                       status: 200,
                       durationMs: Date.now() - startedAt2,
+                      cachedTokens: cached,
                       tokens: { input: usage?.input ?? 0, output: usage?.output ?? 0, total: (usage?.input ?? 0) + (usage?.output ?? 0) },
                       stream: wantsStream,
                       ...(credit !== undefined ? { credit } : {}),
@@ -4478,7 +4484,7 @@ export async function handleProviderChat(input: {
                     ctx,
                   )
                 },
-                onFinish: (usage, credit) => {
+                onFinish: (usage, credit, cached) => {
                   // 🔴 子密钥 token 配额（2026-10-21 审查补）：主密钥路径无条目、零开销
                   settleSubkeyUsage(ctx, env, usage?.input ?? 0, usage?.output ?? 0, `${providerId}/${model}`)
                   // ⚠️ `credit` 一并扣减本地额度快照（见 buddy 路径的说明）。
@@ -4490,7 +4496,7 @@ export async function handleProviderChat(input: {
                   const t = pool
                     .recordUsage({
                       at: Date.now(), uid: picked.uid, model: `${providerId}/${model}`,
-                      input: usage?.input ?? 0, output: usage?.output ?? 0, ok: true,
+                      input: usage?.input ?? 0, output: usage?.output ?? 0, cached, ok: true,
                       ms: Date.now() - startedAt2,
                     })
                     .catch(logPoolError('recordUsage'))
@@ -4504,6 +4510,7 @@ export async function handleProviderChat(input: {
                       uid: picked.uid,
                       status: 200,
                       durationMs: Date.now() - startedAt2,
+                      cachedTokens: cached,
                       tokens: { input: usage?.input ?? 0, output: usage?.output ?? 0, total: (usage?.input ?? 0) + (usage?.output ?? 0) },
                       stream: wantsStream,
                       ...(credit !== undefined ? { credit } : {}),
@@ -4914,7 +4921,7 @@ export async function handleProviderChat(input: {
             ctx,
           )
         },
-        onFinish: (usage, credit) => {
+        onFinish: (usage, credit, cached) => {
           // ⚠️ `credit` 一并扣减本地额度快照（见 buddy 路径的说明）。
           const settled = pool
             .noteSuccess(picked.uid, Date.now(), usage, model, credit, true, startedAt, true)
@@ -4928,6 +4935,7 @@ export async function handleProviderChat(input: {
             model: `${providerId}/${model}`,
             input: usage?.input ?? 0,
             output: usage?.output ?? 0,
+            cached,
             ok: true,
             ms: Date.now() - startedAt,
           }
@@ -4948,6 +4956,7 @@ export async function handleProviderChat(input: {
               uid: picked.uid,
               status: 200,
               durationMs: Date.now() - startedAt,
+              cachedTokens: cached,
               tokens: { input: usage?.input ?? 0, output: usage?.output ?? 0, total: (usage?.input ?? 0) + (usage?.output ?? 0) },
               stream: wantsStream,
               ...(credit !== undefined ? { credit } : {}),
@@ -5274,7 +5283,7 @@ async function nonStreamingResponse(
   hooks: {
     onFirstChunk: () => void
     onError: (message: string) => void
-    onFinish?: (usage: { input: number; output: number } | undefined, credit?: number) => void
+    onFinish?: FinishUsage
     /**
      * ⚠️ **诊断用**：客户端是否已断开（`request.signal.aborted`）。
      *
@@ -5501,33 +5510,8 @@ async function nonStreamingResponse(
   // 统一处理链非流式 Inbound Hooks（仅在确认非空且无错误帧后执行，含 think-tags 与纯观测 swap-detect）
   runNonStreamingHooks(completion, raw, inboundHookContext)
   const usage = completion.usage as Record<string, unknown> | undefined
-  let billedPrompt: number | undefined
-  if (usage !== undefined && typeof usage === 'object') {
-    const rawBilled = usage[BILLED_PROMPT_TOKENS_FIELD]
-    if (typeof rawBilled === 'number' && Number.isFinite(rawBilled)) {
-      billedPrompt = rawBilled
-      delete usage[BILLED_PROMPT_TOKENS_FIELD]
-    }
-  }
-  const rawCredit = usage?.credit ?? usage?.credits
-  const credit = typeof rawCredit === 'number' && Number.isFinite(rawCredit) ? rawCredit : undefined
-  const promptVal =
-    billedPrompt ??
-    (typeof usage?.prompt_tokens === 'number'
-      ? usage.prompt_tokens
-      : typeof usage?.input_tokens === 'number'
-        ? usage.input_tokens
-        : 0)
-  const completionVal =
-    typeof usage?.completion_tokens === 'number'
-      ? usage.completion_tokens
-      : typeof usage?.output_tokens === 'number'
-        ? usage.output_tokens
-        : 0
-  hooks.onFinish?.(
-    usage === undefined ? undefined : { input: promptVal, output: completionVal },
-    credit,
-  )
+  finishUsage(usage, hooks.onFinish)
+  if (usage && typeof usage === 'object') stripBillingFields(usage)
   return new Response(JSON.stringify(completion), {
     status: 200,
     headers: { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' },

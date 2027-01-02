@@ -47,6 +47,8 @@ export interface UsageRecord {
   model: string
   /** 输入 token。 */
   input: number
+  /** 输入中已确认的缓存读取。旧记录缺省，不能额外加进总量。 */
+  cached?: number
   /** 输出 token。 */
   output: number
   /** 是否成功。 */
@@ -72,6 +74,7 @@ export const USAGE_DAYS_KEPT = 90
 export interface UsageDim {
   count: number
   input: number
+  cached?: number
   output: number
   failed: number
 }
@@ -167,11 +170,23 @@ function dayOf(state: UsageState, day: string): UsageDay {
   return fresh
 }
 
+/** 逐项校验再累计。非法计数不能抵消其他请求，零与未上报仍可区分。 */
+export function validTokenCount(value: unknown): number | undefined {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : undefined
+}
+
+/** 只有明确属于输入的缓存读取才享受折扣，异常值不能把整笔输入变成缓存命中。 */
+export function validCachedTokens(cached: unknown, input: number): number {
+  const count = validTokenCount(cached)
+  return count !== undefined && count <= input ? count : 0
+}
+
 /** 累加一个维度小计（就地改）。 */
 function addDim(map: Record<string, UsageDim>, key: string, r: UsageRecord): void {
   const d = map[key] ?? { count: 0, input: 0, output: 0, failed: 0 }
   d.count += 1
   d.input += r.input
+  if (r.cached !== undefined) d.cached = (d.cached ?? 0) + r.cached
   d.output += r.output
   if (!r.ok) d.failed += 1
   map[key] = d
@@ -202,6 +217,13 @@ export function pruneUsageDays(state: UsageState, now: number): number {
  * 而用户看到的是「概览说 300 笔、明细只列 12 条」这种自相矛盾的界面。
  */
 export function recordUsageInto(state: UsageState, r: UsageRecord, now: number = r.at): void {
+  // 旧明细回放也从这里进入，环、日、小时、模型和账号必须共用同一组有效计数。
+  const input = validTokenCount(r.input) ?? 0
+  const output = validTokenCount(r.output) ?? 0
+  const cached = validCachedTokens(r.cached, input)
+  if (input !== r.input || output !== r.output || (r.cached !== undefined && cached !== r.cached)) {
+    r = { ...r, input, output, cached }
+  }
   // ① 明细环
   state.ring.push(r)
   if (state.ring.length > USAGE_RING_SIZE) {
@@ -258,9 +280,9 @@ export interface UsageSummary {
   /** 平均耗时（毫秒）。 */
   avgMs: number
   /** 按模型聚合（降序）。 */
-  byModel: Array<{ model: string; count: number; input: number; output: number; failed: number }>
+  byModel: Array<UsageDim & { model: string }>
   /** 按账号聚合（降序）。 */
-  byAccount: Array<{ uid: string; count: number; input: number; output: number; failed: number }>
+  byAccount: Array<UsageDim & { uid: string }>
   /** 按小时聚合（**仅「今日」窗口有意义**；更长窗口请看 `byDay`）。 */
   byHour: Array<{ hour: string; count: number; failed: number; input: number; output: number }>
   /** 按天趋势（新在前），用于画柱状图。 */
@@ -355,11 +377,13 @@ export function summarizeUsageState(
     for (const [k, v] of Object.entries(b.byModel)) {
       const cur = byModel[k] ?? { count: 0, input: 0, output: 0, failed: 0 }
       cur.count += v.count; cur.input += v.input; cur.output += v.output; cur.failed += v.failed
+      if (v.cached !== undefined) cur.cached = (cur.cached ?? 0) + v.cached
       byModel[k] = cur
     }
     for (const [k, v] of Object.entries(b.byAccount)) {
       const cur = byAccount[k] ?? { count: 0, input: 0, output: 0, failed: 0 }
       cur.count += v.count; cur.input += v.input; cur.output += v.output; cur.failed += v.failed
+      if (v.cached !== undefined) cur.cached = (cur.cached ?? 0) + v.cached
       byAccount[k] = cur
     }
     // ⚠️ 按小时只对**今日**有意义：跨天的小时标签会互相覆盖（如两个不同的

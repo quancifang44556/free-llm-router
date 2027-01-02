@@ -35,6 +35,7 @@
  * 「关键形态差异」表，逐条为实测/规范确认）。
  */
 
+import { validTokenCount } from '../store/usage.js'
 import { ProviderError } from './types.js'
 
 /** Anthropic 内容块（本文件用到的子集）。 */
@@ -741,12 +742,25 @@ export function translateAnthropicFrame(
 function collectAnthropicUsage(state: AnthropicStreamState, usage: unknown): void {
   if (typeof usage !== 'object' || usage === null) return
   const u = usage as Record<string, unknown>
-  const num = (v: unknown): number | undefined =>
-    typeof v === 'number' && Number.isFinite(v) ? v : undefined
-  state.inputTokens = num(u.input_tokens) ?? state.inputTokens
-  state.outputTokens = num(u.output_tokens) ?? state.outputTokens
-  state.cacheReadTokens = num(u.cache_read_input_tokens) ?? state.cacheReadTokens
-  state.cacheWriteTokens = num(u.cache_creation_input_tokens) ?? state.cacheWriteTokens
+  const updates = [
+    ['inputTokens', validTokenCount(u.input_tokens)],
+    ['outputTokens', validTokenCount(u.output_tokens)],
+    ['cacheReadTokens', validTokenCount(u.cache_read_input_tokens)],
+    ['cacheWriteTokens', validTokenCount(u.cache_creation_input_tokens)],
+  ] as const
+  // 先应用调低的分量，避免同帧重新分配时误判溢出。分量均非负，总量安全也保证输入小计安全。
+  let total = (state.inputTokens ?? 0) + (state.outputTokens ?? 0)
+    + (state.cacheReadTokens ?? 0) + (state.cacheWriteTokens ?? 0)
+  for (const decrease of [true, false]) {
+    for (const [key, count] of updates) {
+      const old = state[key] ?? 0
+      if (count === undefined || (count < old) !== decrease) continue
+      const next = total - old + count
+      if (!Number.isSafeInteger(next)) continue
+      state[key] = count
+      total = next
+    }
+  }
 }
 
 /**
@@ -779,7 +793,9 @@ export function finishAnthropicStream(state: AnthropicStreamState): string[] {
     state.inputTokens !== undefined || state.outputTokens !== undefined
     || state.cacheReadTokens !== undefined || state.cacheWriteTokens !== undefined
   ) {
-    const input = state.inputTokens ?? 0
+    // Chat 的输入含缓存读写。分列明细供记账区分命中，也让 Messages 能还原未命中量。
+    const { cacheReadTokens: read, cacheWriteTokens: write } = state
+    const input = (state.inputTokens ?? 0) + (read ?? 0) + (write ?? 0)
     const output = state.outputTokens ?? 0
     frames.push(
       sseFrame(JSON.stringify({
@@ -791,8 +807,11 @@ export function finishAnthropicStream(state: AnthropicStreamState): string[] {
         choices: [{ index: 0, delta: {}, finish_reason: null }],
         usage: {
           prompt_tokens: input,
+          prompt_tokens_details: read !== undefined || write !== undefined
+            ? { cached_tokens: read, cache_write_tokens: write }
+            : undefined,
           completion_tokens: output,
-          total_tokens: input + output + (state.cacheReadTokens ?? 0) + (state.cacheWriteTokens ?? 0),
+          total_tokens: input + output,
         },
       })),
     )
