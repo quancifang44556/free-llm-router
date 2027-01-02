@@ -123,6 +123,16 @@ export interface Env {
   /** 动态设备令牌硬过期秒数上限（如 `300` = 5 分钟；`0` 或未设表示不启用硬作废）。 */
   DEVICE_TOKEN_MAX_AGE_SECONDS?: string
 
+  /** 内置按账号独立设备令牌供给器（Persona Broker）配置（默认关闭，仅 Node 网关生效）。 */
+  DEVICE_TOKEN_PERSONA_BROKER?: string
+  DEVICE_TOKEN_PERSONA_REFRESH_MS?: string
+  DEVICE_TOKEN_PERSONA_PROXY?: string
+  DEVICE_TOKEN_PERSONA_UIDS?: string
+  /** 国内版严格按号隔离（默认 `true` 开启；仅对已生成专属令牌的纳管账号强制专属，尚未生成的账号在拿到前沿用原有来源不裸奔）。 */
+  DEVICE_TOKEN_STRICT_ACCOUNT?: string
+  /** 国内上游分流代理（Node 侧亦可供 Persona Broker 默认复用出口，确保 IP 一致）。 */
+  CN_UPSTREAM_PROXY?: string
+
   /** 自带更新（Self-Update）运行时控制与可选签名验签（见 `gateway/self-update.ts`）。 */
   SELF_UPDATE_ENABLED?: string
   SELF_UPDATE_MODE?: string
@@ -422,4 +432,35 @@ export function parseDeviceTokenMaxAgeSeconds(raw: string | undefined): number {
 export function resolveDeviceTokenMaxAgeSeconds(env: Pick<Env, 'DEVICE_TOKEN_MAX_AGE_SECONDS'>): number | null {
   const raw = env.DEVICE_TOKEN_MAX_AGE_SECONDS?.trim()
   return raw ? parseInteger(raw, 0, 86_400) ?? null : 0
+}
+
+/** 解析 `DEVICE_TOKEN_PERSONA_BROKER` 开关（默认 `false` 关闭）。 */
+export function resolvePersonaBrokerEnabled(env: Pick<Env, 'DEVICE_TOKEN_PERSONA_BROKER'>): boolean {
+  return parseEnabled(env.DEVICE_TOKEN_PERSONA_BROKER, false)
+}
+
+/** 解析 `DEVICE_TOKEN_STRICT_ACCOUNT` 严格按号隔离开关（默认 `true` 开启）。 */
+export function resolveStrictAccountIsolation(env: Pick<Env, 'DEVICE_TOKEN_STRICT_ACCOUNT'>): boolean {
+  return parseEnabled(env.DEVICE_TOKEN_STRICT_ACCOUNT, true)
+}
+
+/** 解析 `DEVICE_TOKEN_PERSONA_REFRESH_MS` 刷新周期（默认 180000ms，合法范围 30000..3600000ms）。 */
+export function resolvePersonaRefreshMs(env: Pick<Env, 'DEVICE_TOKEN_PERSONA_REFRESH_MS'>): number {
+  return parseInteger(env.DEVICE_TOKEN_PERSONA_REFRESH_MS, 30_000, 3_600_000) ?? 180_000
+}
+
+/** 解析 `DEVICE_TOKEN_PERSONA_UIDS` 逗号/空白分隔的账号白名单。 */
+export function parsePersonaUidList(raw: string | readonly string[] | undefined): string[] {
+  if (raw === undefined) return []
+  const items = typeof raw === 'string' ? raw.split(/[\s,;]+/) : raw
+  const seen = new Set<string>()
+  const out: string[] = []
+  for (const item of items) {
+    if (typeof item !== 'string') continue
+    const clean = item.trim().replace(/^(?:work)?buddy:/, '')
+    if (!clean || seen.has(clean)) continue
+    seen.add(clean)
+    out.push(clean)
+  }
+  return out
 }

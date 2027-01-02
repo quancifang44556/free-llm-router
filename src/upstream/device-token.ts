@@ -36,12 +36,27 @@ export const DEVICE_TOKEN_STALE_MS = 15 * 60 * 1000
 /** 令牌来源标签。 */
 export type DeviceTokenSource =
   | 'account_push'
+  | 'persona'
   | 'file'
   | 'push'
   | 'auto'
   | 'credential'
   | 'static'
   | 'none'
+
+/** Node 侧 Persona Broker 脱敏运行摘要（纯 Web Standard 接口，不含完整 K28/token）。 */
+export interface DeviceTokenPersonaSummary {
+  enabled: boolean
+  readyCount: number
+  managedCount: number
+  strictAccountIsolation: boolean
+  refreshIntervalMs?: number
+  tokenPrefix?: string
+  tokenLen?: number
+  updatedAt?: number
+  issuedAt?: number
+  stale?: boolean
+}
 
 /** Node 侧文件热读钩子返回结构。 */
 export interface DeviceTokenFileReadResult {
@@ -50,6 +65,8 @@ export interface DeviceTokenFileReadResult {
   stale?: boolean
   error?: string
   configured?: boolean
+  /** 标识本次读取是否来自按号目录（`<bareUid>.txt`），而非共享单文件。 */
+  perAccount?: boolean
 }
 
 /** 文件热读钩子函数签名（由 `src/server/device-token-node.ts` 注册）。 */
@@ -115,6 +132,8 @@ interface DeviceTokenState {
   staticToken: string
   intlEnabled: boolean
   maxAgeSeconds: number | null
+  strictAccountIsolation: boolean
+  managedAccountUids: Set<string>
   globalPushed: PushedEntry | undefined
   accountPushed: Map<string, PushedEntry>
   file?: {
@@ -123,16 +142,20 @@ interface DeviceTokenState {
   }
   autoController: DeviceTokenAutoController | undefined
   hostInfoProvider: (() => DeviceTokenHostInfo) | undefined
+  personaSummaryProvider: (() => DeviceTokenPersonaSummary | undefined) | undefined
 }
 
 const state: DeviceTokenState = {
   staticToken: '',
   intlEnabled: false,
   maxAgeSeconds: 0,
+  strictAccountIsolation: false,
+  managedAccountUids: new Set(),
   globalPushed: undefined,
   accountPushed: new Map(),
   autoController: undefined,
   hostInfoProvider: undefined,
+  personaSummaryProvider: undefined,
 }
 
 /** 归一化账号 uid（兼容国内版两种历史存储前缀）。 */
@@ -272,6 +295,36 @@ export function configureDeviceTokenEnv(cfg: {
   }
 }
 
+/**
+ * 配置国内版「严格按号隔离」模式与纳管账号集合。
+ * 开启后，凡属纳管集合（或存在按号推送记录）的国内账号，若缺少专属有效令牌或已过期，
+ * 宁可返回 `undefined` 不带头，也绝不回落到全局推送、共享单文件、凭据自带或静态兜底。
+ * 国际版（`global`）完全不受影响。
+ */
+export function configureStrictAccountIsolation(cfg: {
+  enabled?: boolean
+  managedUids?: Iterable<string>
+}): void {
+  if (cfg.enabled !== undefined) {
+    state.strictAccountIsolation = Boolean(cfg.enabled)
+  }
+  if (cfg.managedUids !== undefined) {
+    state.managedAccountUids.clear()
+    for (const raw of cfg.managedUids) {
+      const bare = normalizeBuddyUid(raw)
+      if (bare) state.managedAccountUids.add(bare)
+    }
+  }
+}
+
+/** 读取当前严格按号隔离状态（脱敏，不含 uid 列表）。 */
+export function getStrictAccountIsolationState(): { enabled: boolean; managedCount: number } {
+  return {
+    enabled: state.strictAccountIsolation,
+    managedCount: state.managedAccountUids.size,
+  }
+}
+
 /** 注册或卸载 Node 侧文件热读钩子。 */
 export function registerDeviceTokenFileReader(reader: DeviceTokenFileReader | undefined): void {
   // 只在 Node 注册时绑定校验与诊断，Workers 不需要打包本机文件和 SDK 的错误分类。
@@ -295,6 +348,27 @@ export function registerDeviceTokenAutoController(ctrl: DeviceTokenAutoControlle
 /** 注册或卸载 Node 侧宿主机运行环境快照钩子。 */
 export function registerDeviceTokenHostInfo(provider: (() => DeviceTokenHostInfo) | undefined): void {
   state.hostInfoProvider = provider
+}
+
+/** 注册或卸载 Node 侧 Persona Broker 脱敏状态摘要钩子。 */
+export function registerDeviceTokenPersonaSummary(
+  provider: (() => DeviceTokenPersonaSummary | undefined) | undefined,
+): void {
+  state.personaSummaryProvider = provider
+}
+
+/** 仅清除指定账号**已过期**的内存推送占位（绝不覆盖有效未过期的手动推送）。 */
+export function clearExpiredAccountPushed(uid: string, now = Date.now()): boolean {
+  const bareUid = normalizeBuddyUid(uid)
+  if (!bareUid) return false
+  const entry = state.accountPushed.get(bareUid)
+  if (!entry) return false
+  expire(entry, now)
+  if (entry.token === undefined) {
+    state.accountPushed.delete(bareUid)
+    return true
+  }
+  return false
 }
 
 /** 写入内存推送令牌（支持全局或按号，校验 64 KiB 可见 ASCII 与 TTL 范围）。 */
@@ -414,18 +488,47 @@ function inspectFile(reader: DeviceTokenFileReader, now: number, uid?: string) {
   else if (state.maxAgeSeconds === null) problem = '有效期配置无效'
   else if (expired) problem = '文件令牌已过期'
   else if (unverifiable) problem = '无法确认文件令牌有效期'
-  return { token, updatedAt, metadata, expiresAt, expired, unverifiable, problem }
+  return { token, updatedAt, metadata, expiresAt, expired, unverifiable, problem, perAccount: file?.perAccount === true }
 }
 
-/** 先按优先级选来源，再检查可用性。过期记录只阻止向低优先级回退。 */
+/** 先按优先级选来源，再检查可用性。过期记录只阻止向低优先级回退（但允许同账号有效按号专属文件接管）。 */
 function selectDynamicSource(now: number, uid?: string, local = true) {
   const { active, latest } = pruneExpired(now)
   const bareUid = normalizeBuddyUid(uid)
   const account = local ? state.accountPushed.get(bareUid) : undefined
-  const file = account ? undefined : state.file?.read(now, bareUid || undefined)
-  const useFile = Boolean(file?.token || file?.expired || file?.unverifiable)
-  const pushed = account ?? (useFile ? undefined : state.globalPushed)
-  return { byAccount: !!account, file, useFile, pushed, active, latest, allowStatic: !local || !bareUid || !active }
+  const strictManaged =
+    local &&
+    state.strictAccountIsolation &&
+    bareUid !== '' &&
+    (state.managedAccountUids.has(bareUid) || state.accountPushed.has(bareUid))
+  const expiredAccount = Boolean(account && !account.token)
+  const rawFile = !account || expiredAccount ? state.file?.read(now, bareUid || undefined) : undefined
+  // 若按号内存推送已过期，但同账号专属文件（perAccount=true）有效未过期，则平滑由同账号文件接管（绝不回落全局）
+  const adoptPerAccountFile = Boolean(
+    expiredAccount &&
+      rawFile?.perAccount &&
+      rawFile.token &&
+      !rawFile.expired &&
+      !rawFile.unverifiable,
+  )
+  const effectiveByAccount = Boolean(account && !adoptPerAccountFile)
+  const file = effectiveByAccount ? undefined : rawFile
+  const useFile = adoptPerAccountFile
+    ? true
+    : strictManaged
+      ? Boolean(file?.perAccount && (file.token || file.expired || file.unverifiable))
+      : Boolean(file?.token || file?.expired || file?.unverifiable)
+  const pushed = effectiveByAccount ? account : (strictManaged || useFile ? undefined : state.globalPushed)
+  return {
+    byAccount: effectiveByAccount,
+    strictManaged,
+    file,
+    useFile,
+    pushed,
+    active,
+    latest,
+    allowStatic: !strictManaged && (!local || !bareUid || !active),
+  }
 }
 
 /** 按 5 层优先级与域隔离闸门解析出站 `X-Device-Token`。 */
@@ -440,13 +543,16 @@ export function resolveDeviceToken(opts: {
     return undefined
   }
   const now = opts.now ?? Date.now()
-  const { byAccount, file, useFile, pushed, allowStatic } = selectDynamicSource(now, opts.uid, local)
+  const { byAccount, strictManaged, file, useFile, pushed, allowStatic } = selectDynamicSource(now, opts.uid, local)
 
   // 1) 仅命中本账号的推送记录时覆盖其他来源，包括已失效的占位。
   if (byAccount) return pushed?.token
 
-  // 2) 文件热读钩子（单文件或按号目录）
+  // 2) 文件热读钩子（严格模式下仅采纳 perAccount=true 的按号目录文件）
   if (useFile && file) return file.unverifiable || file.expired ? undefined : file.token
+
+  // 严格按号隔离：纳管账号缺失或无有效专属按号令牌时直接不带头，绝不回落全局/共享/凭据/静态。
+  if (strictManaged) return undefined
 
   // 3) 全局内存推送（含内置自动供给器写入）
   if (pushed) return pushed.token
@@ -466,7 +572,7 @@ export interface DeviceTokenStatus extends DeviceTokenMetadata {
   stale: boolean
   expired: boolean
   maxAgeSeconds: number | null
-  mode: 'account_push' | 'file' | 'auto' | 'push' | 'static' | 'none'
+  mode: 'account_push' | 'persona' | 'file' | 'auto' | 'push' | 'static' | 'none'
   source: DeviceTokenSource
   tokenPrefix: string
   tokenLen: number
@@ -478,6 +584,13 @@ export interface DeviceTokenStatus extends DeviceTokenMetadata {
   fileError: string
   auto: DeviceTokenAutoStatus
   host: DeviceTokenHostInfo
+  persona?: {
+    enabled: boolean
+    readyCount: number
+    managedCount: number
+    strictAccountIsolation: boolean
+    refreshIntervalMs: number
+  }
 }
 
 /** 获取当前设备令牌脱敏状态快照。 */
@@ -493,6 +606,49 @@ export function getDeviceTokenStatus(now = Date.now(), uid?: string): DeviceToke
         nextAttemptAt: 0,
         lastError: '',
       }
+  const personaSummary = state.personaSummaryProvider?.()
+  const personaField = personaSummary?.enabled
+    ? {
+        enabled: true,
+        readyCount: personaSummary.readyCount,
+        managedCount: personaSummary.managedCount,
+        strictAccountIsolation: personaSummary.strictAccountIsolation,
+        refreshIntervalMs: personaSummary.refreshIntervalMs ?? 180_000,
+      }
+    : undefined
+
+  // 纯 Persona 模式且未指定 uid：屏蔽目录模式空 uid 找 default.txt 产生的假阳性错误，如实汇总按号就绪状态
+  if (!uid && personaSummary?.enabled && personaSummary.readyCount > 0) {
+    const updatedAt = personaSummary.updatedAt ?? 0
+    const issuedAt = personaSummary.issuedAt
+    const since = ageBase(updatedAt, issuedAt)
+    const expiresAt = ageDeadline(updatedAt, issuedAt)
+    const expired = state.maxAgeSeconds === null || (expiresAt > 0 && now >= expiresAt)
+    return {
+      ready: !expired,
+      stale: Boolean(personaSummary.stale) || (since > 0 && now - since > DEVICE_TOKEN_STALE_MS),
+      expired,
+      issuedAt,
+      downgraded: false,
+      platform: undefined,
+      maxAgeSeconds: state.maxAgeSeconds,
+      mode: 'persona',
+      source: 'persona',
+      tokenPrefix: personaSummary.tokenPrefix ?? 'v3:',
+      tokenLen: personaSummary.tokenLen ?? 0,
+      updatedAt,
+      expiresAt,
+      intlEnabled: state.intlEnabled,
+      pushedAccountCount: active,
+      fileConfigured: Boolean(state.file),
+      fileError: '',
+      auto,
+      host: state.hostInfoProvider
+        ? state.hostInfoProvider()
+        : { runtime: 'workers', canAutoDetectWin: false, sdkDetected: false },
+      persona: personaField,
+    }
+  }
 
   // 没有文件或全局推送时，沿用主干的按号汇总。仅一条时展示其脱敏元数据，
   // 多条时只展示有效数，避免把某个账号的签发时间当成所有账号的状态。
@@ -506,13 +662,18 @@ export function getDeviceTokenStatus(now = Date.now(), uid?: string): DeviceToke
   const updatedAt = entry?.updatedAt ?? selectedFile?.updatedAt ?? 0
   const since = summary ? latest : ageBase(updatedAt, issuedAt)
   const expired = summary ? !active : entry ? !entry.token : selectedFile?.expired ?? false
+  const suppressPersonaEmptyDirErr =
+    !uid &&
+    Boolean(personaSummary?.enabled) &&
+    !selectedFile &&
+    (file?.problem === '无法确认文件令牌有效期' || file?.problem === '令牌文件不存在')
   return {
     ready: source !== 'none' && !expired && !selectedFile?.unverifiable,
     stale: since > 0 && now - since > DEVICE_TOKEN_STALE_MS,
     expired,
     issuedAt, downgraded, platform,
     maxAgeSeconds: state.maxAgeSeconds,
-    mode: source !== 'none' ? source : file ? 'file' : auto.enabled ? 'auto' : 'none',
+    mode: source !== 'none' ? source : personaSummary?.enabled ? 'persona' : file ? 'file' : auto.enabled ? 'auto' : 'none',
     source,
     tokenPrefix: entry?.tokenPrefix ?? redactDeviceTokenPrefix(token),
     tokenLen: entry?.tokenLen ?? token.length,
@@ -521,11 +682,12 @@ export function getDeviceTokenStatus(now = Date.now(), uid?: string): DeviceToke
     intlEnabled: state.intlEnabled,
     pushedAccountCount: active,
     fileConfigured: Boolean(state.file),
-    fileError: file?.problem ?? '',
+    fileError: suppressPersonaEmptyDirErr ? '' : (file?.problem ?? ''),
     auto,
     host: state.hostInfoProvider
       ? state.hostInfoProvider()
       : { runtime: 'workers', canAutoDetectWin: false, sdkDetected: false },
+    ...(personaField ? { persona: personaField } : {}),
   }
 }
 
@@ -548,9 +710,12 @@ export function resetDeviceTokenStateForTests(): void {
   state.maxAgeSeconds = 0
   state.staticToken = ''
   state.intlEnabled = false
+  state.strictAccountIsolation = false
+  state.managedAccountUids.clear()
   state.globalPushed = undefined
   state.accountPushed.clear()
   state.file = undefined
   state.autoController = undefined
   state.hostInfoProvider = undefined
+  state.personaSummaryProvider = undefined
 }

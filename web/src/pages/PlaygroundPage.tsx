@@ -1,5 +1,6 @@
 import {
   AlertCircle,
+  ArrowDown,
   Bot,
   Brain,
   Check,
@@ -21,7 +22,7 @@ import {
   X,
   Zap,
 } from 'lucide-react'
-import { Fragment, memo, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
+import { Fragment, memo, startTransition, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, ViewTransition, type ReactNode } from 'react'
 import { toast } from 'sonner'
 import { useCopyFeedback } from '@/lib/useCopyFeedback'
 import { PageHeader } from '@/components/layout/PageHeader'
@@ -64,8 +65,17 @@ interface ChatTurn {
   reasoning: string
   toolCalls?: ToolCallItem[]
   streaming?: boolean
+  aborted?: boolean
   error?: string
   telemetry?: Telemetry
+}
+
+interface LiveStreamStats {
+  phase: 'waiting' | 'thinking' | 'streaming'
+  ttftMs: number | null
+  elapsedMs: number
+  outTokens: number
+  tokPerSec: number | null
 }
 
 const DEFAULT_MODEL = 'aggregate/auto'
@@ -181,7 +191,7 @@ function CodeBlock({ lang, code }: { lang: string; code: string }) {
         <button
           type="button"
           onClick={() => void copy()}
-          className="text-muted-foreground hover:text-foreground inline-flex shrink-0 cursor-pointer items-center gap-1 rounded-md px-2 py-0.5 text-[11.5px] transition-all duration-150 active:scale-[0.98] hover:bg-black/[0.05] dark:hover:bg-white/[0.07]"
+          className="text-muted-foreground hover:text-foreground focus-visible:ring-ring/40 inline-flex shrink-0 cursor-pointer items-center gap-1 rounded-md px-2 py-0.5 text-[11.5px] transition-[background-color,color,transform] duration-150 outline-none active:scale-[0.98] hover:bg-black/[0.05] focus-visible:ring-[3px] dark:hover:bg-white/[0.07]"
         >
           {copied ? <Check className="size-3.5 text-[#30D158]" strokeWidth={1.75} /> : <Copy className="size-3.5" strokeWidth={1.75} />}
           <span>{copied ? '已复制' : '复制代码'}</span>
@@ -438,7 +448,7 @@ const ModelPicker = memo(function ModelPicker({
         aria-expanded={open}
         aria-label={`选择测试模型，当前为 ${value}`}
         title={value}
-        className="flex min-h-10 w-full min-w-0 cursor-pointer items-center justify-between gap-2 rounded-xl border border-black/[0.08] bg-white px-3 py-1.5 text-left text-[13px] shadow-[0_1px_2px_rgba(0,0,0,0.03)] transition-all duration-150 ease-[cubic-bezier(0.22,1,0.36,1)] hover:bg-black/[0.02] active:scale-[0.98] sm:min-h-9 sm:rounded-lg dark:border-white/[0.09] dark:bg-[#18181C] dark:shadow-[inset_0_1px_0_0_rgba(255,255,255,0.05)] dark:hover:bg-white/[0.05]"
+        className="focus-visible:ring-ring/40 flex min-h-10 w-full min-w-0 cursor-pointer items-center justify-between gap-2 rounded-xl border border-black/[0.08] bg-white px-3 py-1.5 text-left text-[13px] shadow-[0_1px_2px_rgba(0,0,0,0.03)] transition-[background-color,border-color,color,transform] duration-150 ease-[cubic-bezier(0.22,1,0.36,1)] outline-none hover:bg-black/[0.02] focus-visible:ring-[3px] active:scale-[0.98] sm:min-h-9 sm:rounded-lg dark:border-white/[0.09] dark:bg-[#18181C] dark:shadow-[inset_0_1px_0_0_rgba(255,255,255,0.05)] dark:hover:bg-white/[0.05]"
       >
         <div className="flex min-w-0 flex-1 items-center gap-2">
           <Sparkles className="size-3.5 shrink-0 text-[#0071E3] dark:text-[#409CFF]" strokeWidth={1.75} />
@@ -553,7 +563,7 @@ const ModelPicker = memo(function ModelPicker({
                           setOpen(false)
                         }}
                         className={cn(
-                          'flex w-full min-w-0 cursor-pointer items-start justify-between gap-2.5 rounded-lg px-2.5 py-2 text-left text-xs transition-all duration-150 active:scale-[0.98]',
+                          'focus-visible:ring-ring/40 flex w-full min-w-0 cursor-pointer items-start justify-between gap-2.5 rounded-lg px-2.5 py-2 text-left text-xs transition-[background-color,color,transform] duration-150 outline-none focus-visible:ring-[2px] active:scale-[0.98]',
                           active
                             ? 'bg-[#0071E3]/[0.1] font-medium text-[#0071E3] dark:bg-[#0A84FF]/[0.18] dark:text-[#409CFF]'
                             : 'hover:bg-black/[0.04] dark:hover:bg-white/[0.05]',
@@ -609,7 +619,24 @@ const ModelPicker = memo(function ModelPicker({
   )
 })
 
+function useIsDesktopLg(): boolean {
+  const [matches, setMatches] = useState(() => {
+    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return true
+    return window.matchMedia('(min-width: 1024px)').matches
+  })
+  useEffect(() => {
+    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return
+    const mql = window.matchMedia('(min-width: 1024px)')
+    const onChange = (e: MediaQueryListEvent) => setMatches(e.matches)
+    setMatches(mql.matches)
+    mql.addEventListener('change', onChange)
+    return () => mql.removeEventListener('change', onChange)
+  }, [])
+  return matches
+}
+
 export function PlaygroundPage() {
+  const isDesktopLg = useIsDesktopLg()
   const hashModel = useHashParam('model')
   const catalog = useModelCatalog()
 
@@ -631,10 +658,22 @@ export function PlaygroundPage() {
   const [turns, setTurns] = useState<ChatTurn[]>([])
   const [input, setInput] = useState('')
   const [streaming, setStreaming] = useState(false)
+  const [liveStats, setLiveStats] = useState<LiveStreamStats | null>(null)
+  const [showScrollBottom, setShowScrollBottom] = useState(false)
   const [copiedTurnId, setCopiedTurnId] = useCopyFeedback<string | null>(null, 1500)
 
   const abortRef = useRef<AbortController | null>(null)
-  const scrollEndRef = useRef<HTMLDivElement>(null)
+  /** 按 controller 记录手动中止，避免「停止后立刻重发」时新请求重置共享标志污染旧请求收尾。 */
+  const manualAbortCtrlsRef = useRef<Set<AbortController>>(new Set())
+  const scrollWrapRef = useRef<HTMLDivElement>(null)
+  const stickToBottomRef = useRef(true)
+  const liveRef = useRef<{ startedAt: number; ttftMs: number | null; content: string; reasoning: string; hasTool: boolean }>({
+    startedAt: 0,
+    ttftMs: null,
+    content: '',
+    reasoning: '',
+    hasTool: false,
+  })
 
   useEffect(() => {
     if (hashModel && hashModel.trim()) {
@@ -648,20 +687,76 @@ export function PlaygroundPage() {
     }
   }, [])
 
+  // 流式期间每 120ms 节流刷新底部实时 TTFT / tok/s 状态条，避免与正文 rAF 争夺渲染
   useEffect(() => {
-    scrollEndRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' })
-  }, [turns.length])
+    if (!streaming) return
+    const timer = window.setInterval(() => {
+      const s = liveRef.current
+      if (!s.startedAt) return
+      const elapsedMs = Math.max(1, Math.round(performance.now() - s.startedAt))
+      const outTokens = s.content || s.reasoning ? estimateTokens(s.content + s.reasoning) : 0
+      const genWindowSec = Math.max(0.05, (elapsedMs - (s.ttftMs ?? 0)) / 1000)
+      const tokPerSec =
+        outTokens > 0 && s.ttftMs !== null
+          ? outTokens / (elapsedMs > s.ttftMs + 80 ? genWindowSec : elapsedMs / 1000)
+          : null
+      const phase: LiveStreamStats['phase'] =
+        s.content || s.hasTool ? 'streaming' : s.reasoning ? 'thinking' : 'waiting'
+      setLiveStats({ phase, ttftMs: s.ttftMs, elapsedMs, outTokens, tokPerSec })
+    }, 120)
+    return () => window.clearInterval(timer)
+  }, [streaming])
 
-  const stopGeneration = () => {
-    abortRef.current?.abort()
+  const handleScroll = useCallback(() => {
+    const el = scrollWrapRef.current
+    if (!el) return
+    const distance = el.scrollHeight - el.scrollTop - el.clientHeight
+    const nearBottom = distance < 72
+    stickToBottomRef.current = nearBottom
+    setShowScrollBottom((prev) => (prev === !nearBottom ? prev : !nearBottom))
+  }, [])
+
+  const scrollToBottom = useCallback((smooth = true) => {
+    const el = scrollWrapRef.current
+    if (!el) return
+    stickToBottomRef.current = true
+    setShowScrollBottom(false)
+    el.scrollTo({ top: el.scrollHeight, behavior: smooth ? 'smooth' : 'auto' })
+  }, [])
+
+  // 在 DOM commit 后同步吸底：确保读到的是本轮 token 已渲染后的最新 scrollHeight
+  useLayoutEffect(() => {
+    if (!stickToBottomRef.current) return
+    const el = scrollWrapRef.current
+    if (el) el.scrollTop = el.scrollHeight
+  }, [turns])
+
+  const stopGeneration = (notify = false) => {
+    const cur = abortRef.current
+    const wasStreaming = Boolean(cur)
+    if (cur) manualAbortCtrlsRef.current.add(cur)
+    cur?.abort()
     abortRef.current = null
     setStreaming(false)
-    setTurns((prev) => prev.map((t) => (t.streaming ? { ...t, streaming: false } : t)))
+    setLiveStats(null)
+    setTurns((prev) => prev.map((t) => (t.streaming ? { ...t, streaming: false, aborted: wasStreaming ? true : t.aborted } : t)))
+    if (notify && wasStreaming) {
+      toast.info('已中止本次生成')
+    }
   }
 
   const clearConversation = () => {
-    stopGeneration()
+    stopGeneration(false)
     setTurns([])
+    setShowScrollBottom(false)
+  }
+
+  const resetParams = () => {
+    setSystemPrompt('')
+    setReasoningEffort('')
+    setTemperature(0.7)
+    setMaxTokensInput('')
+    toast.success('已恢复默认调试参数')
   }
 
   const sendPrompt = async (promptText: string, baseHistory?: ChatTurn[], overrideMaxTokens?: number | null) => {
@@ -689,6 +784,10 @@ export function PlaygroundPage() {
     const ctrl = new AbortController()
     abortRef.current = ctrl
     const startedAt = performance.now()
+    stickToBottomRef.current = true
+    setShowScrollBottom(false)
+    liveRef.current = { startedAt, ttftMs: null, content: '', reasoning: '', hasTool: false }
+    setLiveStats({ phase: 'waiting', ttftMs: null, elapsedMs: 0, outTokens: 0, tokPerSec: null })
     let ttftMs: number | null = null
     let accContent = ''
     let accReasoning = ''
@@ -701,12 +800,18 @@ export function PlaygroundPage() {
     const markFirstToken = () => {
       if (ttftMs === null) {
         ttftMs = Math.max(1, Math.round(performance.now() - startedAt))
+        if (abortRef.current === ctrl) liveRef.current.ttftMs = ttftMs
       }
     }
 
     const syncTurn = (patch?: Partial<ChatTurn>) => {
       const content = accContent
       const reasoning = accReasoning
+      if (abortRef.current === ctrl) {
+        liveRef.current.content = content
+        liveRef.current.reasoning = reasoning
+        liveRef.current.hasTool = accToolCalls.length > 0
+      }
       const toolCallsSnapshot = accToolCalls.length > 0 ? accToolCalls.map((tc) => ({ ...tc })) : undefined
       setTurns((prev) =>
         prev.map((t) =>
@@ -1061,6 +1166,7 @@ export function PlaygroundPage() {
         const est = estimateTokens(accContent + accReasoning)
         syncTurn({
           streaming: false,
+          aborted: manualAbortCtrlsRef.current.has(ctrl),
           telemetry:
             accContent || accReasoning || accToolCalls.length > 0
               ? {
@@ -1086,9 +1192,11 @@ export function PlaygroundPage() {
     } finally {
       if (frame !== null) cancelAnimationFrame(frame)
       reader?.releaseLock()
+      manualAbortCtrlsRef.current.delete(ctrl)
       if (abortRef.current === ctrl) {
         abortRef.current = null
         setStreaming(false)
+        setLiveStats(null)
       }
     }
   }
@@ -1131,6 +1239,90 @@ export function PlaygroundPage() {
       : [...BASE_EFFORT_OPTIONS]
   }, [selectedModelMeta])
   const hasCustomParams = Boolean(systemPrompt.trim() || reasoningEffort || temperature !== 0.7 || parsedMaxTokens !== null)
+  const latestAssistantTurn = useMemo(() => {
+    for (let i = turns.length - 1; i >= 0; i--) {
+      if (turns[i]?.role === 'assistant') return turns[i]
+    }
+    return undefined
+  }, [turns])
+  const lastTelemetry = !streaming ? latestAssistantTurn?.telemetry : undefined
+  const activeStatusBar = streaming ? liveStats : null
+  const paramsFields = (
+    <div className="space-y-4">
+      <div className="min-w-0">
+        <Label htmlFor="pg-sys" hint="可选">
+          System Prompt
+        </Label>
+        <textarea
+          id="pg-sys"
+          rows={3}
+          value={systemPrompt}
+          onChange={(e) => setSystemPrompt(e.target.value)}
+          placeholder="例如：你是一位严谨的资深系统架构师，回答简洁清晰…"
+          className="border-input bg-card placeholder:text-muted-foreground/70 focus-visible:border-ring focus-visible:ring-ring/30 w-full min-w-0 resize-y rounded-md border px-3 py-2 text-base leading-relaxed shadow-xs outline-none transition-[border-color,box-shadow] focus-visible:ring-[3px] sm:text-[13px]"
+        />
+      </div>
+
+      <div className="min-w-0">
+        <Label
+          hint={
+            selectedModelMeta?.reasoning_efforts?.length
+              ? `支持 ${selectedModelMeta.reasoning_efforts.join('/')}`
+              : 'reasoning_effort'
+          }
+        >
+          思考档位 (Effort)
+        </Label>
+        <Segmented<string>
+          value={reasoningEffort}
+          onChange={setReasoningEffort}
+          options={effortOptions}
+          className={cn(
+            'h-auto w-full min-w-0 grid gap-0.5 [&_button]:w-full [&_button]:justify-center [&_button]:px-2',
+            effortOptions.length > 6 ? 'grid-cols-4' : 'grid-cols-3',
+          )}
+        />
+      </div>
+
+      <div className="min-w-0">
+        <Label htmlFor="pg-temp">
+          Temperature
+        </Label>
+        <div className="flex h-9 items-center gap-2.5 px-0.5">
+          <input
+            id="pg-temp"
+            type="range"
+            min={0}
+            max={1.5}
+            step={0.1}
+            value={temperature}
+            onChange={(e) => setTemperature(Number(e.target.value))}
+            className="h-1.5 min-w-0 flex-1 cursor-pointer accent-[#0071E3] dark:accent-[#0A84FF]"
+          />
+          <span className="w-7 shrink-0 text-right font-sans text-xs font-medium tabular-nums">
+            {temperature.toFixed(1)}
+          </span>
+        </div>
+      </div>
+
+      <div className="min-w-0">
+        <Label htmlFor="pg-max" hint={parsedMaxTokens ? fmtInt(parsedMaxTokens) : '自动'}>
+          Max Tokens
+        </Label>
+        <Input
+          id="pg-max"
+          type="number"
+          min={64}
+          max={131072}
+          step={256}
+          value={maxTokensInput}
+          onChange={(e) => setMaxTokensInput(e.target.value)}
+          placeholder="自动 (不限)"
+          className="px-2.5 font-sans text-base tabular-nums sm:text-[13px]"
+        />
+      </div>
+    </div>
+  )
 
   return (
     <div className="flex min-w-0 flex-col">
@@ -1155,9 +1347,9 @@ export function PlaygroundPage() {
         }
       />
 
-      <Card className="flex min-h-[calc(100dvh-11.5rem)] min-w-0 flex-col overflow-hidden sm:min-h-[calc(100dvh-13.5rem)]">
+      <Card className="flex h-[calc(100dvh-11.5rem)] min-h-[480px] min-w-0 flex-col overflow-hidden sm:h-[calc(100dvh-13.5rem)] sm:min-h-[560px]">
         {/* 一体化响应式工具栏：移动端 (<640px) 模型选择器独占首行完整展示，协议与参数控件紧凑排在次行；桌面端宽幅单行自适应 */}
-        <div className="border-b border-black/[0.06] bg-black/[0.015] px-3 py-2.5 sm:px-5 sm:py-3 dark:border-white/[0.07] dark:bg-white/[0.02]">
+        <div className="shrink-0 border-b border-black/[0.06] bg-black/[0.015] px-3 py-2.5 sm:px-5 sm:py-3 dark:border-white/[0.07] dark:bg-white/[0.02]">
           <div className="flex min-w-0 flex-col gap-2 sm:flex-row sm:flex-wrap sm:items-center sm:gap-2.5">
             <ModelPicker value={model} onChange={setModel} models={allCatalogModels} />
 
@@ -1190,7 +1382,7 @@ export function PlaygroundPage() {
                 <Button
                   variant={advancedOpen ? 'secondary' : 'outline'}
                   size="sm"
-                  onClick={() => setAdvancedOpen((v) => !v)}
+                  onClick={() => startTransition(() => setAdvancedOpen((v) => !v))}
                   aria-expanded={advancedOpen}
                   className="gap-1.5 px-2.5 sm:px-3"
                 >
@@ -1221,342 +1413,445 @@ export function PlaygroundPage() {
             </div>
           </div>
 
-          {advancedOpen && (
-            <div className="mt-3 grid min-w-0 grid-cols-1 gap-3 border-t border-black/[0.06] pt-3 sm:grid-cols-12 dark:border-white/[0.07]">
-              <div className="min-w-0 sm:col-span-12 xl:col-span-5">
-                <Label htmlFor="pg-sys" hint="可选，作为 system 指令下发">
-                  System Prompt
-                </Label>
-                <Input
-                  id="pg-sys"
-                  value={systemPrompt}
-                  onChange={(e) => setSystemPrompt(e.target.value)}
-                  placeholder="例如：你是一位严谨的资深系统架构师，回答简洁清晰…"
-                  className="text-base sm:text-[13px]"
-                />
-              </div>
-
-              <div className="min-w-0 sm:col-span-7 xl:col-span-4">
-                <Label
-                  hint={
-                    selectedModelMeta?.reasoning_efforts?.length
-                      ? `支持 ${selectedModelMeta.reasoning_efforts.join('/')}`
-                      : '按需下发 reasoning_effort'
-                  }
-                >
-                  思考档位 (Effort)
-                </Label>
-                <Segmented<string>
-                  value={reasoningEffort}
-                  onChange={setReasoningEffort}
-                  className="h-auto w-full min-w-0 flex-wrap gap-0.5 sm:w-auto [&_button]:flex-1 [&_button]:justify-center [&_button]:px-2 sm:[&_button]:flex-initial sm:[&_button]:px-2.5"
-                  options={effortOptions}
-                />
-              </div>
-
-              <div className="grid min-w-0 grid-cols-2 gap-2.5 sm:col-span-5 xl:col-span-3">
-                <div className="min-w-0">
-                  <Label htmlFor="pg-temp" hint={`${temperature.toFixed(1)}`}>
-                    Temperature
-                  </Label>
-                  <div className="flex h-9 items-center gap-2 px-1">
-                    <input
-                      id="pg-temp"
-                      type="range"
-                      min={0}
-                      max={1.5}
-                      step={0.1}
-                      value={temperature}
-                      onChange={(e) => setTemperature(Number(e.target.value))}
-                      className="h-1.5 min-w-0 flex-1 cursor-pointer accent-[#0071E3] dark:accent-[#0A84FF]"
-                    />
-                    <span className="w-6 shrink-0 text-right font-sans text-xs font-medium tabular-nums">
-                      {temperature.toFixed(1)}
-                    </span>
-                  </div>
+          {/* 移动端与窄平板（< lg）：顶部平滑折叠参数栏（互斥渲染防止重复 DOM id） */}
+          {advancedOpen && !isDesktopLg && (
+            <ViewTransition enter="vt-panel" exit="vt-panel" default="none">
+              <div className="mt-3 max-h-[42dvh] shrink-0 overflow-y-auto border-t border-black/[0.06] pt-3 dark:border-white/[0.07]">
+                <div className="mb-3 flex items-center justify-between gap-2">
+                  <span className="text-xs font-medium text-foreground">调试参数</span>
+                  {hasCustomParams && (
+                    <button
+                      type="button"
+                      onClick={resetParams}
+                      className="text-muted-foreground hover:text-foreground focus-visible:ring-ring/40 cursor-pointer rounded px-1.5 py-0.5 text-[11.5px] outline-none focus-visible:ring-[2px]"
+                    >
+                      恢复默认
+                    </button>
+                  )}
                 </div>
-                <div className="min-w-0">
-                  <Label htmlFor="pg-max" hint={parsedMaxTokens ? fmtInt(parsedMaxTokens) : '自动'}>
-                    Max Tokens
-                  </Label>
-                  <Input
-                    id="pg-max"
-                    type="number"
-                    min={64}
-                    max={131072}
-                    step={256}
-                    value={maxTokensInput}
-                    onChange={(e) => setMaxTokensInput(e.target.value)}
-                    placeholder="自动 (不限)"
-                    className="px-2.5 font-sans text-base tabular-nums sm:text-[13px]"
-                  />
-                </div>
+                {paramsFields}
               </div>
-            </div>
+            </ViewTransition>
           )}
         </div>
 
-        {/* 消息流工作区（严禁任何子项产生横向溢出） */}
-        <div className="min-h-[280px] min-w-0 flex-1 overflow-y-auto px-3 py-4 sm:min-h-[320px] sm:px-6 sm:py-5">
-          {turns.length === 0 ? (
-            <div className="mx-auto flex h-full max-w-xl min-w-0 flex-col items-center justify-center py-8 text-center sm:py-10">
-              <div className="mb-4 flex size-12 items-center justify-center rounded-2xl border border-black/[0.06] bg-[#0071E3]/[0.08] text-[#0071E3] dark:border-white/[0.08] dark:bg-[#0A84FF]/[0.15] dark:text-[#409CFF]">
-                <MessagesSquare className="size-4" strokeWidth={1.75} />
-              </div>
-              <h2 className="text-[16px] font-semibold tracking-[-0.01em]">开始流式对话实测</h2>
-              <p className="text-muted-foreground mt-1.5 max-w-md min-w-0 px-1 text-[13px] leading-relaxed break-words">
-                当前选用 <span className="text-foreground font-mono text-[12.5px] font-medium break-words [overflow-wrap:anywhere]">{model}</span>，通过{' '}
-                <span className="text-foreground font-medium">{protocol === 'openai' ? 'OpenAI Chat' : 'Anthropic Messages'}</span> 协议验证路由选号、思考链路与流式吞吐。
-              </p>
+        {/* 主体双栏工作区：左侧流式对话 + 桌面端右侧独立参数侧栏 */}
+        <div className="flex min-h-0 min-w-0 flex-1">
+          <div className="flex min-h-0 min-w-0 flex-1 flex-col">
+            <div className="relative flex min-h-0 min-w-0 flex-1 flex-col">
+            {/* 消息流工作区（严禁任何子项产生横向溢出） */}
+            <div
+              ref={scrollWrapRef}
+              onScroll={handleScroll}
+              className="min-h-0 min-w-0 flex-1 overflow-y-auto overscroll-contain px-3 py-4 sm:px-6 sm:py-5"
+            >
+              {turns.length === 0 ? (
+                <div className="mx-auto flex h-full max-w-xl min-w-0 flex-col items-center justify-center py-8 text-center sm:py-10">
+                  <div className="mb-4 flex size-12 items-center justify-center rounded-2xl border border-black/[0.06] bg-[#0071E3]/[0.08] text-[#0071E3] dark:border-white/[0.08] dark:bg-[#0A84FF]/[0.15] dark:text-[#409CFF]">
+                    <MessagesSquare className="size-5" strokeWidth={1.75} />
+                  </div>
+                  <h2 className="text-[16px] font-semibold tracking-[-0.01em]">开始流式对话实测</h2>
+                  <p className="text-muted-foreground mt-1.5 max-w-md min-w-0 px-1 text-[13px] leading-relaxed break-words">
+                    当前选用 <span className="text-foreground font-mono text-[12.5px] font-medium break-words [overflow-wrap:anywhere]">{model}</span>，通过{' '}
+                    <span className="text-foreground font-medium">{protocol === 'openai' ? 'OpenAI Chat' : 'Anthropic Messages'}</span> 协议验证路由选号、思考链路与流式吞吐。
+                  </p>
 
-              <div className="mt-6 grid w-full min-w-0 gap-2 sm:grid-cols-3">
-                {QUICK_PROMPTS.map((qp) => (
-                  <button
-                    key={qp.label}
-                    type="button"
-                    onClick={() => void sendPrompt(qp.text)}
-                    className="group flex min-w-0 cursor-pointer flex-col items-start rounded-xl border border-black/[0.06] bg-black/[0.02] p-3 text-left transition-all duration-150 ease-[cubic-bezier(0.22,1,0.36,1)] hover:border-[#0071E3]/35 hover:bg-white active:scale-[0.98] dark:border-white/[0.07] dark:bg-white/[0.03] dark:hover:border-[#0A84FF]/40 dark:hover:bg-white/[0.05]"
-                  >
-                    <span className="text-[12.5px] font-medium group-hover:text-[#0071E3] dark:group-hover:text-[#409CFF]">{qp.label}</span>
-                    <span className="text-muted-foreground mt-1 line-clamp-2 text-[11.5px] leading-snug">{qp.text}</span>
-                  </button>
-                ))}
-              </div>
-            </div>
-          ) : (
-            <div className="mx-auto max-w-3xl min-w-0 space-y-5">
-              {turns.map((turn, idx) => {
-                if (turn.role === 'user') {
-                  return (
-                    <div key={turn.id} className="flex min-w-0 justify-end gap-2.5">
-                      <div className="max-w-[90%] min-w-0 overflow-hidden rounded-2xl rounded-tr-md bg-[#0071E3] px-3.5 py-2.5 text-[13.5px] leading-relaxed whitespace-pre-wrap break-words [overflow-wrap:anywhere] text-white shadow-[0_1px_2px_rgba(0,113,227,0.2)] sm:max-w-[78%] sm:px-4 dark:bg-[#0A84FF]">
-                        {turn.content}
-                      </div>
-                      <div className="hidden size-7 shrink-0 items-center justify-center rounded-full border border-black/[0.07] bg-black/[0.04] sm:flex dark:border-white/[0.1] dark:bg-white/[0.06]">
-                        <User className="text-muted-foreground size-3.5" strokeWidth={1.75} />
-                      </div>
-                    </div>
-                  )
-                }
-
-                const isLast = idx === turns.length - 1
-                const tel = turn.telemetry
-                const hasToolCalls = Boolean(turn.toolCalls && turn.toolCalls.length > 0)
-                const isLengthTruncated = tel?.finishReason === 'length' || tel?.finishReason === 'max_tokens'
-                const currentCap = tel?.maxTokensUsed ?? tel?.outputTokens ?? 4096
-                const nextCap = currentCap < 16384 ? 16384 : currentCap < 32768 ? 32768 : currentCap < 65536 ? 65536 : 131072
-                return (
-                  <div key={turn.id} className="flex min-w-0 items-start gap-2.5 sm:gap-3">
-                    <div className="mt-0.5 hidden size-7 shrink-0 items-center justify-center rounded-full border border-black/[0.07] bg-[#0071E3]/[0.09] text-[#0071E3] sm:flex dark:border-white/[0.1] dark:bg-[#0A84FF]/[0.16] dark:text-[#409CFF]">
-                      <Bot className="size-3.5" strokeWidth={1.75} />
-                    </div>
-
-                    <div className="max-w-full min-w-0 flex-1">
-                      <ReasoningPanel reasoning={turn.reasoning} streaming={turn.streaming} hasContent={Boolean(turn.content || hasToolCalls)} />
-
-                      {turn.error ? (
-                        <div className="max-w-full min-w-0 overflow-hidden rounded-xl border border-[#FF453A]/25 bg-[#FF453A]/[0.06] px-3.5 py-3 text-[13px] text-[#D70015] sm:px-4 dark:border-[#FF453A]/30 dark:bg-[#FF453A]/[0.1] dark:text-[#FF6961]">
-                          <div className="flex min-w-0 items-start gap-2">
-                            <AlertCircle className="mt-0.5 size-4 shrink-0" strokeWidth={1.75} />
-                            <div className="min-w-0 flex-1 break-words [overflow-wrap:anywhere]">{turn.error}</div>
+                  <div className="mt-6 grid w-full min-w-0 gap-2 sm:grid-cols-3">
+                    {QUICK_PROMPTS.map((qp) => (
+                      <button
+                        key={qp.label}
+                        type="button"
+                        onClick={() => void sendPrompt(qp.text)}
+                        className="group focus-visible:ring-ring/40 flex min-w-0 cursor-pointer flex-col items-start rounded-xl border border-black/[0.06] bg-black/[0.02] p-3 text-left transition-[border-color,background-color,transform] duration-150 ease-[cubic-bezier(0.22,1,0.36,1)] outline-none hover:border-[#0071E3]/35 hover:bg-white focus-visible:ring-[3px] active:scale-[0.98] dark:border-white/[0.07] dark:bg-white/[0.03] dark:hover:border-[#0A84FF]/40 dark:hover:bg-white/[0.05]"
+                      >
+                        <span className="text-[12.5px] font-medium group-hover:text-[#0071E3] dark:group-hover:text-[#409CFF]">{qp.label}</span>
+                        <span className="text-muted-foreground mt-1 line-clamp-2 text-[11.5px] leading-snug">{qp.text}</span>
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              ) : (
+                <div className="mx-auto max-w-3xl min-w-0 space-y-5">
+                  {turns.map((turn, idx) => {
+                    if (turn.role === 'user') {
+                      return (
+                        <div key={turn.id} className="flex min-w-0 justify-end gap-2.5">
+                          <div className="max-w-[90%] min-w-0 overflow-hidden rounded-2xl rounded-tr-md bg-[#0071E3] px-3.5 py-2.5 text-[13.5px] leading-relaxed whitespace-pre-wrap break-words [overflow-wrap:anywhere] text-white shadow-[0_1px_2px_rgba(0,113,227,0.2)] sm:max-w-[78%] sm:px-4 dark:bg-[#0A84FF]">
+                            {turn.content}
+                          </div>
+                          <div className="hidden size-7 shrink-0 items-center justify-center rounded-full border border-black/[0.07] bg-black/[0.04] sm:flex dark:border-white/[0.1] dark:bg-white/[0.06]">
+                            <User className="text-muted-foreground size-3.5" strokeWidth={1.75} />
                           </div>
                         </div>
-                      ) : turn.content || hasToolCalls ? (
-                        <div className="max-w-full min-w-0 overflow-hidden rounded-2xl rounded-tl-md border border-black/[0.06] bg-[#FAFAFC] px-3.5 py-3 sm:px-4 dark:border-white/[0.07] dark:bg-[#17171C]">
-                          {turn.content && <SafeMarkdown text={turn.content} />}
-                          {turn.toolCalls && <ToolCallsPanel calls={turn.toolCalls} />}
-                          {turn.streaming && (
-                            <span className="ml-1 inline-block h-3.5 w-1.5 animate-pulse rounded-xs bg-[#0071E3] align-middle dark:bg-[#0A84FF]" />
-                          )}
+                      )
+                    }
+
+                    const isLast = idx === turns.length - 1
+                    const tel = turn.telemetry
+                    const hasToolCalls = Boolean(turn.toolCalls && turn.toolCalls.length > 0)
+                    const isLengthTruncated = tel?.finishReason === 'length' || tel?.finishReason === 'max_tokens'
+                    const currentCap = tel?.maxTokensUsed ?? tel?.outputTokens ?? 4096
+                    const nextCap = currentCap < 16384 ? 16384 : currentCap < 32768 ? 32768 : currentCap < 65536 ? 65536 : 131072
+                    return (
+                      <div key={turn.id} className="flex min-w-0 items-start gap-2.5 sm:gap-3">
+                        <div className="mt-0.5 hidden size-7 shrink-0 items-center justify-center rounded-full border border-black/[0.07] bg-[#0071E3]/[0.09] text-[#0071E3] sm:flex dark:border-white/[0.1] dark:bg-[#0A84FF]/[0.16] dark:text-[#409CFF]">
+                          <Bot className="size-3.5" strokeWidth={1.75} />
                         </div>
-                      ) : turn.streaming ? (
-                        <div className="text-muted-foreground inline-flex max-w-full items-center gap-2 rounded-xl border border-black/[0.06] bg-[#FAFAFC] px-3.5 py-2.5 text-xs dark:border-white/[0.07] dark:bg-[#17171C]">
-                          <span className="w-1.5 h-1.5 shrink-0 animate-ping rounded-full bg-[#0071E3] dark:bg-[#0A84FF]" />
-                          <span className="truncate">正在等待上游首字响应…</span>
-                        </div>
-                      ) : turn.reasoning ? (
-                        <div className="max-w-full min-w-0 overflow-hidden rounded-xl border border-[#FF9F0A]/30 bg-[#FF9F0A]/[0.08] px-3.5 py-3 text-[13px] text-[#B25000] sm:px-4 dark:border-[#FF9F0A]/35 dark:bg-[#FF9F0A]/[0.12] dark:text-[#FFD60A]">
-                          <div className="flex min-w-0 items-start gap-2">
-                            <AlertCircle className="mt-0.5 size-4 shrink-0" strokeWidth={1.75} />
-                            <div className="min-w-0 flex-1 space-y-2 break-words [overflow-wrap:anywhere]">
-                              <div>
-                                {isLengthTruncated
-                                  ? `思考过程已耗尽本次输出上限（${fmtInt(tel?.maxTokensUsed ?? tel?.outputTokens ?? 0)} tok），未及输出正文。`
-                                  : `模型本次仅输出了思考过程，未返回可见正文（结束原因：${tel?.finishReason || '未知'}）。`}
+
+                        <div className="max-w-full min-w-0 flex-1">
+                          <ReasoningPanel reasoning={turn.reasoning} streaming={turn.streaming} hasContent={Boolean(turn.content || hasToolCalls)} />
+
+                          {turn.error ? (
+                            <div className="max-w-full min-w-0 overflow-hidden rounded-xl border border-[#FF453A]/25 bg-[#FF453A]/[0.06] px-3.5 py-3 text-[13px] text-[#D70015] sm:px-4 dark:border-[#FF453A]/30 dark:bg-[#FF453A]/[0.1] dark:text-[#FF6961]">
+                              <div className="flex min-w-0 items-start gap-2">
+                                <AlertCircle className="mt-0.5 size-4 shrink-0" strokeWidth={1.75} />
+                                <div className="min-w-0 flex-1 break-words [overflow-wrap:anywhere]">{turn.error}</div>
                               </div>
-                              {isLengthTruncated && isLast && (
-                                <div className="flex flex-wrap items-center gap-2">
-                                  <Button
+                            </div>
+                          ) : turn.content || hasToolCalls ? (
+                            <div className="max-w-full min-w-0 overflow-hidden rounded-2xl rounded-tl-md border border-black/[0.06] bg-[#FAFAFC] px-3.5 py-3 sm:px-4 dark:border-white/[0.07] dark:bg-[#17171C]">
+                              {turn.content && <SafeMarkdown text={turn.content} />}
+                              {turn.toolCalls && <ToolCallsPanel calls={turn.toolCalls} />}
+                              {turn.streaming && (
+                                <span className="ml-1 inline-block h-3.5 w-1.5 animate-pulse rounded-xs bg-[#0071E3] align-middle motion-reduce:animate-none dark:bg-[#0A84FF]" />
+                              )}
+                            </div>
+                          ) : turn.streaming ? (
+                            <div className="text-muted-foreground inline-flex max-w-full items-center gap-2 rounded-xl border border-black/[0.06] bg-[#FAFAFC] px-3.5 py-2.5 text-xs dark:border-white/[0.07] dark:bg-[#17171C]">
+                              <span className="w-1.5 h-1.5 shrink-0 animate-ping rounded-full bg-[#0071E3] motion-reduce:animate-none dark:bg-[#0A84FF]" />
+                              <span className="truncate">正在等待上游首字响应…</span>
+                            </div>
+                          ) : turn.reasoning ? (
+                            <div className="max-w-full min-w-0 overflow-hidden rounded-xl border border-[#FF9F0A]/30 bg-[#FF9F0A]/[0.08] px-3.5 py-3 text-[13px] text-[#B25000] sm:px-4 dark:border-[#FF9F0A]/35 dark:bg-[#FF9F0A]/[0.12] dark:text-[#FFD60A]">
+                              <div className="flex min-w-0 items-start gap-2">
+                                <AlertCircle className="mt-0.5 size-4 shrink-0" strokeWidth={1.75} />
+                                <div className="min-w-0 flex-1 space-y-2 break-words [overflow-wrap:anywhere]">
+                                  <div>
+                                    {isLengthTruncated
+                                      ? `思考过程已耗尽本次输出上限（${fmtInt(tel?.maxTokensUsed ?? tel?.outputTokens ?? 0)} tok），未及输出正文。`
+                                      : `模型本次仅输出了思考过程，未返回可见正文（结束原因：${tel?.finishReason || '未知'}）。`}
+                                  </div>
+                                  {isLengthTruncated && isLast && (
+                                    <div className="flex flex-wrap items-center gap-2">
+                                      <Button
+                                        type="button"
+                                        variant="outline"
+                                        size="sm"
+                                        onClick={() => {
+                                          setMaxTokensInput(String(nextCap))
+                                          retryLast(nextCap)
+                                        }}
+                                        className="border-[#FF9F0A]/40 bg-white/80 text-[#B25000] hover:bg-white dark:border-[#FF9F0A]/45 dark:bg-black/25 dark:text-[#FFD60A] dark:hover:bg-black/40"
+                                      >
+                                        提高至 {fmtInt(nextCap)} 并重试
+                                      </Button>
+                                      {protocol === 'openai' && parsedMaxTokens !== null && (
+                                        <button
+                                          type="button"
+                                          onClick={() => {
+                                            setMaxTokensInput('')
+                                            retryLast(null)
+                                          }}
+                                          className="cursor-pointer rounded-md px-2 py-1 text-xs font-medium underline-offset-2 transition-colors hover:underline"
+                                        >
+                                          设为自动并重试
+                                        </button>
+                                      )}
+                                    </div>
+                                  )}
+                                </div>
+                              </div>
+                            </div>
+                          ) : turn.aborted ? (
+                            <div className="text-muted-foreground inline-flex items-center gap-1.5 rounded-xl border border-black/[0.06] bg-black/[0.02] px-3 py-2 text-xs dark:border-white/[0.07] dark:bg-white/[0.03]">
+                              <Square className="size-3 fill-current opacity-60" strokeWidth={1.75} />
+                              <span>已在首字到达前手动中止</span>
+                            </div>
+                          ) : null}
+
+                          {/* 底部极客遥测微徽标（全 tabular-nums + flex-wrap 自然折行） */}
+                          {!turn.streaming && (tel || turn.error || turn.aborted) && (
+                            <div className="mt-2 flex min-w-0 flex-wrap items-center gap-1.5 text-[11px]">
+                              {turn.aborted && (
+                                <span className="inline-flex items-center gap-1 rounded-md border border-[#FF9F0A]/30 bg-[#FF9F0A]/[0.1] px-2 py-0.5 font-sans text-[#B25000] dark:border-[#FF9F0A]/35 dark:bg-[#FF9F0A]/[0.15] dark:text-[#FFD60A]">
+                                  <Square className="size-2.5 fill-current" strokeWidth={1.75} />
+                                  已手动中止
+                                </span>
+                              )}
+                              {tel && (
+                                <>
+                                  {tel.ttftMs !== null && (
+                                    <span className="text-muted-foreground inline-flex items-center gap-1 rounded-md border border-black/[0.06] bg-black/[0.025] px-2 py-0.5 font-sans tabular-nums dark:border-white/[0.07] dark:bg-white/[0.04]">
+                                      <Zap className="size-3.5 text-[#30D158]" strokeWidth={1.75} />
+                                      TTFT {fmtInt(tel.ttftMs)} ms
+                                    </span>
+                                  )}
+                                  <span className="text-muted-foreground inline-flex items-center gap-1 rounded-md border border-black/[0.06] bg-black/[0.025] px-2 py-0.5 font-sans tabular-nums dark:border-white/[0.07] dark:bg-white/[0.04]">
+                                    <Clock className="size-3.5" strokeWidth={1.75} />
+                                    总耗时 {(tel.totalMs / 1000).toFixed(1)}s
+                                  </span>
+                                  {tel.tokPerSec !== null && (
+                                    <span className="text-muted-foreground inline-flex items-center gap-1 rounded-md border border-black/[0.06] bg-black/[0.025] px-2 py-0.5 font-sans tabular-nums dark:border-white/[0.07] dark:bg-white/[0.04]">
+                                      <Gauge className="size-3.5 text-[#0071E3] dark:text-[#409CFF]" strokeWidth={1.75} />
+                                      {tel.tokPerSec.toFixed(1)} tok/s
+                                    </span>
+                                  )}
+                                  {tel.outputTokens !== null && (
+                                    <span className="text-muted-foreground inline-flex items-center gap-1 rounded-md border border-black/[0.06] bg-black/[0.025] px-2 py-0.5 font-sans tabular-nums dark:border-white/[0.07] dark:bg-white/[0.04]">
+                                      {tel.inputTokens !== null ? `输入 ${fmtInt(tel.inputTokens)} · ` : ''}
+                                      输出 {tel.estimatedOutput ? '~' : ''}
+                                      {fmtInt(tel.outputTokens)} tok
+                                    </span>
+                                  )}
+                                  {isLengthTruncated && (
+                                    <span className="inline-flex items-center gap-1 rounded-md border border-[#FF9F0A]/30 bg-[#FF9F0A]/[0.1] px-2 py-0.5 font-sans text-[#B25000] dark:border-[#FF9F0A]/35 dark:bg-[#FF9F0A]/[0.15] dark:text-[#FFD60A]">
+                                      <AlertCircle className="size-3.5" strokeWidth={1.75} />
+                                      已达上限截断 ({tel.finishReason})
+                                    </span>
+                                  )}
+                                  {tel.effort && (
+                                    <span className="text-muted-foreground inline-flex items-center gap-1 rounded-md border border-black/[0.06] bg-black/[0.025] px-2 py-0.5 font-mono text-[10.5px] dark:border-white/[0.07] dark:bg-white/[0.04]">
+                                      <Brain className="size-3.5 text-[#0071E3] dark:text-[#409CFF]" strokeWidth={1.75} />
+                                      {tel.effort}
+                                    </span>
+                                  )}
+                                </>
+                              )}
+
+                              <div className="ml-auto flex max-w-full min-w-0 flex-wrap items-center justify-end gap-1">
+                                {isLengthTruncated && turn.content && isLast && (
+                                  <button
                                     type="button"
-                                    variant="outline"
-                                    size="sm"
                                     onClick={() => {
                                       setMaxTokensInput(String(nextCap))
                                       retryLast(nextCap)
                                     }}
-                                    className="border-[#FF9F0A]/40 bg-white/80 text-[#B25000] hover:bg-white dark:border-[#FF9F0A]/45 dark:bg-black/25 dark:text-[#FFD60A] dark:hover:bg-black/40"
+                                    className="focus-visible:ring-ring/40 inline-flex cursor-pointer items-center gap-1 rounded-md px-2 py-1 text-[#B25000] transition-[background-color,color,transform] duration-150 outline-none hover:bg-[#FF9F0A]/[0.12] focus-visible:ring-[2px] active:scale-[0.98] dark:text-[#FFD60A] dark:hover:bg-[#FF9F0A]/[0.18]"
                                   >
-                                    提高至 {fmtInt(nextCap)} 并重试
-                                  </Button>
-                                  {protocol === 'openai' && parsedMaxTokens !== null && (
-                                    <button
-                                      type="button"
-                                      onClick={() => {
-                                        setMaxTokensInput('')
-                                        retryLast(null)
-                                      }}
-                                      className="cursor-pointer rounded-md px-2 py-1 text-xs font-medium underline-offset-2 transition-colors hover:underline"
-                                    >
-                                      设为自动并重试
-                                    </button>
-                                  )}
-                                </div>
-                              )}
-                            </div>
-                          </div>
-                        </div>
-                      ) : null}
-
-                      {/* 底部极客遥测微徽标（全 tabular-nums + flex-wrap 自然折行） */}
-                      {!turn.streaming && (tel || turn.error) && (
-                        <div className="mt-2 flex min-w-0 flex-wrap items-center gap-1.5 text-[11px]">
-                          {tel && (
-                            <>
-                              {tel.ttftMs !== null && (
-                                <span className="text-muted-foreground inline-flex items-center gap-1 rounded-md border border-black/[0.06] bg-black/[0.025] px-2 py-0.5 font-sans tabular-nums dark:border-white/[0.07] dark:bg-white/[0.04]">
-                                  <Zap className="size-3.5 text-[#30D158]" strokeWidth={1.75} />
-                                  TTFT {fmtInt(tel.ttftMs)} ms
-                                </span>
-                              )}
-                              <span className="text-muted-foreground inline-flex items-center gap-1 rounded-md border border-black/[0.06] bg-black/[0.025] px-2 py-0.5 font-sans tabular-nums dark:border-white/[0.07] dark:bg-white/[0.04]">
-                                <Clock className="size-3.5" strokeWidth={1.75} />
-                                总耗时 {(tel.totalMs / 1000).toFixed(1)}s
-                              </span>
-                              {tel.tokPerSec !== null && (
-                                <span className="text-muted-foreground inline-flex items-center gap-1 rounded-md border border-black/[0.06] bg-black/[0.025] px-2 py-0.5 font-sans tabular-nums dark:border-white/[0.07] dark:bg-white/[0.04]">
-                                  <Gauge className="size-3.5 text-[#0071E3] dark:text-[#409CFF]" strokeWidth={1.75} />
-                                  {tel.tokPerSec.toFixed(1)} tok/s
-                                </span>
-                              )}
-                              {tel.outputTokens !== null && (
-                                <span className="text-muted-foreground inline-flex items-center gap-1 rounded-md border border-black/[0.06] bg-black/[0.025] px-2 py-0.5 font-sans tabular-nums dark:border-white/[0.07] dark:bg-white/[0.04]">
-                                  {tel.inputTokens !== null ? `输入 ${fmtInt(tel.inputTokens)} · ` : ''}
-                                  输出 {tel.estimatedOutput ? '~' : ''}
-                                  {fmtInt(tel.outputTokens)} tok
-                                </span>
-                              )}
-                              {isLengthTruncated && (
-                                <span className="inline-flex items-center gap-1 rounded-md border border-[#FF9F0A]/30 bg-[#FF9F0A]/[0.1] px-2 py-0.5 font-sans text-[#B25000] dark:border-[#FF9F0A]/35 dark:bg-[#FF9F0A]/[0.15] dark:text-[#FFD60A]">
-                                  <AlertCircle className="size-3.5" strokeWidth={1.75} />
-                                  已达上限截断 ({tel.finishReason})
-                                </span>
-                              )}
-                              {tel.effort && (
-                                <span className="text-muted-foreground inline-flex items-center gap-1 rounded-md border border-black/[0.06] bg-black/[0.025] px-2 py-0.5 font-mono text-[10.5px] dark:border-white/[0.07] dark:bg-white/[0.04]">
-                                  <Brain className="size-3.5 text-[#0071E3] dark:text-[#409CFF]" strokeWidth={1.75} />
-                                  {tel.effort}
-                                </span>
-                              )}
-                            </>
-                          )}
-
-                          <div className="ml-auto flex max-w-full min-w-0 flex-wrap items-center justify-end gap-1">
-                            {isLengthTruncated && turn.content && isLast && (
-                              <button
-                                type="button"
-                                onClick={() => {
-                                  setMaxTokensInput(String(nextCap))
-                                  retryLast(nextCap)
-                                }}
-                                className="inline-flex cursor-pointer items-center gap-1 rounded-md px-2 py-1 text-[#B25000] transition-all duration-150 hover:bg-[#FF9F0A]/[0.12] active:scale-[0.98] dark:text-[#FFD60A] dark:hover:bg-[#FF9F0A]/[0.18]"
-                              >
-                                <RotateCcw className="size-3.5" strokeWidth={1.75} />
-                                <span>调高至 {fmtInt(nextCap)} 重试</span>
-                              </button>
-                            )}
-                            {turn.content && (
-                              <button
-                                type="button"
-                                onClick={() => void copyReply(turn)}
-                                className="text-muted-foreground hover:text-foreground inline-flex cursor-pointer items-center gap-1 rounded-md px-2 py-1 transition-all duration-150 active:scale-[0.98] hover:bg-black/[0.05] dark:hover:bg-white/[0.07]"
-                              >
-                                {copiedTurnId === turn.id ? (
-                                  <Check className="size-3.5 text-[#30D158]" strokeWidth={1.75} />
-                                ) : (
-                                  <Copy className="size-3.5" strokeWidth={1.75} />
+                                    <RotateCcw className="size-3.5" strokeWidth={1.75} />
+                                    <span>调高至 {fmtInt(nextCap)} 重试</span>
+                                  </button>
                                 )}
-                                <span>复制</span>
-                              </button>
-                            )}
-                            {isLast && (
-                              <button
-                                type="button"
-                                onClick={() => retryLast()}
-                                className="text-muted-foreground hover:text-foreground inline-flex cursor-pointer items-center gap-1 rounded-md px-2 py-1 transition-all duration-150 active:scale-[0.98] hover:bg-black/[0.05] dark:hover:bg-white/[0.07]"
-                              >
-                                <RotateCcw className="size-3.5" strokeWidth={1.75} />
-                                <span>重试</span>
-                              </button>
-                            )}
-                          </div>
+                                {turn.content && (
+                                  <button
+                                    type="button"
+                                    onClick={() => void copyReply(turn)}
+                                    className="text-muted-foreground hover:text-foreground focus-visible:ring-ring/40 inline-flex cursor-pointer items-center gap-1 rounded-md px-2 py-1 transition-[background-color,color,transform] duration-150 outline-none active:scale-[0.98] hover:bg-black/[0.05] focus-visible:ring-[2px] dark:hover:bg-white/[0.07]"
+                                  >
+                                    {copiedTurnId === turn.id ? (
+                                      <Check className="size-3.5 text-[#30D158]" strokeWidth={1.75} />
+                                    ) : (
+                                      <Copy className="size-3.5" strokeWidth={1.75} />
+                                    )}
+                                    <span>{copiedTurnId === turn.id ? '已复制' : '复制'}</span>
+                                  </button>
+                                )}
+                                {isLast && (
+                                  <button
+                                    type="button"
+                                    onClick={() => retryLast()}
+                                    className="text-muted-foreground hover:text-foreground focus-visible:ring-ring/40 inline-flex cursor-pointer items-center gap-1 rounded-md px-2 py-1 transition-[background-color,color,transform] duration-150 outline-none active:scale-[0.98] hover:bg-black/[0.05] focus-visible:ring-[2px] dark:hover:bg-white/[0.07]"
+                                  >
+                                    <RotateCcw className="size-3.5" strokeWidth={1.75} />
+                                    <span>重试</span>
+                                  </button>
+                                )}
+                              </div>
+                            </div>
+                          )}
                         </div>
-                      )}
-                    </div>
-                  </div>
-                )
-              })}
-              <div ref={scrollEndRef} />
+                      </div>
+                    )
+                  })}
+                </div>
+              )}
             </div>
-          )}
-        </div>
 
-        {/* 底部消息输入栏（适配移动端虚拟键盘与底部安全区 safe-area-inset-bottom） */}
-        <div className="border-t border-black/[0.06] bg-white/80 px-3 pt-2.5 pb-[max(0.75rem,env(safe-area-inset-bottom))] backdrop-blur-md sm:px-5 sm:pt-3.5 sm:pb-[max(0.875rem,env(safe-area-inset-bottom))] dark:border-white/[0.07] dark:bg-[#121215]/80">
-          <form
-            onSubmit={(e) => {
-              e.preventDefault()
-              void sendPrompt(input)
-            }}
-            className="mx-auto flex max-w-3xl min-w-0 items-end gap-2"
-          >
-            <textarea
-              value={input}
-              onChange={(e) => setInput(e.target.value)}
-              onKeyDown={(e) => {
-                if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
+            {/* 向上翻阅时显示的回到底部胶囊（相对消息滚动区定位，始终紧贴右下角） */}
+            {showScrollBottom && turns.length > 0 && (
+              <button
+                type="button"
+                onClick={() => scrollToBottom(true)}
+                aria-label="滚动到底部"
+                className="glass-surface focus-visible:ring-ring/40 absolute right-4 bottom-3 z-20 inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-full border border-black/[0.08] bg-white/90 px-3 text-xs font-medium shadow-md transition-[transform,background-color] duration-150 outline-none hover:bg-white focus-visible:ring-[3px] active:scale-[0.98] dark:border-white/[0.1] dark:bg-[#1C1C22]/90 dark:hover:bg-[#24242B]"
+              >
+                <ArrowDown className="size-3.5" strokeWidth={1.75} />
+                <span>回到底部</span>
+              </button>
+            )}
+            </div>
+
+            {/* 底部实时 TTFT / Token 速率状态栏（高频刷新不设 aria-live 防读屏刷屏） */}
+            {(activeStatusBar || lastTelemetry) && (
+              <div
+                className="flex shrink-0 min-w-0 flex-wrap items-center justify-between gap-x-3 gap-y-1.5 border-t border-black/[0.05] bg-black/[0.02] px-3 py-1.5 text-[11.5px] sm:px-5 dark:border-white/[0.06] dark:bg-white/[0.02]"
+              >
+                <div className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1 font-sans tabular-nums">
+                  {activeStatusBar ? (
+                    <>
+                      <span className="inline-flex items-center gap-1.5 font-medium text-foreground">
+                        <span className="relative flex size-1.5 shrink-0">
+                          <span className="absolute inline-flex size-full animate-ping rounded-full bg-[#0071E3] opacity-60 motion-reduce:hidden dark:bg-[#0A84FF]" />
+                          <span className="relative inline-flex size-1.5 rounded-full bg-[#0071E3] dark:bg-[#0A84FF]" />
+                        </span>
+                        <span>
+                          {activeStatusBar.phase === 'waiting'
+                            ? '等待首字…'
+                            : activeStatusBar.phase === 'thinking'
+                              ? '深度思考中…'
+                              : '流式输出中…'}
+                        </span>
+                      </span>
+                      <span className="text-muted-foreground">
+                        TTFT {activeStatusBar.ttftMs !== null ? `${fmtInt(activeStatusBar.ttftMs)} ms` : '—'}
+                      </span>
+                      <span className="text-muted-foreground">
+                        {activeStatusBar.tokPerSec !== null ? `${activeStatusBar.tokPerSec.toFixed(1)} tok/s` : '— tok/s'}
+                      </span>
+                      <span className="text-muted-foreground">
+                        {(activeStatusBar.elapsedMs / 1000).toFixed(1)}s
+                      </span>
+                      {activeStatusBar.outTokens > 0 && (
+                        <span className="text-muted-foreground">~{fmtInt(activeStatusBar.outTokens)} tok</span>
+                      )}
+                    </>
+                  ) : lastTelemetry ? (
+                    <>
+                      <span className="text-muted-foreground inline-flex items-center gap-1.5">
+                        <span className="size-1.5 rounded-full bg-[#30D158]" />
+                        <span>上轮 {lastTelemetry.protocol === 'openai' ? 'OpenAI' : 'Anthropic'}</span>
+                      </span>
+                      <span className="text-muted-foreground">
+                        TTFT {lastTelemetry.ttftMs !== null ? `${fmtInt(lastTelemetry.ttftMs)} ms` : '—'}
+                      </span>
+                      <span className="text-muted-foreground">
+                        {lastTelemetry.tokPerSec !== null ? `${lastTelemetry.tokPerSec.toFixed(1)} tok/s` : '—'}
+                      </span>
+                      <span className="text-muted-foreground">{(lastTelemetry.totalMs / 1000).toFixed(1)}s</span>
+                      {lastTelemetry.outputTokens !== null && (
+                        <span className="text-muted-foreground">
+                          {lastTelemetry.estimatedOutput ? '~' : ''}
+                          {fmtInt(lastTelemetry.outputTokens)} tok
+                        </span>
+                      )}
+                    </>
+                  ) : null}
+                </div>
+
+                <div className="flex shrink-0 items-center gap-1.5">
+                  {activeStatusBar ? (
+                    <button
+                      type="button"
+                      onClick={() => stopGeneration(true)}
+                      className="focus-visible:ring-ring/40 inline-flex cursor-pointer items-center gap-1 rounded-md px-2 py-0.5 text-[11.5px] font-medium text-[#D70015] transition-colors outline-none hover:bg-[#FF453A]/10 focus-visible:ring-[2px] dark:text-[#FF6961]"
+                    >
+                      <Square className="size-2.5 fill-current" strokeWidth={1.75} />
+                      <span>中止</span>
+                    </button>
+                  ) : latestAssistantTurn?.content ? (
+                    <button
+                      type="button"
+                      onClick={() => void copyReply(latestAssistantTurn)}
+                      className="text-muted-foreground hover:text-foreground focus-visible:ring-ring/40 inline-flex cursor-pointer items-center gap-1 rounded-md px-2 py-0.5 text-[11.5px] transition-colors outline-none hover:bg-black/[0.05] focus-visible:ring-[2px] dark:hover:bg-white/[0.07]"
+                    >
+                      {copiedTurnId === latestAssistantTurn.id ? (
+                        <Check className="size-3.5 text-[#30D158]" strokeWidth={1.75} />
+                      ) : (
+                        <Copy className="size-3.5" strokeWidth={1.75} />
+                      )}
+                      <span>{copiedTurnId === latestAssistantTurn.id ? '已复制回复' : '复制最新回复'}</span>
+                    </button>
+                  ) : null}
+                </div>
+              </div>
+            )}
+
+            {/* 底部消息输入栏（适配移动端虚拟键盘与底部安全区 safe-area-inset-bottom） */}
+            <div className="shrink-0 border-t border-black/[0.06] bg-white/80 px-3 pt-2.5 pb-[max(0.75rem,env(safe-area-inset-bottom))] backdrop-blur-md sm:px-5 sm:pt-3.5 sm:pb-[max(0.875rem,env(safe-area-inset-bottom))] dark:border-white/[0.07] dark:bg-[#121215]/80">
+              <form
+                onSubmit={(e) => {
                   e.preventDefault()
                   void sendPrompt(input)
-                }
-              }}
-              rows={2}
-              placeholder="输入测试消息…（Enter 发送，Shift + Enter 换行）"
-              aria-label="对话输入框"
-              className="placeholder:text-muted-foreground/70 focus-visible:border-ring focus-visible:ring-ring/30 max-h-40 min-h-[44px] min-w-0 flex-1 resize-y rounded-xl border border-black/[0.09] bg-white px-3.5 py-2.5 text-base leading-relaxed shadow-[0_1px_2px_rgba(0,0,0,0.02)] outline-none focus-visible:ring-[3px] sm:text-[13.5px] dark:border-white/[0.1] dark:bg-[#18181C]"
-            />
-            {streaming ? (
-              <Button
-                type="button"
-                variant="destructive"
-                size="md"
-                onClick={stopGeneration}
-                className="h-[44px] min-w-[76px] px-3.5 active:scale-[0.98] sm:px-4"
+                }}
+                className="mx-auto flex max-w-3xl min-w-0 items-end gap-2"
               >
-                <Square className="fill-current" strokeWidth={1.75} />
-                <span>停止</span>
-              </Button>
-            ) : (
-              <Button
-                type="submit"
-                variant="default"
-                size="md"
-                disabled={!input.trim()}
-                className="h-[44px] min-w-[76px] px-3.5 active:scale-[0.98] sm:px-4"
+                <textarea
+                  value={input}
+                  onChange={(e) => setInput(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
+                      e.preventDefault()
+                      void sendPrompt(input)
+                    }
+                  }}
+                  rows={2}
+                  placeholder="输入测试消息…（Enter 发送，Shift + Enter 换行）"
+                  aria-label="对话输入框"
+                  className="placeholder:text-muted-foreground/70 focus-visible:border-ring focus-visible:ring-ring/30 max-h-40 min-h-[44px] min-w-0 flex-1 resize-y rounded-xl border border-black/[0.09] bg-white px-3.5 py-2.5 text-base leading-relaxed shadow-[0_1px_2px_rgba(0,0,0,0.02)] outline-none focus-visible:ring-[3px] sm:text-[13.5px] dark:border-white/[0.1] dark:bg-[#18181C]"
+                />
+                {streaming ? (
+                  <Button
+                    type="button"
+                    variant="destructive"
+                    size="md"
+                    onClick={() => stopGeneration(true)}
+                    className="h-[44px] min-w-[76px] px-3.5 sm:px-4"
+                  >
+                    <Square className="fill-current" strokeWidth={1.75} />
+                    <span>停止</span>
+                  </Button>
+                ) : (
+                  <Button
+                    type="submit"
+                    variant="default"
+                    size="md"
+                    disabled={!input.trim()}
+                    className="h-[44px] min-w-[76px] px-3.5 sm:px-4"
+                  >
+                    <CornerDownLeft strokeWidth={1.75} />
+                    <span>发送</span>
+                  </Button>
+                )}
+              </form>
+            </div>
+          </div>
+
+          {/* 桌面端（lg+）右侧独立参数侧栏（互斥渲染防止重复 DOM id） */}
+          {advancedOpen && isDesktopLg && (
+            <ViewTransition enter="vt-panel" exit="vt-panel" default="none">
+              <aside
+                aria-label="调试参数侧栏"
+                className="flex w-[296px] shrink-0 flex-col border-l border-black/[0.06] bg-[#FAFAFC]/70 p-4 dark:border-white/[0.07] dark:bg-[#0D0D10]/70"
               >
-                <CornerDownLeft strokeWidth={1.75} />
-                <span>发送</span>
-              </Button>
-            )}
-          </form>
+                <div className="mb-4 flex items-center justify-between gap-2 border-b border-black/[0.05] pb-3 dark:border-white/[0.06]">
+                  <div className="flex min-w-0 items-center gap-1.5 text-[13px] font-semibold">
+                    <SlidersHorizontal className="text-muted-foreground size-3.5 shrink-0" strokeWidth={1.75} />
+                    <span className="truncate">调试参数</span>
+                  </div>
+                  <div className="flex shrink-0 items-center gap-1">
+                    {hasCustomParams && (
+                      <button
+                        type="button"
+                        onClick={resetParams}
+                        className="text-muted-foreground hover:text-foreground focus-visible:ring-ring/40 cursor-pointer rounded px-1.5 py-0.5 text-[11.5px] transition-colors outline-none focus-visible:ring-[2px]"
+                      >
+                        重置
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => startTransition(() => setAdvancedOpen(false))}
+                      aria-label="收起参数侧栏"
+                      className="text-muted-foreground hover:text-foreground focus-visible:ring-ring/40 inline-flex size-6 cursor-pointer items-center justify-center rounded-md transition-colors outline-none hover:bg-black/[0.05] focus-visible:ring-[2px] dark:hover:bg-white/[0.08]"
+                    >
+                      <X className="size-3.5" strokeWidth={1.75} />
+                    </button>
+                  </div>
+                </div>
+                <div className="min-h-0 flex-1 overflow-y-auto pr-0.5">{paramsFields}</div>
+              </aside>
+            </ViewTransition>
+          )}
         </div>
       </Card>
     </div>

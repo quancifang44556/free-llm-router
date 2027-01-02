@@ -1,4 +1,4 @@
-import { Check, Copy, Eraser, KeyRound, MoreHorizontal, Pencil, Plus, Power, RotateCcw, ShieldCheck, Terminal, Trash2 } from 'lucide-react'
+import { AlertCircle, Check, Copy, Eraser, KeyRound, MoreHorizontal, Pencil, Plus, Power, RefreshCw, RotateCcw, ShieldCheck, Terminal, Trash2 } from 'lucide-react'
 import { useState } from 'react'
 import { toast } from 'sonner'
 import { useCopyFeedback } from '@/lib/useCopyFeedback'
@@ -9,11 +9,11 @@ import { Card } from '@/components/ui/card'
 import { Dialog } from '@/components/ui/dialog'
 import { Input, Label } from '@/components/ui/input'
 import { Menu, MenuContent, MenuItem, MenuSeparator, MenuTrigger } from '@/components/ui/menu'
-import { Empty, Progress, Skeleton } from '@/components/ui/misc'
-import { Table, TD, TH, THead, TR } from '@/components/ui/table'
+import { Empty, Progress } from '@/components/ui/misc'
+import { Table, TableSkeleton, TD, TH, THead, TR } from '@/components/ui/table'
 import { useApiKeys, useCreateApiKey, useRemoveApiKey, useResetApiKey, useResetApiKeyUsage, useToggleApiKey, useUpdateApiKey } from '@/lib/queries'
 import type { ApiKey } from '@/lib/types'
-import { fmtCompact, fmtDateTime, fmtInt, fmtRelative, pct } from '@/lib/utils'
+import { cn, fmtCompact, fmtDateTime, fmtInt, fmtRelative, pct } from '@/lib/utils'
 
 export function ApiKeysPage() {
   const keys = useApiKeys()
@@ -91,13 +91,43 @@ export function ApiKeysPage() {
         </div>
 
         {keys.isLoading ? (
-          <div className="space-y-2 p-5">
-            {Array.from({ length: 3 }, (_, i) => (
-              <Skeleton key={i} className="h-12" />
-            ))}
-          </div>
+          <TableSkeleton
+            headerClassName="border-t-0"
+            rows={4}
+            columns={[
+              { header: '名称', lines: 2, skeletonWidth: 'w-28', secondaryWidth: 'w-32' },
+              { header: '状态', skeletonWidth: 'w-14', barClassName: 'h-5 rounded-full' },
+              { header: '限制', className: 'hidden md:table-cell', lines: 2, skeletonWidth: 'w-28', secondaryWidth: 'w-20' },
+              { header: '窗口用量', lines: 2, skeletonWidth: 'w-24', secondaryWidth: 'w-36' },
+              { header: '最近使用', className: 'hidden sm:table-cell', skeletonWidth: 'w-16' },
+              { header: '创建于', className: 'hidden lg:table-cell', skeletonWidth: 'w-24' },
+              { header: '', className: 'w-10', skeletonWidth: 'w-6' },
+            ]}
+          />
+        ) : keys.isError ? (
+          <Empty
+            icon={<AlertCircle className="text-danger" strokeWidth={1.75} />}
+            title="子密钥列表加载失败"
+            action={
+              <Button variant="outline" size="sm" onClick={() => keys.refetch()} disabled={keys.isFetching}>
+                <RefreshCw className={cn(keys.isFetching && 'animate-spin')} strokeWidth={1.75} />
+                重试加载
+              </Button>
+            }
+          >
+            {keys.error instanceof Error ? keys.error.message : '无法获取子密钥列表，请检查网关状态后重试。'}
+          </Empty>
         ) : !keys.data?.length ? (
-          <Empty icon={<KeyRound strokeWidth={1.75} />} title="还没有子密钥">
+          <Empty
+            icon={<KeyRound strokeWidth={1.75} />}
+            title="还没有子密钥"
+            action={
+              <Button size="sm" variant="outline" onClick={() => setCreating(true)}>
+                <Plus strokeWidth={1.75} />
+                新建子密钥
+              </Button>
+            }
+          >
             客户端也可以直接用主密钥，但单独签发子密钥能限额、限模型，泄露时单独吊销。
           </Empty>
         ) : (
@@ -166,8 +196,8 @@ export function ApiKeysPage() {
                       <Quota used={k.usage.requests} max={k.limits.maxRequests} unit="次" />
                       <Quota used={k.usage.inputTokens + k.usage.outputTokens} max={k.limits.maxTokens} unit="token" compact />
                     </TD>
-                    <TD className="text-muted-foreground hidden whitespace-nowrap sm:table-cell">{fmtRelative(k.lastUsedAt)}</TD>
-                    <TD className="text-muted-foreground hidden whitespace-nowrap lg:table-cell">{fmtDateTime(k.createdAt)}</TD>
+                    <TD className="text-muted-foreground hidden font-sans whitespace-nowrap tabular-nums sm:table-cell">{fmtRelative(k.lastUsedAt)}</TD>
+                    <TD className="text-muted-foreground hidden font-sans whitespace-nowrap tabular-nums lg:table-cell">{fmtDateTime(k.createdAt)}</TD>
                     <TD>
                       <Menu>
                         <MenuTrigger asChild>

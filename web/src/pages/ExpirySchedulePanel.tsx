@@ -127,9 +127,18 @@ export function ExpirySchedulePanel() {
         </CardHeader>
 
         {query.isError ? (
-          <div className="text-danger px-4 pb-6 text-center text-xs sm:px-5">
-            加载失败：{query.error instanceof Error ? query.error.message : String(query.error)}
-          </div>
+          <Empty
+            title="到期日历加载失败"
+            icon={<CalendarClock className="text-danger" strokeWidth={1.75} />}
+            action={
+              <Button variant="outline" size="sm" onClick={() => query.refetch()} disabled={query.isFetching}>
+                <RefreshCw className={cn(query.isFetching && 'animate-spin')} strokeWidth={1.75} />
+                重试加载
+              </Button>
+            }
+          >
+            {query.error instanceof Error ? query.error.message : String(query.error)}
+          </Empty>
         ) : !data ? (
           <div className="space-y-2 px-4 pb-5 sm:px-5">
             {Array.from({ length: 5 }, (_, i) => (
@@ -178,7 +187,7 @@ export function ExpirySchedulePanel() {
                       <div className="h-1.5 w-full overflow-hidden rounded-full bg-black/[0.06] dark:bg-white/[0.08]">
                         <div
                           className={cn(
-                            'h-full rounded-full transition-all duration-300',
+                            'h-full rounded-full transition-[width] duration-300 ease-[cubic-bezier(0.22,1,0.36,1)]',
                             d.daysLeft <= 1
                               ? 'bg-[#FF453A]'
                               : d.daysLeft <= 7

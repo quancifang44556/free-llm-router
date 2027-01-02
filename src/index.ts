@@ -40,6 +40,12 @@ import {
   triggerDeviceTokenRefresh,
 } from './upstream/device-token.js'
 import {
+  getPersonaBrokerStatus,
+  savePersonaBrokerConfig,
+  triggerPersonaBrokerRefresh,
+  type PersonaBrokerConfigPatch,
+} from './gateway/persona-broker.js'
+import {
   KEEPALIVE_MAX_PER_RUN,
   KEEPALIVE_SITE_TURN_GAP_MS,
   KEEPALIVE_STAGGER_MAX_MS,
@@ -4357,6 +4363,93 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
 
   // ── 国内版 Buddy 设备令牌（X-Device-Token）管理与脱敏状态（仅限主密钥 Bearer 鉴权） ──
   // 推送的令牌仅驻留内存、永不落盘，GET 接口绝不回显令牌正文。
+  if (path === '/admin/device-token/persona' && request.method === 'GET') {
+    const status = await getPersonaBrokerStatus()
+    return json({ ok: true, status })
+  }
+  if (path === '/admin/device-token/persona/refresh' && request.method === 'POST') {
+    const res = await triggerPersonaBrokerRefresh()
+    return json(
+      { ok: res.ok, ...(res.busy ? { busy: true } : {}), ...(res.error ? { error: { message: res.error } } : {}), status: res.status },
+      res.ok ? 200 : (res.statusCode ?? 500),
+    )
+  }
+  if (path === '/admin/device-token/persona/config' && request.method === 'POST') {
+    let body: Record<string, unknown>
+    try {
+      body = (await readJsonCapped(request, 16 * 1024)) as Record<string, unknown>
+    } catch (err) {
+      if (err instanceof BodyTooLargeError) {
+        return json({ error: { message: '请求体过大（上限 16 KiB）' } }, 413)
+      }
+      return json({ error: { message: '请求体必须是合法 JSON' } }, 400)
+    }
+    if (!body || typeof body !== 'object' || Array.isArray(body)) {
+      return json({ error: { message: '配置必须是 JSON 对象' } }, 400)
+    }
+    const patch: PersonaBrokerConfigPatch = {}
+    if (body.resetToEnv !== undefined) {
+      if (typeof body.resetToEnv !== 'boolean') return json({ error: { message: 'resetToEnv 必须是布尔值' } }, 400)
+      patch.resetToEnv = body.resetToEnv
+    }
+    if (body.enabled !== undefined) {
+      if (typeof body.enabled !== 'boolean') return json({ error: { message: 'enabled 必须是布尔值' } }, 400)
+      patch.enabled = body.enabled
+    }
+    if (body.strictAccountIsolation !== undefined) {
+      if (typeof body.strictAccountIsolation !== 'boolean') {
+        return json({ error: { message: 'strictAccountIsolation 必须是布尔值' } }, 400)
+      }
+      patch.strictAccountIsolation = body.strictAccountIsolation
+    }
+    if (body.refreshIntervalMs !== undefined) {
+      if (typeof body.refreshIntervalMs !== 'number' || !Number.isInteger(body.refreshIntervalMs)) {
+        return json({ error: { message: 'refreshIntervalMs 必须是整数' } }, 400)
+      }
+      patch.refreshIntervalMs = body.refreshIntervalMs
+    }
+    if (body.uids !== undefined) {
+      let rawUids: string[]
+      if (typeof body.uids === 'string') {
+        rawUids = body.uids.split(/[\s,;]+/).filter(Boolean)
+      } else if (Array.isArray(body.uids) && body.uids.every((x) => typeof x === 'string')) {
+        rawUids = body.uids as string[]
+      } else {
+        return json({ error: { message: 'uids 必须是字符串数组或逗号分隔字符串' } }, 400)
+      }
+      const normUids = Array.from(new Set(rawUids.map((x) => normalizeBuddyUid(x)).filter(Boolean)))
+      if (normUids.length > 256) {
+        return json({ error: { message: 'uids 最多允许 256 个账号' } }, 400)
+      }
+      for (const u of normUids) {
+        if (!/^[A-Za-z0-9_-]{1,64}$/.test(u)) {
+          return json({ error: { message: 'uids 含非法账号标识（仅允许字母、数字、下划线与短横线）' } }, 400)
+        }
+      }
+      patch.uids = normUids
+    }
+    if (body.proxyUrl !== undefined) {
+      if (typeof body.proxyUrl !== 'string') return json({ error: { message: 'proxyUrl 必须是字符串' } }, 400)
+      const p = body.proxyUrl.trim()
+      if (p.length > 512) return json({ error: { message: 'proxyUrl 长度不能超过 512 字节' } }, 400)
+      if (p !== '') {
+        try {
+          const parsed = new URL(p)
+          if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+            return json({ error: { message: 'proxyUrl 仅支持 http:// 或 https:// 协议' } }, 400)
+          }
+        } catch {
+          return json({ error: { message: 'proxyUrl 不是合法的 URL' } }, 400)
+        }
+      }
+      patch.proxyUrl = p
+    }
+    const res = await savePersonaBrokerConfig(patch)
+    return json(
+      { ok: res.ok, ...(res.error ? { error: { message: res.error } } : {}), status: res.status },
+      res.ok ? 200 : (res.statusCode ?? 400),
+    )
+  }
   if (path === '/admin/device-token/refresh' && request.method === 'POST') {
     const res = await triggerDeviceTokenRefresh()
     return json({ ok: true, refreshed: res.refreshed, status: res.status })

@@ -12,7 +12,7 @@ export function MenuContent({ children, align = 'end', className }: { children: 
         align={align}
         sideOffset={6}
         collisionPadding={12}
-        className={cn('bg-popover z-50 max-w-[calc(100vw-1.5rem)] min-w-40 rounded-xl border p-1 shadow-lg', className)}
+        className={cn('radix-menu bg-popover z-50 max-w-[calc(100vw-1.5rem)] min-w-40 rounded-xl border p-1 shadow-lg outline-none', className)}
       >
         {children}
       </M.Content>

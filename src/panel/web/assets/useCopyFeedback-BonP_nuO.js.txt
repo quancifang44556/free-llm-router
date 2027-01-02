@@ -1,1 +1,0 @@
-import{br as e,xr as t}from"./index-8EZWafhM.js";var n=t(e(),1);function r(e,t=1800){let[r,i]=n.useState(null);return n.useEffect(()=>{if(!r)return;let e=window.setTimeout(()=>i(null),t);return()=>window.clearTimeout(e)},[r,t]),[r?r.value:e,e=>i({value:e})]}export{r as t};

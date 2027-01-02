@@ -25,6 +25,7 @@
 
 import { DurableObject } from 'cloudflare:workers'
 import type { Env } from '../env.js'
+import type { PersonaBrokerConfig } from '../gateway/persona-broker.js'
 import { resolveBurnRate, resolveMaxContextMessages } from '../env.js'
 import {
   CHAT_RPM, loginWarning, recentLogins, validBuddyUid, type LoginAttempt, type LoginWarning,
@@ -1356,6 +1357,7 @@ export class AccountPoolDO extends DurableObject<Env> {
   private cachedSafetyConfig?: SafetyConfig
   private cachedExclusiveModels?: string[] | null
   private cachedCorsConfig?: PersistedCorsConfig | null
+  private cachedPersonaConfig?: Partial<PersonaBrokerConfig> | null
   private cachedUnifiedModelsConfig?: UnifiedModelsConfig
   private cachedGatewayMiddlewareConfig?: GatewayMiddlewareConfig
   /** 「暗中偷换模型」有界内存统计器（纯内存汇聚，不落 SQLite，避免高频写盘）。 */
@@ -1737,6 +1739,118 @@ export class AccountPoolDO extends DurableObject<Env> {
     await this.ctx.storage.put('systemCorsConfig', next)
     this.cachedCorsConfig = next
     return next
+  }
+
+  /** 读取持久化的按账号独立设备令牌供给（Persona Broker）配置覆盖。 */
+  async getPersonaBrokerStoredConfig(): Promise<Partial<PersonaBrokerConfig> | undefined> {
+    if (this.cachedPersonaConfig !== undefined) {
+      return this.cachedPersonaConfig === null
+        ? undefined
+        : {
+            ...this.cachedPersonaConfig,
+            ...(this.cachedPersonaConfig.uids ? { uids: [...this.cachedPersonaConfig.uids] } : {}),
+          }
+    }
+    const raw = await this.ctx.storage.get<Record<string, unknown>>('systemPersonaBrokerConfig')
+    if (raw === undefined || raw === null || typeof raw !== 'object' || Array.isArray(raw)) {
+      this.cachedPersonaConfig = null
+      return undefined
+    }
+    const safeUidRe = /^[A-Za-z0-9_-]{1,64}$/
+    const out: Partial<PersonaBrokerConfig> = {}
+    if (typeof raw['enabled'] === 'boolean') out.enabled = raw['enabled']
+    if (typeof raw['strictAccountIsolation'] === 'boolean') {
+      out.strictAccountIsolation = raw['strictAccountIsolation']
+    }
+    if (
+      typeof raw['refreshIntervalMs'] === 'number' &&
+      Number.isInteger(raw['refreshIntervalMs']) &&
+      raw['refreshIntervalMs'] >= 30_000 &&
+      raw['refreshIntervalMs'] <= 3_600_000
+    ) {
+      out.refreshIntervalMs = raw['refreshIntervalMs']
+    }
+    if (Array.isArray(raw['uids'])) {
+      out.uids = (raw['uids'] as unknown[])
+        .filter((x): x is string => typeof x === 'string' && safeUidRe.test(x.trim()))
+        .map((x) => x.trim())
+        .slice(0, 256)
+    }
+    if (typeof raw['proxyUrl'] === 'string') {
+      const p = raw['proxyUrl'].trim()
+      if (p === '') {
+        out.proxyUrl = ''
+      } else if (p.length <= 512) {
+        try {
+          const u = new URL(p)
+          if (u.protocol === 'http:' || u.protocol === 'https:') out.proxyUrl = p
+        } catch {
+          // 忽略历史上写入的非法代理 URL
+        }
+      }
+    }
+    this.cachedPersonaConfig = out
+    return {
+      ...out,
+      ...(out.uids ? { uids: [...out.uids] } : {}),
+    }
+  }
+
+  /**
+   * 写入或清空 Persona Broker 持久化覆盖（传 `null` 删除键，恢复环境变量回落；
+   * 否则仅更新显式提供的合法字段，避免将当时的 env 默认值永久固化）。
+   */
+  async setPersonaBrokerStoredConfig(
+    input: Partial<PersonaBrokerConfig> | null,
+  ): Promise<Partial<PersonaBrokerConfig> | undefined> {
+    if (input === null) {
+      await this.ctx.storage.delete('systemPersonaBrokerConfig')
+      this.cachedPersonaConfig = null
+      return undefined
+    }
+    const safeUidRe = /^[A-Za-z0-9_-]{1,64}$/
+    const current = (await this.getPersonaBrokerStoredConfig()) ?? {}
+    const next: Partial<PersonaBrokerConfig> = {
+      ...current,
+      ...(current.uids ? { uids: [...current.uids] } : {}),
+    }
+    if (typeof input.enabled === 'boolean') next.enabled = input.enabled
+    if (typeof input.strictAccountIsolation === 'boolean') {
+      next.strictAccountIsolation = input.strictAccountIsolation
+    }
+    if (
+      typeof input.refreshIntervalMs === 'number' &&
+      Number.isInteger(input.refreshIntervalMs) &&
+      input.refreshIntervalMs >= 30_000 &&
+      input.refreshIntervalMs <= 3_600_000
+    ) {
+      next.refreshIntervalMs = input.refreshIntervalMs
+    }
+    if (Array.isArray(input.uids)) {
+      next.uids = input.uids
+        .filter((x): x is string => typeof x === 'string' && safeUidRe.test(x.trim()))
+        .map((x) => x.trim())
+        .slice(0, 256)
+    }
+    if (typeof input.proxyUrl === 'string') {
+      const p = input.proxyUrl.trim()
+      if (p === '') {
+        next.proxyUrl = ''
+      } else if (p.length <= 512) {
+        try {
+          const u = new URL(p)
+          if (u.protocol === 'http:' || u.protocol === 'https:') next.proxyUrl = p
+        } catch {
+          // 非法代理 URL 不落盘
+        }
+      }
+    }
+    await this.ctx.storage.put('systemPersonaBrokerConfig', next)
+    this.cachedPersonaConfig = next
+    return {
+      ...next,
+      ...(next.uids ? { uids: [...next.uids] } : {}),
+    }
   }
 
   /** 获取防封配置（未存过 ⇒ 回落到环境变量，见 {@link SafetyConfig} 的说明）。 */

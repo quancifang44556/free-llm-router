@@ -1,4 +1,5 @@
 import {
+  AlertCircle,
   ArrowUpDown,
   Boxes,
   ChevronDown,
@@ -10,6 +11,7 @@ import {
   List,
   Loader2,
   MessageSquare,
+  RefreshCw,
   Search,
   Sparkles,
   Square,
@@ -26,7 +28,7 @@ import { Card } from '@/components/ui/card'
 import { Dialog } from '@/components/ui/dialog'
 import { Input } from '@/components/ui/input'
 import { Empty, Progress, ProviderAvatar, Segmented, Skeleton } from '@/components/ui/misc'
-import { Table, TD, TH, THead, TR } from '@/components/ui/table'
+import { Table, TableSkeleton, TD, TH, THead, TR } from '@/components/ui/table'
 import {
   type GatewayModel,
   buildProviderUnitRates,
@@ -625,7 +627,7 @@ export function ModelsPage() {
               aria-selected={owner === ''}
               onClick={() => setOwner('')}
               className={cn(
-                'inline-flex h-7 cursor-pointer items-center gap-1.5 rounded-lg border px-2.5 text-xs font-medium whitespace-nowrap transition-all duration-150 ease-[cubic-bezier(0.22,1,0.36,1)] active:scale-[0.98]',
+                'focus-visible:ring-ring/40 inline-flex h-7 cursor-pointer items-center gap-1.5 rounded-lg border px-2.5 text-xs font-medium whitespace-nowrap transition-[background-color,color,border-color,transform] duration-150 ease-[cubic-bezier(0.22,1,0.36,1)] outline-none focus-visible:ring-[3px] active:scale-[0.98]',
                 owner === ''
                   ? 'border-black/[0.12] bg-[#1D1D1F] text-white shadow-xs dark:border-white/[0.16] dark:bg-zinc-100 dark:text-[#09090B]'
                   : 'border-transparent bg-black/[0.04] text-muted-foreground hover:bg-black/[0.07] hover:text-foreground dark:bg-white/[0.05] dark:hover:bg-white/[0.09]',
@@ -646,7 +648,7 @@ export function ModelsPage() {
                   aria-selected={active}
                   onClick={() => setOwner(active ? '' : tab.id)}
                   className={cn(
-                    'inline-flex h-7 max-w-full cursor-pointer items-center gap-1.5 rounded-lg border px-2.5 text-xs font-medium whitespace-nowrap transition-all duration-150 ease-[cubic-bezier(0.22,1,0.36,1)] active:scale-[0.98]',
+                    'focus-visible:ring-ring/40 inline-flex h-7 max-w-full cursor-pointer items-center gap-1.5 rounded-lg border px-2.5 text-xs font-medium whitespace-nowrap transition-[background-color,color,border-color,transform] duration-150 ease-[cubic-bezier(0.22,1,0.36,1)] outline-none focus-visible:ring-[3px] active:scale-[0.98]',
                     active
                       ? 'border-black/[0.12] bg-[#1D1D1F] text-white shadow-xs dark:border-white/[0.16] dark:bg-zinc-100 dark:text-[#09090B]'
                       : 'border-transparent bg-black/[0.04] text-foreground/85 hover:bg-black/[0.07] hover:text-foreground dark:bg-white/[0.05] dark:hover:bg-white/[0.09]',
@@ -682,13 +684,65 @@ export function ModelsPage() {
         )}
 
         {catalog.isLoading ? (
-          <div className="space-y-2 p-4 sm:p-5">
-            {Array.from({ length: 8 }, (_, i) => (
-              <Skeleton key={i} className="h-10" />
-            ))}
-          </div>
+          <>
+            <div className="divide-y divide-black/[0.06] sm:hidden dark:divide-white/[0.07]" aria-busy="true" aria-label="模型列表加载中…">
+              {Array.from({ length: 6 }, (_, i) => (
+                <div key={i} className="space-y-2 px-3.5 py-3">
+                  <Skeleton className="h-4 w-48 max-w-full" />
+                  <div className="flex items-center justify-between gap-2">
+                    <Skeleton className="h-5 w-20 rounded-full" />
+                    <Skeleton className="h-7 w-28 rounded-lg" />
+                  </div>
+                </div>
+              ))}
+            </div>
+            <div className="hidden sm:block">
+              <TableSkeleton
+                sticky
+                headerClassName="border-t-0"
+                rows={8}
+                columns={[
+                  { header: '模型', className: 'w-full', lines: 2, skeletonWidth: 'w-56', secondaryWidth: 'w-32' },
+                  { header: '资费', skeletonWidth: 'w-14', barClassName: 'h-5 rounded-full' },
+                  { header: '1亿 Token 预估', skeletonWidth: 'w-20' },
+                  { header: '操作', align: 'right', className: 'w-px', skeletonWidth: 'w-28' },
+                ]}
+              />
+            </div>
+          </>
+        ) : catalog.isError ? (
+          <Empty
+            icon={<AlertCircle className="text-danger" strokeWidth={1.75} />}
+            title="模型目录加载失败"
+            action={
+              <Button variant="outline" size="sm" onClick={() => catalog.refetch()} disabled={catalog.isFetching}>
+                <RefreshCw className={cn(catalog.isFetching && 'animate-spin')} strokeWidth={1.75} />
+                重试加载
+              </Button>
+            }
+          >
+            {catalog.error instanceof Error ? catalog.error.message : '无法获取模型目录，请检查网关与上游状态后重试。'}
+          </Empty>
         ) : !rows.length ? (
-          <Empty icon={<Boxes strokeWidth={1.75} />} title={all.length ? '没有匹配的模型' : '暂无模型'}>
+          <Empty
+            icon={<Boxes strokeWidth={1.75} />}
+            title={all.length ? '没有匹配的模型' : '暂无模型'}
+            action={
+              all.length ? (
+                <Button
+                  variant="outline"
+                  size="sm"
+                  onClick={() => {
+                    setQ('')
+                    setPrice('all')
+                    setOwner('')
+                  }}
+                >
+                  重置筛选条件
+                </Button>
+              ) : undefined
+            }
+          >
             {all.length ? '换个关键词或筛选条件试试。' : '添加账号后，各家可用模型会出现在这里。'}
           </Empty>
         ) : (
@@ -731,7 +785,7 @@ export function ModelsPage() {
                               <button
                                 type="button"
                                 onClick={() => setOrderOpen(true)}
-                                className="text-foreground/85 hover:text-foreground inline-flex h-7 shrink-0 cursor-pointer items-center gap-1 rounded-md border border-black/[0.08] bg-white px-2 text-xs font-medium shadow-xs transition-all duration-150 hover:bg-black/[0.02] active:scale-[0.98] dark:border-white/[0.1] dark:bg-zinc-900 dark:hover:bg-white/[0.06]"
+                                className="text-foreground/85 hover:text-foreground focus-visible:ring-ring/40 inline-flex h-7 shrink-0 cursor-pointer items-center gap-1 rounded-md border border-black/[0.08] bg-white px-2 text-xs font-medium shadow-xs transition-[background-color,color,transform] duration-150 outline-none hover:bg-black/[0.02] focus-visible:ring-[2px] active:scale-[0.98] dark:border-white/[0.1] dark:bg-zinc-900 dark:hover:bg-white/[0.06]"
                               >
                                 <ArrowUpDown className="size-3.5" strokeWidth={1.75} />
                                 <span>排序</span>
@@ -810,7 +864,7 @@ export function ModelsPage() {
                                     <button
                                       type="button"
                                       onClick={() => setOrderOpen(true)}
-                                      className="text-foreground/85 hover:text-foreground inline-flex shrink-0 cursor-pointer items-center gap-1 rounded-md border border-black/[0.08] bg-white px-2 py-1 text-xs font-medium shadow-xs transition-all duration-150 hover:bg-black/[0.02] active:scale-[0.98] dark:border-white/[0.1] dark:bg-zinc-900 dark:hover:bg-white/[0.06]"
+                                      className="text-foreground/85 hover:text-foreground focus-visible:ring-ring/40 inline-flex shrink-0 cursor-pointer items-center gap-1 rounded-md border border-black/[0.08] bg-white px-2 py-1 text-xs font-medium shadow-xs transition-[background-color,color,transform] duration-150 outline-none hover:bg-black/[0.02] focus-visible:ring-[2px] active:scale-[0.98] dark:border-white/[0.1] dark:bg-zinc-900 dark:hover:bg-white/[0.06]"
                                     >
                                       <ArrowUpDown className="size-3.5" strokeWidth={1.75} />
                                       <span>自定义排序</span>

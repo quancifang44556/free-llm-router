@@ -3,7 +3,7 @@ import { X } from 'lucide-react'
 import type { ReactNode } from 'react'
 import { cn } from '@/lib/utils'
 
-const overlay = 'fixed inset-0 z-50 bg-black/35 backdrop-blur-[3px] transition-opacity duration-150 ease-[cubic-bezier(0.22,1,0.36,1)]'
+const overlay = 'radix-overlay fixed inset-0 z-50 bg-black/35 backdrop-blur-[3px]'
 
 interface Props {
   open: boolean
@@ -23,7 +23,7 @@ export function Dialog({ open, onOpenChange, title, description, children, foote
         <D.Overlay className={overlay} />
         <D.Content
           className={cn(
-            'glass-surface fixed top-1/2 left-1/2 z-50 flex max-h-[calc(100dvh-1.5rem-env(safe-area-inset-top)-env(safe-area-inset-bottom))] w-[calc(100vw-1.25rem)] max-w-lg min-w-0 -translate-x-1/2 -translate-y-1/2 flex-col overflow-hidden rounded-2xl border border-black/[0.08] bg-white/88 shadow-[0_24px_48px_rgba(0,0,0,0.16)] outline-none sm:max-h-[calc(100dvh-2.5rem)] sm:w-[calc(100vw-2rem)] dark:border-white/[0.09] dark:bg-[#121215]/88 dark:shadow-[0_24px_56px_rgba(0,0,0,0.6),inset_0_1px_0_0_rgba(255,255,255,0.08)]',
+            'radix-dialog glass-surface fixed top-1/2 left-1/2 z-50 flex max-h-[calc(100dvh-1.5rem-env(safe-area-inset-top)-env(safe-area-inset-bottom))] w-[calc(100vw-1.25rem)] max-w-lg min-w-0 -translate-x-1/2 -translate-y-1/2 flex-col overflow-hidden rounded-2xl border border-black/[0.08] bg-white/88 shadow-[0_24px_48px_rgba(0,0,0,0.16)] outline-none sm:max-h-[calc(100dvh-2.5rem)] sm:w-[calc(100vw-2rem)] dark:border-white/[0.09] dark:bg-[#121215]/88 dark:shadow-[0_24px_56px_rgba(0,0,0,0.6),inset_0_1px_0_0_rgba(255,255,255,0.08)]',
             className,
           )}
         >
@@ -41,7 +41,7 @@ export function Dialog({ open, onOpenChange, title, description, children, foote
               )}
             </div>
             <D.Close
-              className="text-muted-foreground -mt-0.5 -mr-1.5 inline-flex size-8 shrink-0 cursor-pointer items-center justify-center rounded-lg transition-colors hover:bg-black/[0.05] hover:text-foreground dark:hover:bg-white/[0.08]"
+              className="text-muted-foreground focus-visible:ring-ring/40 -mt-0.5 -mr-1.5 inline-flex size-8 shrink-0 cursor-pointer items-center justify-center rounded-lg transition-colors outline-none hover:bg-black/[0.05] hover:text-foreground focus-visible:ring-[3px] dark:hover:bg-white/[0.08]"
               aria-label="关闭"
             >
               <X className="size-4" strokeWidth={1.75} />
@@ -83,15 +83,15 @@ export function Sheet({
           className={cn(
             'glass-surface fixed inset-y-0 z-50 flex h-dvh max-h-dvh max-w-[100vw] min-w-0 flex-col overflow-hidden bg-white/88 pt-[env(safe-area-inset-top)] pb-[env(safe-area-inset-bottom)] shadow-[0_24px_56px_rgba(0,0,0,0.2)] outline-none dark:bg-[#121215]/88 dark:shadow-[0_24px_64px_rgba(0,0,0,0.65),inset_0_1px_0_0_rgba(255,255,255,0.07)]',
             side === 'right'
-              ? 'right-0 w-full border-l border-black/[0.07] pr-[env(safe-area-inset-right)] sm:w-[min(92vw,560px)] lg:w-[min(56vw,760px)] xl:max-w-[860px] dark:border-white/[0.08]'
-              : 'left-0 w-[min(18rem,calc(100vw-3rem))] border-r border-black/[0.07] pl-[env(safe-area-inset-left)] sm:w-72 dark:border-white/[0.08]',
+              ? 'radix-sheet-right right-0 w-full border-l border-black/[0.07] pr-[env(safe-area-inset-right)] sm:w-[min(92vw,560px)] lg:w-[min(56vw,760px)] xl:max-w-[860px] dark:border-white/[0.08]'
+              : 'radix-sheet-left left-0 w-[min(18rem,calc(100vw-3rem))] border-r border-black/[0.07] pl-[env(safe-area-inset-left)] sm:w-72 dark:border-white/[0.08]',
             className,
           )}
         >
           <D.Title className="sr-only">{typeof title === 'string' ? title : '面板'}</D.Title>
           <D.Description className="sr-only">{typeof description === 'string' ? description : ''}</D.Description>
           <D.Close
-            className="text-muted-foreground absolute top-[max(0.75rem,env(safe-area-inset-top))] right-[max(0.75rem,env(safe-area-inset-right))] z-10 inline-flex size-8 cursor-pointer items-center justify-center rounded-lg transition-colors hover:bg-black/[0.05] hover:text-foreground dark:hover:bg-white/[0.08]"
+            className="text-muted-foreground focus-visible:ring-ring/40 absolute top-[max(0.75rem,env(safe-area-inset-top))] right-[max(0.75rem,env(safe-area-inset-right))] z-10 inline-flex size-8 cursor-pointer items-center justify-center rounded-lg transition-colors outline-none hover:bg-black/[0.05] hover:text-foreground focus-visible:ring-[3px] dark:hover:bg-white/[0.08]"
             aria-label="关闭"
           >
             <X className="size-4" strokeWidth={1.75} />

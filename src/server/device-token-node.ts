@@ -32,6 +32,7 @@ import {
   registerDeviceTokenHostInfo,
   type DeviceTokenAutoStatus,
   type DeviceTokenFileReadResult,
+  type DeviceTokenFileReader,
   type DeviceTokenHostRuntime,
   type DeviceTokenWinSdkIssue,
 } from '../upstream/device-token.js'
@@ -422,12 +423,14 @@ export function createFileReader(filePath: string) {
     if (hit && now - hit.at < FILE_CACHE_TTL_MS) return hit.result
 
     let resolvedPath = filePath
+    let isDirMode = false
     let result: DeviceTokenFileReadResult = { configured: true }
     try {
       const st = fs.statSync(filePath)
       if (st.isDirectory()) {
+        isDirMode = true
         if (key !== '' && !SAFE_UID_PATTERN.test(key)) {
-          result = { configured: true, error: '按号 uid 非法，拒绝读取令牌文件' }
+          result = { configured: true, perAccount: true, error: '按号 uid 非法，拒绝读取令牌文件' }
           cacheSet(key, { at: now, result })
           return result
         }
@@ -445,7 +448,7 @@ export function createFileReader(filePath: string) {
           }
         })
         if (!found) {
-          result = { configured: true, error: key !== '' ? `缺少按号令牌文件` : '' }
+          result = { configured: true, perAccount: key !== '', error: key !== '' ? `缺少按号令牌文件` : '' }
           cacheSet(key, { at: now, result })
           return result
         }
@@ -454,20 +457,21 @@ export function createFileReader(filePath: string) {
       // ⚠️ 用 lstat 而非 stat：符号链接可被指向目录外任意文件，必须显式拒绝。
       const fst = fs.lstatSync(resolvedPath)
       if (fst.isSymbolicLink()) {
-        result = { configured: true, error: '令牌文件不允许是符号链接' }
+        result = { configured: true, perAccount: isDirMode && key !== '', error: '令牌文件不允许是符号链接' }
       } else if (!fst.isFile()) {
-        result = { configured: true, error: '令牌路径不是普通文件' }
+        result = { configured: true, perAccount: isDirMode && key !== '', error: '令牌路径不是普通文件' }
       } else if (fst.size > FILE_MAX_BYTES) {
-        result = { configured: true, error: `令牌文件过大（${fst.size} B > ${FILE_MAX_BYTES} B）` }
+        result = { configured: true, perAccount: isDirMode && key !== '', error: `令牌文件过大（${fst.size} B > ${FILE_MAX_BYTES} B）` }
       } else {
         const raw = fs.readFileSync(resolvedPath, 'utf8').trim()
         if (!raw) {
-          result = { configured: true, error: '令牌文件为空' }
+          result = { configured: true, perAccount: isDirMode && key !== '', error: '令牌文件为空' }
         } else if (!isValidDeviceToken(raw)) {
-          result = { configured: true, error: `令牌格式非法（需为 <=${DEVICE_TOKEN_MAX_LEN} 字节单行可见 ASCII）` }
+          result = { configured: true, perAccount: isDirMode && key !== '', error: `令牌格式非法（需为 <=${DEVICE_TOKEN_MAX_LEN} 字节单行可见 ASCII）` }
         } else {
           result = {
             configured: true,
+            perAccount: isDirMode && key !== '',
             token: raw,
             updatedAt: fst.mtimeMs,
             stale: now - fst.mtimeMs > DEVICE_TOKEN_STALE_MS,
@@ -477,6 +481,7 @@ export function createFileReader(filePath: string) {
     } catch (err) {
       result = {
         configured: true,
+        perAccount: isDirMode && key !== '',
         error: (err as NodeJS.ErrnoException).code ?? '文件读取失败',
       }
     }
@@ -486,9 +491,39 @@ export function createFileReader(filePath: string) {
   return Object.assign(readOne, { clearCache: () => cache.clear() })
 }
 
+/**
+ * 组合两个文件热读器：优先 `primary`（如 Persona 按号目录），
+ * 未命中有效按号令牌时再回落 `fallback`（如用户显式配置的 `DEVICE_TOKEN_FILE`）。
+ * 严格按号隔离模式下，调用方 `resolveDeviceToken` 会依据 `perAccount` 拦截非按号回落。
+ */
+export function createCompositeFileReader(
+  primary: DeviceTokenFileReader,
+  fallback: DeviceTokenFileReader,
+): DeviceTokenFileReader {
+  const readCombined = (uid?: string): DeviceTokenFileReadResult | undefined => {
+    const first = primary(uid)
+    if (first && first.token && !first.error) {
+      return first
+    }
+    const second = fallback(uid)
+    if (second && second.token && !second.error) {
+      return second
+    }
+    return second ?? first
+  }
+  return Object.assign(readCombined, {
+    clearCache: () => {
+      primary.clearCache?.()
+      fallback.clearCache?.()
+    },
+  })
+}
+
 export interface NodeDeviceTokenRuntime {
   /** 供启动横幅展示的简明中文描述（不含任何明文令牌）。 */
   label: string
+  /** 若用户显式配置了 `DEVICE_TOKEN_FILE`，暴露该 reader 供 Persona 运行时组合。 */
+  envFileReader?: DeviceTokenFileReader
   /** 停机清理定时器、子进程与注册钩子。 */
   dispose: () => void
 }
@@ -515,8 +550,9 @@ export function installNodeDeviceTokenRuntime(env: Env): NodeDeviceTokenRuntime 
   })
 
   const filePath = env.DEVICE_TOKEN_FILE?.trim() || ''
-  if (filePath) {
-    registerDeviceTokenFileReader(createFileReader(filePath))
+  const envFileReader: DeviceTokenFileReader | undefined = filePath ? createFileReader(filePath) : undefined
+  if (envFileReader) {
+    registerDeviceTokenFileReader(envFileReader)
   } else {
     registerDeviceTokenFileReader(undefined)
   }
@@ -828,6 +864,7 @@ export function installNodeDeviceTokenRuntime(env: Env): NodeDeviceTokenRuntime 
 
   return {
     label,
+    envFileReader,
     dispose: () => {
       if (disposed) return
       disposed = true

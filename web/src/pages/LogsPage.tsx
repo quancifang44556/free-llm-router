@@ -1,4 +1,5 @@
 import {
+  AlertCircle,
   CheckCircle2,
   Clock,
   Copy,
@@ -19,8 +20,8 @@ import { Button } from '@/components/ui/button'
 import { Card } from '@/components/ui/card'
 import { Dialog, Sheet } from '@/components/ui/dialog'
 import { Input } from '@/components/ui/input'
-import { Empty, Segmented, Skeleton } from '@/components/ui/misc'
-import { Table, TD, TH, THead, TR } from '@/components/ui/table'
+import { Empty, Segmented } from '@/components/ui/misc'
+import { Table, TableSkeleton, TD, TH, THead, TR } from '@/components/ui/table'
 import { useAccounts, useClearLogs, useLogs, useProviders } from '@/lib/queries'
 import { navigateToPlayground } from '@/lib/router'
 import type { LogEntry } from '@/lib/types'
@@ -172,7 +173,7 @@ export function LogsPage() {
               onClick={() => setLiveTail((v) => !v)}
               title={liveTail ? '每 3 秒自动静默刷新最新日志，点击暂停以静态排查' : '开启 Live Tail 每 3 秒自动追踪最新请求流'}
               className={cn(
-                'inline-flex h-8 cursor-pointer items-center gap-2 rounded-lg border px-3 text-xs font-medium transition-all active:scale-[0.98]',
+                'focus-visible:ring-ring/40 inline-flex h-8 cursor-pointer items-center gap-2 rounded-lg border px-3 text-xs font-medium transition-[background-color,color,border-color,transform] duration-150 outline-none focus-visible:ring-[3px] active:scale-[0.98]',
                 liveTail
                   ? 'border-input bg-muted text-foreground'
                   : 'border-input bg-card text-muted-foreground hover:bg-muted hover:text-foreground',
@@ -211,13 +212,58 @@ export function LogsPage() {
         </div>
 
         {logs.isLoading ? (
-          <div className="space-y-2 p-5">
-            {Array.from({ length: 6 }, (_, i) => (
-              <Skeleton key={i} className="h-10" />
-            ))}
-          </div>
+          <TableSkeleton
+            sticky
+            headerClassName="border-t-0"
+            rows={7}
+            columns={[
+              { header: '时间', skeletonWidth: 'w-24' },
+              { header: '状态', skeletonWidth: 'w-14', barClassName: 'h-5 rounded-full' },
+              { header: '模型', skeletonWidth: 'w-36' },
+              { header: '账号', className: 'hidden md:table-cell', skeletonWidth: 'w-28' },
+              { header: 'Token', align: 'right', className: 'hidden sm:table-cell', skeletonWidth: 'w-14' },
+              { header: '积分', align: 'right', className: 'hidden xl:table-cell', skeletonWidth: 'w-12' },
+              { header: '耗时', align: 'right', skeletonWidth: 'w-14' },
+              { header: '说明', className: 'hidden lg:table-cell', skeletonWidth: 'w-24' },
+            ]}
+          />
+        ) : logs.isError ? (
+          <Empty
+            icon={<AlertCircle className="text-danger" strokeWidth={1.75} />}
+            title="日志加载失败"
+            action={
+              <Button variant="outline" size="sm" onClick={() => logs.refetch()} disabled={logs.isFetching}>
+                <RefreshCw className={cn(logs.isFetching && 'animate-spin')} strokeWidth={1.75} />
+                重试加载
+              </Button>
+            }
+          >
+            {logs.error instanceof Error ? logs.error.message : '无法读取请求流水，请检查网关连接后重试。'}
+          </Empty>
         ) : !rows.length ? (
-          <Empty icon={<ScrollText strokeWidth={1.75} />} title={logs.data?.length ? '没有匹配的日志记录' : '没有日志'}>
+          <Empty
+            icon={<ScrollText strokeWidth={1.75} />}
+            title={logs.data?.length ? '没有匹配的日志记录' : '暂无请求日志'}
+            action={
+              logs.data?.length ? (
+                <Button
+                  variant="outline"
+                  size="sm"
+                  onClick={() => {
+                    setF('all')
+                    setQuery('')
+                  }}
+                >
+                  清空筛选条件
+                </Button>
+              ) : (
+                <Button variant="outline" size="sm" onClick={() => navigateToPlayground()}>
+                  <MessageSquare strokeWidth={1.75} />
+                  前往对话试炼场
+                </Button>
+              )
+            }
+          >
             {logs.data?.length ? '尝试调整筛选类型或清空搜索关键词。' : '发起一次对话或执行任务后，请求流水将在此实时展示。'}
           </Empty>
         ) : (
@@ -450,7 +496,7 @@ const LogRow = memo(function LogRow({
       tabIndex={0}
       role="button"
       aria-label={`查看 ${l.model ?? l.type} 请求诊断详情`}
-      className="cursor-pointer focus-visible:bg-black/[0.04] focus-visible:outline-none dark:focus-visible:bg-white/[0.05]"
+      className="cursor-pointer focus-visible:bg-black/[0.04] focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring/40 focus-visible:outline-none dark:focus-visible:bg-white/[0.05]"
     >
       <TD className="text-muted-foreground tabular font-sans text-xs whitespace-nowrap tabular-nums">
         {fmtDateTime(l.time)}

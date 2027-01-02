@@ -1,4 +1,5 @@
 import {
+  AlertCircle,
   ArrowUpDown,
   Ban,
   Check,
@@ -39,7 +40,7 @@ import { Dialog } from '@/components/ui/dialog'
 import { Input, Switch } from '@/components/ui/input'
 import { Menu, MenuContent, MenuItem, MenuLabel, MenuSeparator, MenuTrigger } from '@/components/ui/menu'
 import { Empty, ProviderAvatar, Segmented, Skeleton } from '@/components/ui/misc'
-import { Table, TD, TH, THead, TR } from '@/components/ui/table'
+import { Table, TableSkeleton, TD, TH, THead, TR } from '@/components/ui/table'
 import {
   useAccountSafety,
   useClearCooldowns,
@@ -378,6 +379,33 @@ export function ProvidersPage() {
         }}
       />
 
+      {(accounts.isError || providers.isError) && (
+        <div
+          role="alert"
+          className="border-danger/25 bg-danger/[0.06] mt-3 flex flex-wrap items-center justify-between gap-2.5 rounded-xl border px-4 py-3 text-[13px]"
+        >
+          <span className="text-danger flex min-w-0 items-center gap-2 break-words">
+            <AlertCircle className="size-4 shrink-0" strokeWidth={1.75} />
+            <span>
+              {accounts.isError ? '账号列表读取失败' : '供应商配置读取失败'}：
+              {((accounts.error ?? providers.error) as Error | null)?.message ?? '请检查网关连接'}
+            </span>
+          </span>
+          <Button
+            variant="outline"
+            size="sm"
+            onClick={() => {
+              void accounts.refetch()
+              void providers.refetch()
+              void pool.refetch()
+            }}
+          >
+            <RefreshCw className={cn((accounts.isFetching || providers.isFetching) && 'animate-spin')} strokeWidth={1.75} />
+            重试
+          </Button>
+        </div>
+      )}
+
       {/*
         栅格：账号表占满宽度，供应商卡放到下面一行（2026-11-07 桌面端修复）。
 
@@ -417,7 +445,7 @@ export function ProvidersPage() {
               </CardDescription>
             </div>
             <div className="flex w-full min-w-0 flex-wrap items-center gap-2 sm:w-auto">
-              <div className="relative w-full min-w-0 sm:w-52">
+              <div className="relative w-full min-w-0 sm:w-56">
                 <Search className="text-muted-foreground absolute top-1/2 left-2.5 size-4 -translate-y-1/2" strokeWidth={1.75} />
                 {/*
                   注意：`type="search"` + `autoComplete="off"` 是为了**挡住浏览器自动填充**
@@ -513,7 +541,7 @@ export function ProvidersPage() {
                 aria-selected={selectedProvider === ''}
                 onClick={() => setSelectedProvider('')}
                 className={cn(
-                  'inline-flex h-7 cursor-pointer items-center gap-1.5 rounded-lg border px-2.5 text-xs font-medium whitespace-nowrap transition-all duration-150 ease-[cubic-bezier(0.22,1,0.36,1)] active:scale-[0.98]',
+                  'focus-visible:ring-ring/40 inline-flex h-7 cursor-pointer items-center gap-1.5 rounded-lg border px-2.5 text-xs font-medium whitespace-nowrap transition-[background-color,color,border-color,transform] duration-150 ease-[cubic-bezier(0.22,1,0.36,1)] outline-none focus-visible:ring-[3px] active:scale-[0.98]',
                   selectedProvider === ''
                     ? 'border-black/[0.12] bg-[#1D1D1F] text-white shadow-xs dark:border-white/[0.16] dark:bg-zinc-100 dark:text-[#09090B]'
                     : 'border-transparent bg-black/[0.04] text-muted-foreground hover:bg-black/[0.07] hover:text-foreground dark:bg-white/[0.05] dark:hover:bg-white/[0.09]',
@@ -540,7 +568,7 @@ export function ProvidersPage() {
                     aria-selected={active}
                     onClick={() => setSelectedProvider(active ? '' : tab.id)}
                     className={cn(
-                      'inline-flex h-7 max-w-full cursor-pointer items-center gap-1.5 rounded-lg border px-2.5 text-xs font-medium whitespace-nowrap transition-all duration-150 ease-[cubic-bezier(0.22,1,0.36,1)] active:scale-[0.98]',
+                      'focus-visible:ring-ring/40 inline-flex h-7 max-w-full cursor-pointer items-center gap-1.5 rounded-lg border px-2.5 text-xs font-medium whitespace-nowrap transition-[background-color,color,border-color,transform] duration-150 ease-[cubic-bezier(0.22,1,0.36,1)] outline-none focus-visible:ring-[3px] active:scale-[0.98]',
                       active
                         ? 'border-black/[0.12] bg-[#1D1D1F] text-white shadow-xs dark:border-white/[0.16] dark:bg-zinc-100 dark:text-[#09090B]'
                         : 'border-transparent bg-black/[0.04] text-foreground/85 hover:bg-black/[0.07] hover:text-foreground dark:bg-white/[0.05] dark:hover:bg-white/[0.09]',
@@ -569,6 +597,13 @@ export function ProvidersPage() {
             loading={accounts.isLoading}
             providerName={providerName}
             query={q}
+            hasActiveFilter={Boolean(q.trim() || filter !== 'all' || selectedProvider)}
+            onClearFilter={() => {
+              setQ('')
+              setFilter('all')
+              setSelectedProvider('')
+            }}
+            onAddAccount={() => setAdding(true)}
             groupByProvider={viewMode === 'grouped' && !selectedProvider}
             providerOrder={providerOrder}
             onOpenProvider={(pid) => {
@@ -626,7 +661,15 @@ export function ProvidersPage() {
                 onCommit={(order) => setOrder.mutate({ order, disabled: providers.data?.disabled ?? [] })}
               />
             ) : providers.isLoading ? (
-              Array.from({ length: 6 }, (_, i) => <Skeleton key={i} className="mx-3 my-3 h-10" />)
+              Array.from({ length: 6 }, (_, i) => (
+                <div key={i} className="flex items-center gap-3 px-3 py-2.5">
+                  <Skeleton className="size-9 shrink-0 rounded-lg" />
+                  <div className="min-w-0 flex-1 space-y-1.5">
+                    <Skeleton className="h-3.5 w-28" />
+                    <Skeleton className="h-3 w-36 max-w-full" />
+                  </div>
+                </div>
+              ))
             ) : (
               providerList.map((p) => {
                 const list = byProvider.get(p.id) ?? []
@@ -822,6 +865,9 @@ export function AccountsTable({
   providerName,
   compact,
   query,
+  hasActiveFilter,
+  onClearFilter,
+  onAddAccount,
   groupByProvider,
   providerOrder,
   onOpenProvider,
@@ -836,6 +882,9 @@ export function AccountsTable({
    * 空列表时看不出是「搜索词是密钥」还是「账号真没了」。
    */
   query?: string
+  hasActiveFilter?: boolean
+  onClearFilter?: () => void
+  onAddAccount?: () => void
   /** 是否按供应商分组并支持折叠/展开（主账号页默认开启）。 */
   groupByProvider?: boolean
   /** 分组展示顺序（优先按主列表的供应商顺序排列）。 */
@@ -974,18 +1023,42 @@ export function AccountsTable({
 
   if (loading)
     return (
-      <div className="space-y-2 px-5 pb-5">
-        {Array.from({ length: 5 }, (_, i) => (
-          <Skeleton key={i} className="h-10" />
-        ))}
-      </div>
+      <TableSkeleton
+        sticky={!compact}
+        rows={compact ? 4 : 6}
+        columns={[
+          ...(selectable ? [{ header: '', className: 'w-9 pr-0', skeletonWidth: 'w-4', barClassName: 'h-4 rounded' }] : []),
+          { header: '账号', lines: 2, skeletonWidth: 'w-32', secondaryWidth: 'w-40' },
+          ...(showProviderCol ? [{ header: '供应商', className: 'hidden md:table-cell', skeletonWidth: 'w-24' }] : []),
+          { header: '状态', skeletonWidth: 'w-16', barClassName: 'h-5 rounded-full' },
+          { header: '积分', align: 'right', lines: 2, skeletonWidth: 'w-16', secondaryWidth: 'w-20' },
+          ...(!compact ? [{ header: '成功 / 失败', align: 'right' as const, className: 'hidden lg:table-cell', skeletonWidth: 'w-14' }] : []),
+          { header: '最近成功', className: compact ? 'hidden 2xl:table-cell' : 'hidden sm:table-cell', skeletonWidth: 'w-16' },
+          { header: '', className: 'w-10', skeletonWidth: 'w-6' },
+        ]}
+      />
     )
   if (!rows.length) {
     const term = (query ?? '').trim()
     // 密钥形态：`sk-` 开头，或一长串无空格字符 —— 都不可能匹配昵称/UID。
     const looksLikeKey = term.startsWith('sk-') || term.length >= 24
     return (
-      <Empty icon={<Users strokeWidth={1.75} />} title={looksLikeKey ? '搜索内容看起来像密钥，不是账号' : '没有符合条件的账号'}>
+      <Empty
+        icon={<Users strokeWidth={1.75} />}
+        title={looksLikeKey ? '搜索内容看起来像密钥，不是账号' : '没有符合条件的账号'}
+        action={
+          hasActiveFilter && onClearFilter ? (
+            <Button variant="outline" size="sm" onClick={onClearFilter}>
+              清空筛选条件
+            </Button>
+          ) : onAddAccount ? (
+            <Button variant="outline" size="sm" onClick={onAddAccount}>
+              <Plus strokeWidth={1.75} />
+              添加账号
+            </Button>
+          ) : undefined
+        }
+      >
         {looksLikeKey
           ? `搜索词是 ${term.slice(0, 6)}…（${term.length} 字符），这更像 API 密钥。清空搜索框即可看到全部账号。`
           : '换个筛选条件，或点右上角「添加账号」。'}

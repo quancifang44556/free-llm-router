@@ -1,5 +1,6 @@
 import {
   Activity,
+  AlertCircle,
   ArrowLeftRight,
   Banknote,
   Calendar,
@@ -12,6 +13,7 @@ import {
   RefreshCw,
   Search,
   TrendingUp,
+  Users,
   X,
 } from 'lucide-react'
 import { Fragment, useEffect, useMemo, useRef, useState } from 'react'
@@ -22,7 +24,7 @@ import { Button } from '@/components/ui/button'
 import { Card, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
 import { Input } from '@/components/ui/input'
 import { Empty, Progress, Segmented, Skeleton } from '@/components/ui/misc'
-import { Table, TD, TH, THead, TR } from '@/components/ui/table'
+import { Table, TableSkeleton, TD, TH, THead, TR } from '@/components/ui/table'
 import {
   currentCstDate,
   currentCstMonth,
@@ -640,6 +642,24 @@ export function CreditsDailyPanel() {
       </Card>
 
       {/* 6 张 Bento 核心指标卡 */}
+      {summary.isError && (
+        <div
+          role="alert"
+          className="border-danger/25 bg-danger/[0.06] flex flex-wrap items-center justify-between gap-2.5 rounded-xl border px-4 py-3 text-[13px]"
+        >
+          <span className="text-danger flex min-w-0 items-center gap-2 break-words">
+            <AlertCircle className="size-4 shrink-0" strokeWidth={1.75} />
+            <span>
+              积分账本读取失败：{summary.error instanceof Error ? summary.error.message : '请检查网关连接后重试'}
+            </span>
+          </span>
+          <Button variant="outline" size="sm" onClick={() => void summary.refetch()} disabled={summary.isFetching}>
+            <RefreshCw className={cn(summary.isFetching && 'animate-spin')} strokeWidth={1.75} />
+            重试加载
+          </Button>
+        </div>
+      )}
+
       <div className="grid grid-cols-2 gap-2.5 sm:gap-3 md:grid-cols-3 xl:grid-cols-6">
         <StatCard
           label="实测消耗积分"
@@ -839,14 +859,48 @@ export function CreditsDailyPanel() {
         </CardHeader>
 
         {!d ? (
-          <div className="space-y-2 px-5 pb-5">
-            {Array.from({ length: 6 }, (_, i) => (
-              <Skeleton key={i} className="h-10" />
-            ))}
-          </div>
+          <TableSkeleton
+            rows={6}
+            columns={
+              groupBy === 'account'
+                ? [
+                    { header: '', className: 'w-8 pr-0', skeletonWidth: 'w-4' },
+                    { header: '账号', lines: 2, skeletonWidth: 'w-28', secondaryWidth: 'w-24' },
+                    { header: '对比', className: 'hidden w-[12%] lg:table-cell', skeletonWidth: 'w-full' },
+                    { header: '实测扣费', align: 'right', skeletonWidth: 'w-14' },
+                    { header: '快照消耗', align: 'right', skeletonWidth: 'w-14' },
+                    { header: '入账', align: 'right', className: 'hidden md:table-cell', skeletonWidth: 'w-12' },
+                    { header: '请求数', align: 'right', skeletonWidth: 'w-10' },
+                    { header: '输入 Token', align: 'right', className: 'hidden xl:table-cell', skeletonWidth: 'w-16' },
+                    { header: '输出 Token', align: 'right', className: 'hidden xl:table-cell', skeletonWidth: 'w-16' },
+                    { header: '合计 Token', align: 'right', className: 'hidden sm:table-cell', skeletonWidth: 'w-16' },
+                  ]
+                : [
+                    { header: '', className: 'w-8 pr-0', skeletonWidth: 'w-4' },
+                    { header: '模型 ID', skeletonWidth: 'w-40' },
+                    { header: hasCreditData ? '积分占比' : 'Token 占比', className: 'hidden w-[18%] md:table-cell', skeletonWidth: 'w-full' },
+                    { header: '消耗积分', align: 'right', skeletonWidth: 'w-14' },
+                    { header: '官网参考价', align: 'right', className: 'hidden sm:table-cell', skeletonWidth: 'w-14' },
+                    { header: '请求数', align: 'right', skeletonWidth: 'w-10' },
+                    { header: '输入 Token', align: 'right', className: 'hidden lg:table-cell', skeletonWidth: 'w-16' },
+                    { header: '输出 Token', align: 'right', className: 'hidden lg:table-cell', skeletonWidth: 'w-16' },
+                    { header: '合计 Token', align: 'right', className: 'hidden sm:table-cell', skeletonWidth: 'w-16' },
+                  ]
+            }
+          />
         ) : groupBy === 'account' ? (
           filteredAccounts.length === 0 ? (
-            <Empty title={kw ? '没有匹配的账号记录' : '当前周期暂无账号活动记录'}>
+            <Empty
+              icon={<Users strokeWidth={1.75} />}
+              title={kw ? '没有匹配的账号记录' : '当前周期暂无账号活动记录'}
+              action={
+                kw ? (
+                  <Button variant="outline" size="sm" onClick={() => setSearch('')}>
+                    清空搜索
+                  </Button>
+                ) : undefined
+              }
+            >
               {kw ? '尝试更换关键词或清空搜索框。' : '产生对话请求或余额快照采样后，这里会展示全量账号账本。'}
             </Empty>
           ) : (
@@ -1029,7 +1083,17 @@ export function CreditsDailyPanel() {
             </Table>
           )
         ) : filteredModels.length === 0 ? (
-          <Empty title={kw ? '没有匹配的模型记录' : '当前周期暂无模型调用记录'}>
+          <Empty
+            icon={<Layers strokeWidth={1.75} />}
+            title={kw ? '没有匹配的模型记录' : '当前周期暂无模型调用记录'}
+            action={
+              kw ? (
+                <Button variant="outline" size="sm" onClick={() => setSearch('')}>
+                  清空搜索
+                </Button>
+              ) : undefined
+            }
+          >
             {kw ? '尝试更换关键词或清空搜索框。' : '产生模型调用后，这里会展示全量模型积分与 Token 分摊。'}
           </Empty>
         ) : (

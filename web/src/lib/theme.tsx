@@ -28,6 +28,7 @@ export function ThemeProvider({ children }: { children: ReactNode }) {
   const resolved = theme === 'system' ? (systemDark ? 'dark' : 'light') : theme
   useEffect(() => {
     document.documentElement.classList.toggle('dark', resolved === 'dark')
+    document.documentElement.style.colorScheme = resolved
   }, [resolved])
 
   const setTheme = useCallback((t: Theme) => {

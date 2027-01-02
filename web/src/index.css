@@ -27,13 +27,17 @@
 }
 
 :root {
+  color-scheme: light;
   --ease-fluid: cubic-bezier(0.22, 1, 0.36, 1);
+  --vt-exit: 130ms;
+  --vt-enter: 180ms;
+  --vt-move: 220ms;
   --background: #F5F5F7;
   --foreground: #1D1D1F;
   --card: #FFFFFF;
   --popover: #FFFFFF;
   --muted: #ECECEF;
-  --muted-foreground: #6E6E73;
+  --muted-foreground: #5E5E64;
   --border: rgba(0, 0, 0, 0.06);
   --input: rgba(0, 0, 0, 0.09);
   --ring: #0071E3;
@@ -50,6 +54,7 @@
 }
 
 .dark {
+  color-scheme: dark;
   --background: #09090B;
   --foreground: #EDEDEF;
   --card: #121215;
@@ -82,6 +87,137 @@
   }
 }
 
+@keyframes vt-fade-kf {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+@keyframes vt-panel-in-kf {
+  from {
+    opacity: 0;
+    transform: translateY(4px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes skeleton-shimmer {
+  0% {
+    background-position: 100% 0;
+  }
+  100% {
+    background-position: -100% 0;
+  }
+}
+
+@keyframes field-shake {
+  0%, 100% {
+    transform: translateX(0);
+  }
+  20% {
+    transform: translateX(-4px);
+  }
+  45% {
+    transform: translateX(4px);
+  }
+  70% {
+    transform: translateX(-2px);
+  }
+  88% {
+    transform: translateX(2px);
+  }
+}
+
+@keyframes dialog-overlay-in {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+@keyframes dialog-content-in {
+  from {
+    opacity: 0;
+    transform: scale(0.97) translateY(4px);
+  }
+  to {
+    opacity: 1;
+    transform: scale(1) translateY(0);
+  }
+}
+
+@keyframes sheet-right-in {
+  from {
+    opacity: 0.92;
+    transform: translateX(24px);
+  }
+  to {
+    opacity: 1;
+    transform: translateX(0);
+  }
+}
+
+@keyframes sheet-left-in {
+  from {
+    opacity: 0.92;
+    transform: translateX(-24px);
+  }
+  to {
+    opacity: 1;
+    transform: translateX(0);
+  }
+}
+
+@keyframes menu-in {
+  from {
+    opacity: 0;
+    transform: scale(0.97) translateY(-3px);
+  }
+  to {
+    opacity: 1;
+    transform: scale(1) translateY(0);
+  }
+}
+
+/* Live Root：避免 ViewTransition 冻结顶栏/侧栏 hover 与点击状态 */
+::view-transition {
+  pointer-events: none;
+}
+
+::view-transition-old(root) {
+  display: none;
+}
+
+::view-transition-new(root) {
+  animation: none;
+}
+
+/* 横向页面 / Tab 切换：仅克制纯淡入淡出，禁止左右滑动暗示虚假层级 */
+::view-transition-old(.vt-fade) {
+  animation: var(--vt-exit) ease-in both vt-fade-kf reverse;
+}
+
+::view-transition-new(.vt-fade) {
+  animation: var(--vt-enter) var(--ease-fluid) 40ms both vt-fade-kf;
+}
+
+/* 局部面板 / 参数侧栏展开收起：轻量透明度与 4px 纵移 */
+::view-transition-old(.vt-panel) {
+  animation: var(--vt-exit) ease-in both vt-panel-in-kf reverse;
+}
+
+::view-transition-new(.vt-panel) {
+  animation: var(--vt-move) var(--ease-fluid) both vt-panel-in-kf;
+}
+
 @layer base {
   * {
     border-color: var(--border);
@@ -107,6 +243,7 @@
     -moz-osx-font-smoothing: grayscale;
     font-optical-sizing: auto;
     -webkit-text-size-adjust: 100%;
+    -webkit-tap-highlight-color: transparent;
   }
   body {
     @apply bg-background text-foreground min-w-0 font-sans text-sm;
@@ -117,6 +254,9 @@
   }
   :where(main, [role='dialog']) {
     overflow-wrap: anywhere;
+  }
+  :where(button, [role='button'], a) {
+    touch-action: manipulation;
   }
   :where(button:enabled, [role='button'], a.inline-flex) {
     @apply active:scale-[0.98];
@@ -139,6 +279,84 @@
   -webkit-backdrop-filter: blur(24px) saturate(180%);
 }
 
+@utility skeleton-shimmer {
+  background-color: rgba(0, 0, 0, 0.05);
+  background-image: linear-gradient(
+    90deg,
+    rgba(0, 0, 0, 0) 0%,
+    rgba(255, 255, 255, 0.55) 50%,
+    rgba(0, 0, 0, 0) 100%
+  );
+  background-size: 200% 100%;
+  animation: skeleton-shimmer 1.5s linear infinite;
+}
+
+.dark .skeleton-shimmer {
+  background-color: rgba(255, 255, 255, 0.06);
+  background-image: linear-gradient(
+    90deg,
+    rgba(255, 255, 255, 0) 0%,
+    rgba(255, 255, 255, 0.07) 50%,
+    rgba(255, 255, 255, 0) 100%
+  );
+  background-size: 200% 100%;
+}
+
+.field-shake {
+  animation: field-shake 280ms var(--ease-fluid);
+}
+
+.login-dot-grid {
+  background-image: radial-gradient(circle, rgba(0, 0, 0, 0.085) 1px, transparent 1px);
+  background-size: 24px 24px;
+  mask-image: radial-gradient(ellipse 72% 62% at 50% 44%, #000 32%, transparent 100%);
+  -webkit-mask-image: radial-gradient(ellipse 72% 62% at 50% 44%, #000 32%, transparent 100%);
+}
+
+.dark .login-dot-grid {
+  background-image: radial-gradient(circle, rgba(255, 255, 255, 0.08) 1px, transparent 1px);
+}
+
+.radix-overlay[data-state='open'] {
+  animation: dialog-overlay-in 160ms var(--ease-fluid) both;
+}
+
+.radix-overlay[data-state='closed'] {
+  animation: dialog-overlay-in 120ms ease-in reverse both;
+}
+
+.radix-dialog[data-state='open'] {
+  animation: dialog-content-in 180ms var(--ease-fluid) both;
+}
+
+.radix-dialog[data-state='closed'] {
+  animation: dialog-content-in 120ms ease-in reverse both;
+}
+
+.radix-sheet-right[data-state='open'] {
+  animation: sheet-right-in 210ms var(--ease-fluid) both;
+}
+
+.radix-sheet-right[data-state='closed'] {
+  animation: sheet-right-in 140ms ease-in reverse both;
+}
+
+.radix-sheet-left[data-state='open'] {
+  animation: sheet-left-in 200ms var(--ease-fluid) both;
+}
+
+.radix-sheet-left[data-state='closed'] {
+  animation: sheet-left-in 140ms ease-in reverse both;
+}
+
+.radix-menu[data-state='open'] {
+  animation: menu-in 150ms var(--ease-fluid) both;
+}
+
+.radix-menu[data-state='closed'] {
+  animation: menu-in 110ms ease-in reverse both;
+}
+
 @utility no-scrollbar {
   scrollbar-width: none;
   -ms-overflow-style: none;
@@ -150,10 +368,23 @@
 }
 
 @media (prefers-reduced-motion: reduce) {
+  ::view-transition-old(*),
+  ::view-transition-new(*),
+  ::view-transition-group(*) {
+    animation-duration: 0s !important;
+    animation-delay: 0s !important;
+  }
   :where(button, [role='button'], a.inline-flex):active {
     scale: 1 !important;
   }
-  .view-transition {
+  .view-transition,
+  .skeleton-shimmer,
+  .field-shake,
+  .radix-overlay,
+  .radix-dialog,
+  .radix-sheet-right,
+  .radix-sheet-left,
+  .radix-menu {
     animation: none !important;
   }
   *,

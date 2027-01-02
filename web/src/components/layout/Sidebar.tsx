@@ -1,4 +1,6 @@
 import { BookOpen, Coins, LogOut, Route } from 'lucide-react'
+import { useCallback, useLayoutEffect, useRef, useState } from 'react'
+import { Skeleton } from '@/components/ui/misc'
 import { useAccounts, usePool } from '@/lib/queries'
 import { effectiveAvailableCredits, effectiveExpiringCredits, isStandardCreditAccount } from '@/lib/status'
 import { useUpdateStatus } from '@/lib/update'
@@ -11,6 +13,56 @@ export function Sidebar({ view, onNavigate, onLogout }: { view: View; onNavigate
   const accounts = useAccounts()
   const updateQ = useUpdateStatus(true)
   const c = pool.data
+
+  const navRef = useRef<HTMLElement>(null)
+  const itemRefs = useRef<Map<View, HTMLButtonElement>>(new Map())
+  const readyRef = useRef(false)
+  const [indicator, setIndicator] = useState<{ y: number; h: number; x: number; w: number; ready: boolean; animated: boolean }>({
+    y: 0,
+    h: 0,
+    x: 0,
+    w: 0,
+    ready: false,
+    animated: false,
+  })
+
+  const measureIndicator = useCallback(
+    (animate: boolean) => {
+      const nav = navRef.current
+      const btn = itemRefs.current.get(view)
+      if (!nav || !btn || !btn.offsetHeight) {
+        readyRef.current = false
+        setIndicator((prev) => (prev.ready ? { ...prev, ready: false } : prev))
+        return
+      }
+      const next = {
+        y: btn.offsetTop,
+        h: btn.offsetHeight,
+        x: btn.offsetLeft,
+        w: btn.offsetWidth,
+      }
+      setIndicator((prev) => {
+        if (prev.ready && prev.y === next.y && prev.h === next.h && prev.x === next.x && prev.w === next.w) {
+          return prev
+        }
+        return { ...next, ready: true, animated: animate && readyRef.current }
+      })
+      readyRef.current = true
+    },
+    [view],
+  )
+
+  useLayoutEffect(() => {
+    measureIndicator(true)
+  }, [measureIndicator])
+
+  useLayoutEffect(() => {
+    const nav = navRef.current
+    if (!nav || typeof ResizeObserver === 'undefined') return
+    const ro = new ResizeObserver(() => measureIndicator(false))
+    ro.observe(nav)
+    return () => ro.disconnect()
+  }, [measureIndicator])
 
   const activeAccounts = (accounts.data ?? []).filter(
     (a) => !a.disabled && !a.needsRelogin && isStandardCreditAccount(a),
@@ -42,7 +94,7 @@ export function Sidebar({ view, onNavigate, onLogout }: { view: View; onNavigate
               <button
                 type="button"
                 onClick={() => onNavigate('config?group=status')}
-                className="shrink-0 cursor-pointer rounded-full bg-[#0071E3]/12 px-1.5 py-px text-[10px] font-medium text-[#0071E3] transition-colors hover:bg-[#0071E3]/20 dark:bg-[#0A84FF]/20 dark:text-[#409CFF]"
+                className="focus-visible:ring-ring/40 shrink-0 cursor-pointer rounded-full bg-[#0071E3]/12 px-1.5 py-px text-[10px] font-medium text-[#0071E3] transition-colors outline-none hover:bg-[#0071E3]/20 focus-visible:ring-[3px] dark:bg-[#0A84FF]/20 dark:text-[#409CFF]"
                 title={updateQ.data.latest ? `发现新版本 v${updateQ.data.latest.version}` : '发现新版本'}
               >
                 有新版
@@ -52,7 +104,23 @@ export function Sidebar({ view, onNavigate, onLogout }: { view: View; onNavigate
         </div>
       </div>
 
-      <nav className="no-scrollbar flex-1 space-y-5 overflow-y-auto px-3 py-4">
+      <nav ref={navRef} className="no-scrollbar relative flex-1 space-y-5 overflow-y-auto px-3 py-4" aria-label="主导航">
+        {indicator.ready && (
+          <div
+            aria-hidden="true"
+            className={cn(
+              'pointer-events-none absolute top-0 left-0 rounded-lg bg-[#0071E3]/[0.09] dark:bg-[#0A84FF]/[0.15]',
+              indicator.animated && 'transition-[transform,height,width] duration-200 ease-[cubic-bezier(0.22,1,0.36,1)] motion-reduce:transition-none',
+            )}
+            style={{
+              width: `${indicator.w}px`,
+              height: `${indicator.h}px`,
+              transform: `translate3d(${indicator.x}px, ${indicator.y}px, 0)`,
+            }}
+          >
+            <span className="absolute top-1/2 left-0 h-4 w-[2.5px] -translate-y-1/2 rounded-full bg-[#0071E3] dark:bg-[#0A84FF]" />
+          </div>
+        )}
         {NAV.map((g) => (
           <div key={g.group}>
             <div className="text-muted-foreground/75 mb-1.5 px-2.5 text-[11px] font-medium tracking-wider">{g.group}</div>
@@ -62,14 +130,21 @@ export function Sidebar({ view, onNavigate, onLogout }: { view: View; onNavigate
                 return (
                   <button
                     key={it.view}
+                    ref={(node) => {
+                      if (node) itemRefs.current.set(it.view, node)
+                      else itemRefs.current.delete(it.view)
+                    }}
                     type="button"
                     onClick={() => onNavigate(it.view)}
                     aria-current={active ? 'page' : undefined}
                     className={cn(
-                      'flex h-9.5 w-full min-w-0 cursor-pointer items-center gap-2.5 rounded-lg px-2.5 text-[13.5px] lg:h-8.5 lg:text-[13px]',
+                      'focus-visible:ring-ring/40 relative z-10 flex h-9.5 w-full min-w-0 cursor-pointer items-center gap-2.5 rounded-lg px-2.5 text-[13.5px] outline-none focus-visible:ring-[3px] lg:h-8.5 lg:text-[13px]',
                       'transition-[background-color,color,transform] duration-150 ease-[cubic-bezier(0.22,1,0.36,1)] active:scale-[0.98] motion-reduce:active:scale-100',
                       active
-                        ? 'bg-[#0071E3]/[0.09] text-[#0071E3] font-medium dark:bg-[#0A84FF]/[0.15] dark:text-[#409CFF]'
+                        ? cn(
+                            'text-[#0071E3] font-medium dark:text-[#409CFF]',
+                            !indicator.ready && 'bg-[#0071E3]/[0.09] dark:bg-[#0A84FF]/[0.15]',
+                          )
                         : 'text-muted-foreground hover:bg-black/[0.04] hover:text-foreground dark:hover:bg-white/[0.05]',
                     )}
                   >
@@ -100,9 +175,13 @@ export function Sidebar({ view, onNavigate, onLogout }: { view: View; onNavigate
               </span>
               <span className="truncate">网关运行中</span>
             </span>
-            <span className="text-muted-foreground shrink-0 font-sans text-[11.5px] font-medium tabular-nums">
-              {c ? `${c.healthy}/${c.total} 可用` : '读取中…'}
-            </span>
+            {c ? (
+              <span className="text-muted-foreground shrink-0 font-sans text-[11.5px] font-medium tabular-nums">
+                {c.healthy}/{c.total} 可用
+              </span>
+            ) : (
+              <Skeleton className="h-3.5 w-14 rounded-md" />
+            )}
           </div>
 
           <div className="mt-2 flex min-w-0 flex-wrap items-center justify-between gap-x-2 gap-y-1 border-t border-black/[0.05] pt-2 text-[11.5px] dark:border-white/[0.06]">
@@ -110,17 +189,21 @@ export function Sidebar({ view, onNavigate, onLogout }: { view: View; onNavigate
               <Coins className="size-3.5 shrink-0" strokeWidth={1.75} />
               <span className="truncate">可用积分</span>
             </span>
-            <span
-              className="font-sans font-semibold tracking-tight tabular-nums"
-              title={accounts.data ? `合计 ${fmtInt(totalCredits)} 积分` : undefined}
-            >
-              {accounts.data ? fmtCompact(totalCredits) : '—'}
-              {expiringCredits > 0 && (
-                <span className="ml-1 font-normal text-[#B25E00] dark:text-[#FF9F0A]" title={`含临期 ${fmtInt(expiringCredits)} 积分`}>
-                  (临期 {fmtCompact(expiringCredits)})
-                </span>
-              )}
-            </span>
+            {accounts.data ? (
+              <span
+                className="font-sans font-semibold tracking-tight tabular-nums"
+                title={`合计 ${fmtInt(totalCredits)} 积分`}
+              >
+                {fmtCompact(totalCredits)}
+                {expiringCredits > 0 && (
+                  <span className="ml-1 font-normal text-[#B25E00] dark:text-[#FF9F0A]" title={`含临期 ${fmtInt(expiringCredits)} 积分`}>
+                    (临期 {fmtCompact(expiringCredits)})
+                  </span>
+                )}
+              </span>
+            ) : (
+              <Skeleton className="h-3.5 w-12 rounded-md" />
+            )}
           </div>
         </div>
 
@@ -129,7 +212,7 @@ export function Sidebar({ view, onNavigate, onLogout }: { view: View; onNavigate
             href="https://github.com/NandaNg314/free-llm-router#readme"
             target="_blank"
             rel="noopener noreferrer"
-            className="text-muted-foreground flex h-9 w-full min-w-0 cursor-pointer items-center gap-2.5 rounded-lg px-2.5 text-[12.5px] transition-colors hover:bg-black/[0.04] hover:text-foreground sm:hidden dark:hover:bg-white/[0.06]"
+            className="text-muted-foreground focus-visible:ring-ring/40 flex h-9 w-full min-w-0 cursor-pointer items-center gap-2.5 rounded-lg px-2.5 text-[12.5px] transition-colors outline-none hover:bg-black/[0.04] hover:text-foreground focus-visible:ring-[3px] sm:hidden dark:hover:bg-white/[0.06]"
           >
             <BookOpen className="size-[15px] shrink-0" strokeWidth={1.75} />
             <span className="truncate">项目文档</span>
@@ -137,7 +220,7 @@ export function Sidebar({ view, onNavigate, onLogout }: { view: View; onNavigate
           <button
             type="button"
             onClick={onLogout}
-            className="text-muted-foreground flex h-9 w-full min-w-0 cursor-pointer items-center gap-2.5 rounded-lg px-2.5 text-[12.5px] transition-colors hover:bg-black/[0.04] hover:text-foreground lg:h-8.5 dark:hover:bg-white/[0.06]"
+            className="text-muted-foreground focus-visible:ring-ring/40 flex h-9 w-full min-w-0 cursor-pointer items-center gap-2.5 rounded-lg px-2.5 text-[12.5px] transition-colors outline-none hover:bg-black/[0.04] hover:text-foreground focus-visible:ring-[3px] lg:h-8.5 dark:hover:bg-white/[0.06]"
           >
             <LogOut className="size-[15px] shrink-0" strokeWidth={1.75} />
             <span className="truncate">退出登录</span>

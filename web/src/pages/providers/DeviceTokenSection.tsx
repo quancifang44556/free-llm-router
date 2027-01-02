@@ -16,6 +16,7 @@ import { Button } from '@/components/ui/button'
 import { Segmented } from '@/components/ui/misc'
 import { api } from '@/lib/api'
 import { cn, fmtInt } from '@/lib/utils'
+import { PersonaSection } from './PersonaSection'
 
 type DeviceTokenHostRuntime = 'windows' | 'macos' | 'linux' | 'docker' | 'android-chroot' | 'workers'
 type DeviceTokenWinSdkIssue =
@@ -51,8 +52,8 @@ interface DeviceTokenStatus {
   downgraded?: boolean
   expired?: boolean
   maxAgeSeconds?: number | null
-  mode: 'account_push' | 'file' | 'auto' | 'push' | 'static' | 'none'
-  source: 'account_push' | 'file' | 'push' | 'auto' | 'credential' | 'static' | 'none'
+  mode: 'account_push' | 'persona' | 'file' | 'auto' | 'push' | 'static' | 'none'
+  source: 'account_push' | 'persona' | 'file' | 'push' | 'auto' | 'credential' | 'static' | 'none'
   tokenPrefix: string
   tokenLen: number
   updatedAt: number
@@ -63,10 +64,18 @@ interface DeviceTokenStatus {
   fileError: string
   auto: DeviceTokenAutoStatus
   host?: DeviceTokenHostInfo
+  persona?: {
+    enabled: boolean
+    readyCount: number
+    managedCount: number
+    strictAccountIsolation: boolean
+    refreshIntervalMs: number
+  }
 }
 
 const SOURCE_LABELS: Record<DeviceTokenStatus['source'], string> = {
   account_push: '按号独立推送',
+  persona: '服务器自生成 (Persona)',
   file: '文件热读',
   auto: 'Windows 本机自动',
   push: '手机 / 远程推送',
@@ -157,6 +166,17 @@ function computeHealthMeter(status: DeviceTokenStatus | undefined, now: number):
     }
   }
   if (!status.ready) {
+    if (status.mode === 'persona' || status.persona?.enabled) {
+      return {
+        pct: 0,
+        barClass: 'bg-[#0071E3]/40 dark:bg-[#0A84FF]/40',
+        leftText: `已开启服务器自生成（Persona），当前就绪 ${status.persona?.readyCount ?? 0}/${status.persona?.managedCount ?? 0}，正在等待出票…`,
+        rightText: '生成中',
+        dotClass: 'bg-[#0071E3] dark:bg-[#0A84FF]',
+        stateLabel: '待出票',
+        isSoon: false,
+      }
+    }
     const issue = status.host?.sdkIssue
     const leftText =
       status.host?.runtime === 'windows' && (issue === 'overseas_only' || issue === 'arch_unsupported' || !status.host.sdkDetected)
@@ -289,11 +309,18 @@ export function DeviceTokenBanner({
   if (status) {
     if (status.ready) {
       metaParts.push(SOURCE_LABELS[status.source])
+      if (status.source === 'persona' && status.persona) {
+        metaParts.push(`按号就绪 ${status.persona.readyCount}/${status.persona.managedCount}`)
+      }
       if (status.updatedAt > 0) metaParts.push(`${fmtRelativeTime(status.updatedAt)}更新`)
       if (status.expiresAt > now) metaParts.push(`剩余 ${fmtCountdown(status.expiresAt - now)}`)
-      else if (status.auto.enabled && status.auto.nextAttemptAt > now) {
+      else if (status.source === 'persona' && status.persona) {
+        metaParts.push(`每 ${Math.round(status.persona.refreshIntervalMs / 1000)}s 重签`)
+      } else if (status.auto.enabled && status.auto.nextAttemptAt > now) {
         metaParts.push(`下次刷新 ${fmtCountdown(status.auto.nextAttemptAt - now)}后`)
       }
+    } else if (status.mode === 'persona' || status.persona?.enabled) {
+      metaParts.push(`服务器自生成已开启 · 就绪 ${status.persona?.readyCount ?? 0}/${status.persona?.managedCount ?? 0}`)
     } else if (status.host?.runtime === 'windows') {
       const issue = status.host.sdkIssue
       if (issue === 'overseas_only') metaParts.push('仅检测到国际版 SDK，请改安装国服 www.workbuddy.cn')
@@ -456,7 +483,13 @@ export function DeviceTokenSection() {
                 {SOURCE_LABELS[status.source]}
               </div>
               <div className="text-muted-foreground truncate text-[10.5px]">
-                {status.platform ? `声明平台：${status.platform}` : status.pushedAccountCount > 0 ? `按号有效 ${status.pushedAccountCount}` : '—'}
+                {status.source === 'persona' && status.persona
+                  ? `按号就绪 ${status.persona.readyCount}/${status.persona.managedCount}`
+                  : status.platform
+                    ? `声明平台：${status.platform}`
+                    : status.pushedAccountCount > 0
+                      ? `按号有效 ${status.pushedAccountCount}`
+                      : '—'}
               </div>
             </div>
             <div className="min-w-0 rounded-lg border border-black/[0.05] bg-white px-2.5 py-2 dark:border-white/[0.06] dark:bg-[#141418]">
@@ -487,13 +520,15 @@ export function DeviceTokenSection() {
             <div className="min-w-0 rounded-lg border border-black/[0.05] bg-white px-2.5 py-2 dark:border-white/[0.06] dark:bg-[#141418]">
               <div className="text-muted-foreground truncate text-[10.5px]">刷新节奏 / 上限</div>
               <div className="mt-0.5 truncate font-sans text-[12px] font-medium tabular-nums">
-                {status.auto.enabled
-                  ? '每 4 分钟自动'
-                  : status.expiresAt > now
-                    ? `剩 ${fmtCountdown(status.expiresAt - now)}`
-                    : status.fileConfigured
-                      ? '文件 5s 热读'
-                      : '待配置'}
+                {status.source === 'persona' && status.persona
+                  ? `每 ${Math.round(status.persona.refreshIntervalMs / 1000)}s 重签`
+                  : status.auto.enabled
+                    ? '每 4 分钟自动'
+                    : status.expiresAt > now
+                      ? `剩 ${fmtCountdown(status.expiresAt - now)}`
+                      : status.fileConfigured
+                        ? '文件 5s 热读'
+                        : '待配置'}
               </div>
               <div className="text-muted-foreground truncate text-[10.5px] font-sans tabular-nums">
                 {status.maxAgeSeconds != null && status.maxAgeSeconds > 0
@@ -555,6 +590,9 @@ export function DeviceTokenSection() {
         <div className="mt-2 rounded-lg border border-[#FF9F0A]/25 bg-[#FF9F0A]/[0.06] px-2.5 py-2 text-[11.5px] leading-relaxed text-[#9A4A00] break-words dark:text-[#FFD60A]">
           仅对国内版 Buddy 生效（国际版与其他渠道无需此令牌）。如遇 401/12153，网关在 5 分钟内连掉 2 个健康号后会自动触发 2 分钟止损熔断；切勿短时间批量反复重登多个账号，否则容易升级为 11140 限制。
         </div>
+
+        {/* 内置按账号独立令牌供给（纯协议 Persona，默认关闭，三端 Node 网关通用） */}
+        <PersonaSection />
 
         {/* 渠道引导区：健康时默认折叠，异常/未就绪时默认展开 */}
         <div className="mt-2.5">
@@ -688,7 +726,11 @@ export function DeviceTokenSection() {
                   </p>
                   <ol className="text-muted-foreground mt-1.5 list-decimal space-y-1 pl-4">
                     <li>
-                      <span className="text-foreground font-medium">推荐 · 安卓手机远程推送：</span>
+                      <span className="text-foreground font-medium">内置 · 按账号独立令牌（Persona）：</span>
+                      上方区块支持一键开启（或设 <code className="font-mono text-[11px]">DEVICE_TOKEN_PERSONA_BROKER=1</code>），Linux / Docker / 安卓 chroot / Windows 三端通用，免装官方客户端与手机，默认每 180s 本地重签；专属令牌生成前沿用原有令牌来源，生成后默认严格按号隔离。
+                    </li>
+                    <li>
+                      <span className="text-foreground font-medium">安卓手机远程推送：</span>
                       使用免 Root「Token 助手」APK 或 Root 模块版，调真机 <code className="font-mono text-[11px]">libturingbase.so</code> 定时 <code className="font-mono text-[11px]">PUT /admin/device-token</code> 推给本网关，真机指纹最稳。
                     </li>
                     <li>

@@ -152,3 +152,18 @@ test('F3：/admin/cooldowns/clear（整分片）必须解掉 11140 波次闸门'
     rt.cleanup()
   }
 })
+
+test('Playground/Login 前端交互不变式：消息区固定视口高度内部滚动、中止标记按 controller 隔离、登录抖动不重挂 input', () => {
+  const strip = (s: string): string => s.replace(/\/\*[\s\S]*?\*\//g, '').replace(/(^|[^:])\/\/.*$/gm, '$1')
+  const pg = strip(fs.readFileSync(path.join(process.cwd(), 'web/src/pages/PlaygroundPage.tsx'), 'utf8'))
+  const login = strip(fs.readFileSync(path.join(process.cwd(), 'web/src/pages/LoginPage.tsx'), 'utf8'))
+
+  // 只有 min-h 没有 h 会让卡片随消息无限长高，overflow-y-auto 失效（回到底部按钮与吸底失灵）
+  assert.ok(/h-\[calc\(100dvh-/.test(pg), 'Playground 卡片必须有固定视口高度 h-[calc(100dvh-…)]，不能只写 min-h')
+  assert.ok(!pg.includes('manualAbortRef'), '手动中止不得用全局共享 manualAbortRef（停止后重发会互相覆盖）')
+  assert.ok(pg.includes('manualAbortCtrlsRef'), '手动中止必须按 AbortController 记录（manualAbortCtrlsRef）')
+  assert.ok(pg.includes('isDesktopLg') && pg.includes('!isDesktopLg'), 'Playground 移动端与桌面端参数区必须互斥渲染，避免重复 DOM id')
+
+  assert.ok(!login.includes('key={shakeTick}'), '登录失败抖动不得用 key={shakeTick} 销毁重建 input（移动端软键盘会被收起）')
+  assert.ok(login.includes('fieldBoxRef'), '登录抖动应通过 fieldBoxRef 重触发 CSS 动画')
+})

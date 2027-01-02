@@ -5,6 +5,7 @@ import path from 'node:path'
 import test from 'node:test'
 import { isIpAllowedByLanAcl, normalizeRemoteIp, parseLanAllowCidr } from '../src/server/lan-acl.js'
 import { startServer } from '../src/server/index.js'
+import { APP_VERSION } from '../src/version.js'
 import { listLanIpv4Addresses, resolveLaunchConfig } from '../start-local.mjs'
 import {
   USD_TO_CNY,
@@ -91,7 +92,7 @@ test('startServer: LAN ACL 豁免回环并真实拦截非白名单请求', async
     const okRes = await fetch(url)
     assert.equal(okRes.status, 200)
     const okBody = await okRes.json() as { version: string }
-    assert.equal(okBody.version, '2.5.3')
+    assert.equal(okBody.version, APP_VERSION)
 
     // 即使伪造 X-Forwarded-For，也只依据真实 TCP remoteAddress 校验（此处本机回环仍允许，
     // 非回环拦截由上方单测与 HTTP handler emit 直接覆盖）

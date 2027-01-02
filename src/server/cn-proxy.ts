@@ -308,15 +308,29 @@ function openConnectTunnel(
       headers,
     })
 
+    // 跟踪当前活动 socket：CONNECT 200 之后若 TLS 握手黑洞，abort 必须能同时销毁底层隧道并 reject，
+    // 否则这段窗口期无人监听 signal，await openConnectTunnel 会永久挂起导致上层刷新循环卡死。
+    let activeSocket: NodeJS.ReadWriteStream & { destroy: () => void } | undefined
     const onAbort = () => {
+      activeSocket?.destroy()
       connectReq.destroy()
       reject(signal?.reason ?? new Error('Aborted'))
     }
     signal?.addEventListener('abort', onAbort, { once: true })
+    const cleanupSignal = (): void => {
+      signal?.removeEventListener('abort', onAbort)
+    }
 
     connectReq.on('connect', (res, socket, head) => {
-      signal?.removeEventListener('abort', onAbort)
+      if (signal?.aborted) {
+        socket.destroy()
+        connectReq.destroy()
+        reject(signal.reason ?? new Error('Aborted'))
+        return
+      }
+      activeSocket = socket
       if (res.statusCode !== 200) {
+        cleanupSignal()
         socket.destroy()
         reject(new Error(`Upstream proxy CONNECT failed: HTTP ${res.statusCode ?? 0}`))
         return
@@ -327,18 +341,21 @@ function openConnectTunnel(
         servername: targetHost,
         rejectUnauthorized: true,
       })
+      activeSocket = tlsSocket
       tlsSocket.once('error', (err) => {
+        cleanupSignal()
         socket.destroy()
         reject(err)
       })
       tlsSocket.once('secureConnect', () => {
+        cleanupSignal()
         tlsSocket.off('error', reject)
         resolve(tlsSocket)
       })
     })
 
     connectReq.on('error', (err) => {
-      signal?.removeEventListener('abort', onAbort)
+      cleanupSignal()
       reject(err)
     })
 
@@ -346,7 +363,7 @@ function openConnectTunnel(
   })
 }
 
-async function fetchViaHttpConnectProxy(
+export async function fetchViaHttpConnectProxy(
   proxy: URL,
   url: URL,
   init: RequestInit,

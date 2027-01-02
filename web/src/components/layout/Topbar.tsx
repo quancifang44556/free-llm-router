@@ -1,8 +1,9 @@
 import { useIsFetching, useQueryClient } from '@tanstack/react-query'
 import { BookOpen, Check, ChevronDown, Menu as MenuIcon, Monitor, Moon, RefreshCw, Route, Search, Sun } from 'lucide-react'
+import { ViewTransition } from 'react'
 import { Button, buttonClass } from '@/components/ui/button'
 import { Menu, MenuContent, MenuItem, MenuLabel, MenuSeparator, MenuTrigger } from '@/components/ui/menu'
-import { Kbd } from '@/components/ui/misc'
+import { Kbd, Segmented } from '@/components/ui/misc'
 import { useRoutingConfig, useSaveRouting, type Strategy } from '@/lib/config'
 import { useTheme, type Theme } from '@/lib/theme'
 import { cn } from '@/lib/utils'
@@ -61,9 +62,11 @@ export function Topbar({
         <div className="flex min-w-0 flex-1 items-center gap-2 text-[13.5px]">
           <span className="text-muted-foreground hidden shrink-0 md:inline">控制台</span>
           <span className="text-muted-foreground/50 hidden shrink-0 md:inline">/</span>
-          <span className="min-w-0 truncate text-[14px] font-semibold tracking-[-0.01em] sm:text-[13.5px]">
-            {item.label}
-          </span>
+          <ViewTransition key={item.view} enter="vt-fade" exit="vt-fade" default="none">
+            <span className="min-w-0 truncate text-[14px] font-semibold tracking-[-0.01em] sm:text-[13.5px]">
+              {item.label}
+            </span>
+          </ViewTransition>
         </div>
 
         <div className="flex min-w-0 shrink-0 items-center gap-1 sm:gap-2">
@@ -72,11 +75,11 @@ export function Topbar({
             type="button"
             onClick={onOpenCommandPalette}
             aria-label="打开全局命令面板 (Ctrl+K)"
-            className="text-muted-foreground hidden h-8 w-40 min-w-0 cursor-pointer items-center gap-2 rounded-lg border border-black/[0.07] bg-black/[0.03] px-2.5 text-xs transition-all duration-150 ease-[cubic-bezier(0.22,1,0.36,1)] hover:border-black/[0.12] hover:bg-black/[0.05] hover:text-foreground active:scale-[0.98] motion-reduce:active:scale-100 sm:inline-flex md:w-48 lg:w-60 dark:border-white/[0.08] dark:bg-white/[0.04] dark:hover:border-white/[0.14] dark:hover:bg-white/[0.07]"
+            className="text-muted-foreground focus-visible:ring-ring/40 hidden h-8 w-40 min-w-0 cursor-pointer items-center gap-2 rounded-lg border border-black/[0.07] bg-black/[0.03] px-2.5 text-xs transition-[background-color,border-color,color,transform] duration-150 ease-[cubic-bezier(0.22,1,0.36,1)] outline-none hover:border-black/[0.12] hover:bg-black/[0.05] hover:text-foreground focus-visible:ring-[3px] active:scale-[0.98] motion-reduce:active:scale-100 sm:inline-flex md:w-48 lg:w-60 dark:border-white/[0.08] dark:bg-white/[0.04] dark:hover:border-white/[0.14] dark:hover:bg-white/[0.07]"
           >
             <Search className="size-3.5 shrink-0" strokeWidth={1.75} />
             <span className="min-w-0 flex-1 truncate text-left">搜索跳转或模型…</span>
-            <Kbd className="h-[18px] shrink-0 px-1 text-[10.5px]">⌘K</Kbd>
+            <Kbd className="h-[18px] shrink-0 px-1 text-[10.5px]">⌘&nbsp;K</Kbd>
           </button>
 
           {/* 手机端放大镜触发按钮（36px 舒适触控热区） */}
@@ -91,34 +94,19 @@ export function Topbar({
             <Search strokeWidth={1.75} />
           </Button>
 
-          {/* 宽屏桌面端路由策略快捷切换分段控制器 */}
-          <div
-            className="hidden h-8 items-center rounded-xl bg-black/[0.05] p-1 xl:inline-flex dark:bg-white/[0.06]"
-            role="group"
-            aria-label="路由策略快捷切换"
-          >
-            {STRATEGIES.map((s) => {
-              const active = s.value === currentStrategy
-              return (
-                <button
-                  key={s.value}
-                  type="button"
-                  disabled={!routing.data || saveRouting.isPending}
-                  onClick={() => switchStrategy(s.value)}
-                  aria-pressed={active}
-                  title={`路由策略：${s.label}（${s.hint}）`}
-                  className={cn(
-                    'h-6 cursor-pointer rounded-lg px-2.5 text-xs font-medium whitespace-nowrap transition-all duration-150 ease-[cubic-bezier(0.22,1,0.36,1)] active:scale-[0.98] motion-reduce:active:scale-100 disabled:opacity-60',
-                    active
-                      ? 'bg-white text-[#1D1D1F] shadow-[0_1px_2px_rgba(0,0,0,0.06)] dark:bg-zinc-800 dark:text-[#EDEDEF] dark:shadow-[inset_0_1px_0_0_rgba(255,255,255,0.08)]'
-                      : 'text-muted-foreground hover:text-foreground',
-                  )}
-                >
-                  {s.label}
-                </button>
-              )
-            })}
-          </div>
+          {/* 宽屏桌面端路由策略快捷切换分段控制器（复用平滑滑块 Segmented） */}
+          <Segmented<Strategy>
+            value={currentStrategy}
+            onChange={switchStrategy}
+            disabled={!routing.data || saveRouting.isPending}
+            ariaLabel="路由策略快捷切换"
+            className="hidden h-8 xl:inline-flex [&_button]:h-6 [&_button]:px-2.5 [&_button]:text-xs"
+            options={STRATEGIES.map((s) => ({
+              value: s.value,
+              label: s.label,
+              title: `路由策略：${s.label}（${s.hint}）`,
+            }))}
+          />
 
           {/* 窄屏/中屏紧凑路由策略下拉胶囊（390px 舒适热区且零横向溢出） */}
           <Menu>
@@ -127,7 +115,7 @@ export function Topbar({
                 type="button"
                 aria-label="切换路由策略"
                 title={`当前路由策略：${currentStrategyMeta.label}`}
-                className="text-muted-foreground inline-flex h-9 shrink-0 cursor-pointer items-center gap-1 rounded-lg border border-black/[0.07] bg-black/[0.03] px-2.5 text-xs font-medium transition-all duration-150 hover:bg-black/[0.06] hover:text-foreground active:scale-[0.98] motion-reduce:active:scale-100 sm:h-8 sm:px-2 xl:hidden dark:border-white/[0.08] dark:bg-white/[0.04] dark:hover:bg-white/[0.08]"
+                className="text-muted-foreground focus-visible:ring-ring/40 inline-flex h-9 shrink-0 cursor-pointer items-center gap-1 rounded-lg border border-black/[0.07] bg-black/[0.03] px-2.5 text-xs font-medium transition-[background-color,color,transform] duration-150 outline-none hover:bg-black/[0.06] hover:text-foreground focus-visible:ring-[3px] active:scale-[0.98] motion-reduce:active:scale-100 sm:h-8 sm:px-2 xl:hidden dark:border-white/[0.08] dark:bg-white/[0.04] dark:hover:bg-white/[0.08]"
               >
                 <Route className="size-3.5 shrink-0" strokeWidth={1.75} />
                 <span>{currentStrategyMeta.shortLabel}</span>

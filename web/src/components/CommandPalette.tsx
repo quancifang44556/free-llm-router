@@ -16,7 +16,7 @@ import {
   X,
   type LucideIcon,
 } from 'lucide-react'
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } from 'react'
 import { toast } from 'sonner'
 import { useCopyFeedback } from '@/lib/useCopyFeedback'
 import { NAV_ITEMS } from '@/components/layout/nav'
@@ -83,6 +83,7 @@ export function CommandPalette({
   onNavigate: (view: View) => void
 }) {
   const [query, setQuery] = useState('')
+  const deferredQuery = useDeferredValue(query)
   const [activeIndex, setActiveIndex] = useState(0)
   const [copiedId, setCopiedId] = useCopyFeedback<string | null>(null, 1500)
   const inputRef = useRef<HTMLInputElement>(null)
@@ -102,7 +103,7 @@ export function CommandPalette({
 
   const items = useMemo<PaletteItem[]>(() => {
     const out: PaletteItem[] = []
-    const q = query.trim()
+    const q = deferredQuery.trim()
 
     // 1. 9 大页面秒跳
     for (const nav of NAV_ITEMS) {
@@ -257,16 +258,19 @@ export function CommandPalette({
     }
 
     return out
-  }, [query, catalog.data, probeCache, currentView, theme, routing.data, onNavigate, qc, setTheme, closeAndRun, saveRouting])
+  }, [deferredQuery, catalog.data, probeCache, currentView, theme, routing.data, onNavigate, qc, setTheme, closeAndRun, saveRouting])
+
+  const safeIndex = items.length > 0 ? Math.min(activeIndex, items.length - 1) : 0
+  const safeItem = items[safeIndex]
 
   useEffect(() => {
     setActiveIndex(0)
-  }, [query])
+  }, [deferredQuery])
 
   useEffect(() => {
-    const el = listRef.current?.querySelector<HTMLElement>(`[data-idx="${activeIndex}"]`)
+    const el = listRef.current?.querySelector<HTMLElement>(`[data-idx="${safeIndex}"]`)
     el?.scrollIntoView({ block: 'nearest' })
-  }, [activeIndex])
+  }, [safeIndex])
 
   const copyModelId = async (e: React.MouseEvent, item: PaletteItem) => {
     e.stopPropagation()
@@ -281,16 +285,28 @@ export function CommandPalette({
   }
 
   const handleInputKeyDown = (e: React.KeyboardEvent) => {
+    if (e.nativeEvent.isComposing || e.keyCode === 229) return
     if (e.key === 'ArrowDown') {
       e.preventDefault()
       if (items.length > 0) setActiveIndex((i) => (i + 1) % items.length)
     } else if (e.key === 'ArrowUp') {
       e.preventDefault()
       if (items.length > 0) setActiveIndex((i) => (i - 1 + items.length) % items.length)
+    } else if (e.key === 'Home') {
+      if (e.target === inputRef.current && items.length > 0) {
+        e.preventDefault()
+        setActiveIndex(0)
+      }
+    } else if (e.key === 'End') {
+      if (e.target === inputRef.current && items.length > 0) {
+        e.preventDefault()
+        setActiveIndex(items.length - 1)
+      }
     } else if (e.key === 'Enter') {
-      e.preventDefault()
-      const target = items[activeIndex]
-      if (target) target.onSelect()
+      if (e.target === inputRef.current) {
+        e.preventDefault()
+        if (safeItem) safeItem.onSelect()
+      }
     }
   }
 
@@ -299,14 +315,14 @@ export function CommandPalette({
   return (
     <D.Root open onOpenChange={onOpenChange}>
       <D.Portal>
-        <D.Overlay className="fixed inset-0 z-50 bg-black/35 backdrop-blur-[3px] transition-opacity duration-150" />
+        <D.Overlay className="radix-overlay fixed inset-0 z-50 bg-black/35 backdrop-blur-[3px]" />
         <D.Content
           onOpenAutoFocus={(event) => {
             event.preventDefault()
             inputRef.current?.focus()
           }}
           onKeyDown={handleInputKeyDown}
-          className="glass-surface fixed top-[max(0.75rem,env(safe-area-inset-top))] left-1/2 z-50 flex max-h-[calc(100dvh-1.5rem-env(safe-area-inset-top)-env(safe-area-inset-bottom))] w-[calc(100vw-1.25rem)] max-w-[580px] min-w-0 -translate-x-1/2 flex-col overflow-hidden rounded-2xl border border-black/[0.08] bg-white/88 shadow-[0_24px_60px_rgba(0,0,0,0.2)] outline-none sm:top-[10dvh] sm:max-h-[78dvh] sm:w-[calc(100vw-2rem)] dark:border-white/[0.1] dark:bg-[#141418]/90 dark:shadow-[0_28px_70px_rgba(0,0,0,0.7),inset_0_1px_0_0_rgba(255,255,255,0.09)]"
+          className="radix-dialog glass-surface fixed top-[max(0.75rem,env(safe-area-inset-top))] left-1/2 z-50 flex max-h-[calc(100dvh-1.5rem-env(safe-area-inset-top)-env(safe-area-inset-bottom))] w-[calc(100vw-1.25rem)] max-w-[580px] min-w-0 -translate-x-1/2 flex-col overflow-hidden rounded-2xl border border-black/[0.08] bg-white/88 shadow-[0_24px_60px_rgba(0,0,0,0.2)] outline-none sm:top-[10dvh] sm:max-h-[78dvh] sm:w-[calc(100vw-2rem)] dark:border-white/[0.1] dark:bg-[#141418]/90 dark:shadow-[0_28px_70px_rgba(0,0,0,0.7),inset_0_1px_0_0_rgba(255,255,255,0.09)]"
         >
           <D.Title className="sr-only">全局命令面板</D.Title>
           <D.Description className="sr-only">快速搜索页面、模型目录与系统快捷操作</D.Description>
@@ -315,6 +331,11 @@ export function CommandPalette({
             <Search className="text-muted-foreground size-4 shrink-0" strokeWidth={1.75} />
             <input
               ref={inputRef}
+              role="combobox"
+              aria-expanded={true}
+              aria-controls="cmd-palette-listbox"
+              aria-autocomplete="list"
+              aria-activedescendant={safeItem ? `cmd-opt-${safeIndex}` : undefined}
               value={query}
               onChange={(e) => setQuery(e.target.value)}
               placeholder="跳转页面、搜索模型试聊 (如 deepseek / claude / glm)…"
@@ -324,22 +345,31 @@ export function CommandPalette({
             {query && (
               <button
                 type="button"
-                onClick={() => setQuery('')}
-                className="text-muted-foreground hover:text-foreground shrink-0 cursor-pointer rounded-md px-1.5 py-1 text-xs"
+                onClick={() => {
+                  setQuery('')
+                  inputRef.current?.focus()
+                }}
+                className="text-muted-foreground hover:text-foreground focus-visible:ring-ring/40 shrink-0 cursor-pointer rounded-md px-1.5 py-1 text-xs outline-none focus-visible:ring-[2px]"
               >
                 清空
               </button>
             )}
             <Kbd className="hidden sm:inline-flex">Esc</Kbd>
             <D.Close
-              className="text-muted-foreground hover:text-foreground -mr-1 inline-flex size-8 shrink-0 cursor-pointer items-center justify-center rounded-lg transition-colors hover:bg-black/[0.05] sm:hidden dark:hover:bg-white/[0.08]"
+              className="text-muted-foreground hover:text-foreground focus-visible:ring-ring/40 -mr-1 inline-flex size-8 shrink-0 cursor-pointer items-center justify-center rounded-lg transition-colors outline-none hover:bg-black/[0.05] focus-visible:ring-[3px] sm:hidden dark:hover:bg-white/[0.08]"
               aria-label="关闭命令面板"
             >
               <X className="size-4" strokeWidth={1.75} />
             </D.Close>
           </div>
 
-          <div ref={listRef} className="min-h-0 min-w-0 flex-1 overflow-y-auto overscroll-contain p-2">
+          <div
+            ref={listRef}
+            id="cmd-palette-listbox"
+            role="listbox"
+            aria-label="命令与模型搜索结果"
+            className="min-h-0 min-w-0 flex-1 overflow-y-auto overscroll-contain p-2"
+          >
             {items.length === 0 ? (
               <div className="text-muted-foreground px-3 py-10 text-center text-[13px] sm:py-12">
                 未找到匹配的页面、模型或指令
@@ -367,11 +397,12 @@ export function CommandPalette({
                     <div className="text-muted-foreground/80 px-2.5 py-1.5 text-[11px] font-medium tracking-wider">{gName}</div>
                     <div className="space-y-0.5">
                       {groupItems.map(({ item, idx }) => {
-                        const selected = idx === activeIndex
+                        const selected = idx === safeIndex
                         const isModel = Boolean(item.copyText)
                         return (
                           <div
                             key={item.id}
+                            id={`cmd-opt-${idx}`}
                             data-idx={idx}
                             role="option"
                             aria-selected={selected}
@@ -427,7 +458,7 @@ export function CommandPalette({
                                 onClick={(e) => void copyModelId(e, item)}
                                 title="复制模型 ID"
                                 aria-label={`复制模型 ID ${item.copyText}`}
-                                className="text-muted-foreground hover:text-foreground mt-0.5 inline-flex h-7 shrink-0 cursor-pointer items-center gap-1 rounded-md border border-black/[0.07] bg-white/80 px-2 text-[11px] transition-colors hover:bg-white sm:mt-0 dark:border-white/[0.1] dark:bg-white/[0.06] dark:hover:bg-white/[0.12]"
+                                className="text-muted-foreground hover:text-foreground focus-visible:ring-ring/40 mt-0.5 inline-flex h-7 shrink-0 cursor-pointer items-center gap-1 rounded-md border border-black/[0.07] bg-white/80 px-2 text-[11px] transition-colors outline-none hover:bg-white focus-visible:ring-[2px] sm:mt-0 dark:border-white/[0.1] dark:bg-white/[0.06] dark:hover:bg-white/[0.12]"
                               >
                                 {copiedId === item.id ? (
                                   <Check className="size-3.5 text-[#30D158]" strokeWidth={1.75} />

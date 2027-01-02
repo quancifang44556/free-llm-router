@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { startTransition, useEffect, useState } from 'react'
 
 export type View = 'providers' | 'usage' | 'logs' | 'playground' | 'media' | 'tasks' | 'apikeys' | 'models' | 'config'
 export type ViewTarget = View | `${View}?${string}`
@@ -20,7 +20,7 @@ function parseHash(raw = location.hash): { view: View; params: URLSearchParams }
 export function useView(): [View, (target: ViewTarget) => void] {
   const [view, setView] = useState<View>(() => parseHash().view)
   useEffect(() => {
-    const on = () => setView(parseHash().view)
+    const on = () => startTransition(() => setView(parseHash().view))
     window.addEventListener('hashchange', on)
     return () => window.removeEventListener('hashchange', on)
   }, [])

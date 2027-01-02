@@ -1,14 +1,15 @@
-import { Activity, ArrowDownToLine, ArrowUpFromLine, CircleAlert, Clock, Coins } from 'lucide-react'
-import { useState } from 'react'
+import { Activity, AlertCircle, ArrowDownToLine, ArrowUpFromLine, BarChart3, CircleAlert, Clock, Coins, RefreshCw } from 'lucide-react'
+import { startTransition, useState, ViewTransition } from 'react'
 import { PageHeader } from '@/components/layout/PageHeader'
 import { StatCard } from '@/components/StatCard'
 import { UsageAreaChart, UsageBarChart } from '@/components/UsageCharts'
+import { Button } from '@/components/ui/button'
 import { Card, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
 import { Empty, Progress, Segmented, Skeleton } from '@/components/ui/misc'
-import { Table, TD, TH, THead, TR } from '@/components/ui/table'
+import { Table, TableSkeleton, TD, TH, THead, TR } from '@/components/ui/table'
 import { useAccounts, useUsage } from '@/lib/queries'
 import type { UsageRow } from '@/lib/types'
-import { fmtCompact, fmtInt, fmtMs, pct } from '@/lib/utils'
+import { cn, fmtCompact, fmtInt, fmtMs, pct } from '@/lib/utils'
 import { CreditsDailyPanel } from './CreditsDailyPanel'
 import { ExpirySchedulePanel } from './ExpirySchedulePanel'
 
@@ -69,7 +70,7 @@ export function UsagePage() {
               value={view}
               onChange={(v) => {
                 localStorage.setItem('wb_usage_view', v)
-                setView(v)
+                startTransition(() => setView(v))
               }}
               options={[
                 { value: 'credits', label: '积分与模型账本' },
@@ -92,12 +93,29 @@ export function UsagePage() {
         }
       />
 
-      {view === 'credits' ? (
-        <CreditsDailyPanel />
-      ) : view === 'expiry' ? (
-        <ExpirySchedulePanel />
-      ) : (
-        <>
+      <ViewTransition key={view} enter="vt-fade" exit="vt-fade" default="none">
+        <div className="min-w-0">
+          {view === 'credits' ? (
+            <CreditsDailyPanel />
+          ) : view === 'expiry' ? (
+            <ExpirySchedulePanel />
+          ) : usage.isError ? (
+            <Card className="min-w-0 overflow-hidden">
+              <Empty
+                icon={<AlertCircle className="text-danger" strokeWidth={1.75} />}
+                title="用量数据加载失败"
+                action={
+                  <Button variant="outline" size="sm" onClick={() => usage.refetch()} disabled={usage.isFetching}>
+                    <RefreshCw className={cn(usage.isFetching && 'animate-spin')} strokeWidth={1.75} />
+                    重试加载
+                  </Button>
+                }
+              >
+                {usage.error instanceof Error ? usage.error.message : '无法读取请求可靠性统计，请稍后重试。'}
+              </Empty>
+            </Card>
+          ) : (
+            <>
 
       <div className="grid grid-cols-2 gap-2.5 sm:gap-3 md:grid-cols-3 xl:grid-cols-6">
         <StatCard
@@ -170,7 +188,9 @@ export function UsagePage() {
             {!u ? (
               <Skeleton className="mx-3 h-full" />
             ) : series.length === 0 ? (
-              <Empty title="这个时间段还没有请求" />
+              <Empty icon={<BarChart3 strokeWidth={1.75} />} title="这个时间段还没有请求">
+                发起调用或切换更长的时间范围查看趋势分布。
+              </Empty>
             ) : (
               <UsageBarChart data={series} />
             )}
@@ -184,11 +204,17 @@ export function UsagePage() {
               <CardDescription>输入 + 输出</CardDescription>
             </div>
             <div className="tabular text-right font-sans text-lg font-semibold tracking-tight tabular-nums">
-              {fmtCompact(totalTokens)}
+              {u ? fmtCompact(totalTokens) : '—'}
             </div>
           </CardHeader>
           <div className="h-40 px-2">
-            {u && series.length > 0 && <UsageAreaChart data={series} />}
+            {!u ? (
+              <Skeleton className="mx-3 h-full" />
+            ) : series.length > 0 ? (
+              <UsageAreaChart data={series} />
+            ) : (
+              <div className="text-muted-foreground flex h-full items-center justify-center text-xs">暂无趋势数据</div>
+            )}
           </div>
           <div className="grid grid-cols-2 gap-3 px-4 pt-2 pb-5 sm:px-5">
             <Split label="输入" value={u?.inputTokens ?? 0} total={totalTokens} />
@@ -219,8 +245,10 @@ export function UsagePage() {
           loading={!u}
         />
       </div>
-        </>
-      )}
+            </>
+          )}
+        </div>
+      </ViewTransition>
     </>
   )
 }
@@ -270,11 +298,20 @@ function RankCard({
         </div>
       </CardHeader>
       {loading ? (
-        <div className="space-y-2 px-5 pb-5">
-          {Array.from({ length: 4 }, (_, i) => (
-            <Skeleton key={i} className="h-9" />
-          ))}
-        </div>
+        <TableSkeleton
+          rows={5}
+          columns={[
+            { header: title.replace('按', ''), lines: mono ? 1 : 2, skeletonWidth: 'w-32', secondaryWidth: 'w-24' },
+            { header: '占比', className: 'w-[38%]', skeletonWidth: 'w-full' },
+            { header: '请求', align: 'right', skeletonWidth: 'w-10' },
+            { header: 'Token', align: 'right', className: 'hidden sm:table-cell', skeletonWidth: 'w-14' },
+            { header: '失败', align: 'right', skeletonWidth: 'w-8' },
+          ]}
+        />
+      ) : rows.length === 0 ? (
+        <Empty icon={<Activity strokeWidth={1.75} />} title="暂无排行数据" className="py-10">
+          当前时间段内还没有可统计的调用记录。
+        </Empty>
       ) : (
         <Table>
           <THead>

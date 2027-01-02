@@ -30,6 +30,7 @@ import {
 import { isDataPlaneAuthPath } from '../gateway/authz.js'
 import { createNodeRuntime } from './env.js'
 import { installNodeDeviceTokenRuntime, type NodeDeviceTokenRuntime } from './device-token-node.js'
+import { installNodePersonaRuntime, type NodePersonaRuntime } from './persona-runtime.js'
 import { installNodeSelfUpdateRuntime, type NodeSelfUpdateRuntime } from './self-update-node.js'
 import { installUpstreamProxies, redactProxyUrl, type InstalledUpstreamProxies } from './cn-proxy.js'
 import { isIpAllowedByLanAcl, parseLanAllowCidr } from './lan-acl.js'
@@ -376,8 +377,32 @@ export function startServer(options: ServerOptions = {}) {
     )
   }
 
-  // 0. 启动前准备：装配国内版 Buddy 设备令牌运行时（文件热读 / Windows 本机自动探测 / Wine）
+  // 0. 启动前准备：装配国内版 Buddy 设备令牌运行时（文件热读 / Windows 本机自动探测 / Wine）与按号 Persona 供给器（默认关闭）
   let deviceTokenRuntime: NodeDeviceTokenRuntime | undefined = installNodeDeviceTokenRuntime(env)
+  const effectiveDbPath = options.databasePath || process.env.DATABASE_PATH || './data/router.db'
+  let personaRuntime: NodePersonaRuntime | undefined = installNodePersonaRuntime({
+    env,
+    databasePath: effectiveDbPath,
+    envFileReader: deviceTokenRuntime.envFileReader,
+    listCnBuddyUids: async () => {
+      const cnPool = env.ACCOUNT_POOL.get(env.ACCOUNT_POOL.idFromName('cn'))
+      const rows = await cnPool.listAccounts('cn', Date.now())
+      return rows
+        .filter((a) => a.provider === 'buddy' && !a.disabled)
+        .map((a) => a.uid)
+    },
+    readStoredConfig: async () => {
+      const cnPool = env.ACCOUNT_POOL.get(env.ACCOUNT_POOL.idFromName('cn'))
+      return cnPool.getPersonaBrokerStoredConfig()
+    },
+    writeStoredConfig: async (patch) => {
+      const cnPool = env.ACCOUNT_POOL.get(env.ACCOUNT_POOL.idFromName('cn'))
+      const saved = await cnPool.setPersonaBrokerStoredConfig(patch)
+      const globalPool = env.ACCOUNT_POOL.get(env.ACCOUNT_POOL.idFromName('global'))
+      await globalPool.setPersonaBrokerStoredConfig(patch === null ? null : (saved ?? patch))
+      return saved
+    },
+  })
   let activeDataRequests = 0
   let shutdownFn: ((exitCode?: number) => void) | undefined
   let selfUpdateRuntime: NodeSelfUpdateRuntime | undefined = installNodeSelfUpdateRuntime({
@@ -821,7 +846,7 @@ export function startServer(options: ServerOptions = {}) {
       // 本地版启动器 start-local.mjs 已输出完整面板地址与口令框体，此处仅输出单行就绪确认，避免「VPS」字样双横幅冲突
       const displayHost = host === '0.0.0.0' || host === '::' ? '127.0.0.1' : host
       console.log(
-        `  ✅ 服务已就绪（监听 http://${displayHost}:${port} · 自动任务${autoCron ? '已启用' : '已禁用'} · 设备令牌: ${deviceTokenRuntime?.label ?? '未配置'} · 在线更新: ${selfUpdateRuntime?.label ?? '关闭'}）\n`,
+        `  ✅ 服务已就绪（监听 http://${displayHost}:${port} · 自动任务${autoCron ? '已启用' : '已禁用'} · 设备令牌: ${deviceTokenRuntime?.label ?? '未配置'}${personaRuntime?.label ? ` · ${personaRuntime.label}` : ''} · 在线更新: ${selfUpdateRuntime?.label ?? '关闭'}）\n`,
       )
       return
     }
@@ -836,7 +861,7 @@ export function startServer(options: ServerOptions = {}) {
   ▸ 数据库  : ${process.env.DATABASE_PATH || './data/router.db'}
   ▸ 鉴权密钥: ${env.API_KEY ? '已配置 (Bearer ****)' : '未设置 (所有请求都会返回 401)'}
   ▸ 自动任务: ${autoCron ? '已启用 (每小时巡检与自动签到)' : '已禁用'}
-  ▸ 设备令牌: ${deviceTokenRuntime?.label ?? '未配置'}
+  ▸ 设备令牌: ${deviceTokenRuntime?.label ?? '未配置'}${personaRuntime?.label ? `\n  ▸ 独立供给: ${personaRuntime.label}` : ''}
   ▸ 在线更新: ${selfUpdateRuntime?.label ?? '关闭'}${installedProxies?.cnProxyLabel ? `\n  ▸ 国内出口: ${installedProxies.cnProxyLabel} (分流国内 Buddy / 小浣熊 / 豆包域)` : ''}${globalSummary ? `\n  ▸ 国际出口: ${globalSummary}` : ''}
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 `)
@@ -852,6 +877,10 @@ export function startServer(options: ServerOptions = {}) {
     if (selfUpdateRuntime) {
       selfUpdateRuntime.dispose({ cancelRestart: code !== 75 })
       selfUpdateRuntime = undefined
+    }
+    if (personaRuntime) {
+      personaRuntime.dispose()
+      personaRuntime = undefined
     }
     if (deviceTokenRuntime) {
       deviceTokenRuntime.dispose()
@@ -940,6 +969,10 @@ export function startServer(options: ServerOptions = {}) {
     if (selfUpdateRuntime) {
       selfUpdateRuntime.dispose({ cancelRestart: true })
       selfUpdateRuntime = undefined
+    }
+    if (personaRuntime) {
+      personaRuntime.dispose()
+      personaRuntime = undefined
     }
     if (deviceTokenRuntime) {
       deviceTokenRuntime.dispose()
